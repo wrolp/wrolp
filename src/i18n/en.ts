@@ -1089,6 +1089,7 @@ An invalid regex gets a red border and simply never fires; “Reset defaults” 
   k8sLogTab: 'Logs: {name}',
   k8sYamlTab: '{name} · YAML',
   k8sYamlApplied: 'Applied',
+  k8sStickyTitle: 'Pin the enclosing keys to the top while scrolling a long manifest.',
   k8sYamlDiscard: 'Discard changes',
   k8sYamlDiscardMessage:
     'This manifest tab has edits that were not applied to the cluster. Closing it discards them.',

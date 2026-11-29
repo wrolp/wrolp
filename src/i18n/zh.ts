@@ -1030,6 +1030,7 @@ const zh: Partial<Record<TranslationKey, string>> = {
   k8sLogTab: '日志：{name}',
   k8sYamlTab: '{name} · YAML',
   k8sYamlApplied: '已应用',
+  k8sStickyTitle: '滚动长清单时把所在的上级键固定在顶部，避免看不清层级。',
   k8sYamlDiscard: '放弃修改',
   k8sYamlDiscardMessage: '该清单标签页有尚未应用到集群的修改，关闭将丢弃它们。',
   k8sHelmValuesTab: '{name} · Values',

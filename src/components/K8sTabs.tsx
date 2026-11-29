@@ -12,9 +12,11 @@ import {
 } from '../commands'
 import type { HelmRevision, K8sHelmRef, K8sHostRef, K8sTabRef } from '../types'
 import { LogViewer, type LogSource } from './LogViewer'
+import { MonacoYaml } from './MonacoYaml'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
 import { copyText } from '../lib/clipboard'
+import { loadEditorPrefs, saveEditorPrefs, subscribeEditorPrefs } from '../lib/editorPrefs'
 import { statusTone } from './K8sPanel'
 
 interface K8sTabProps {
@@ -128,6 +130,11 @@ export const K8sYamlTab: React.FC<K8sYamlTabProps> = ({
   const [notice, setNotice] = useState('')
   const [copied, setCopied] = useState(false)
   const [reloadKey, setReloadKey] = useState(0)
+  // Sticky scroll is the file editor's pref, not a per-tab choice: a manifest and a
+  // source file should not disagree about how the viewport behaves. Toggling here
+  // follows (and is followed by) the editor toolbar via the shared store.
+  const [prefs, setPrefs] = useState(loadEditorPrefs)
+  useEffect(() => subscribeEditorPrefs(setPrefs), [])
 
   useEffect(() => {
     let cancelled = false
@@ -198,6 +205,16 @@ export const K8sYamlTab: React.FC<K8sYamlTabProps> = ({
         <span className="k8s-tab-sub">
           {target.context} / {target.namespace} / {target.kind}
         </span>
+        <button
+          type="button"
+          className={`k8s-btn k8s-tab-sticky${prefs.stickyScroll ? ' active' : ''}`}
+          aria-pressed={prefs.stickyScroll}
+          title={t('k8sStickyTitle')}
+          onClick={() => setPrefs(saveEditorPrefs({ stickyScroll: !prefs.stickyScroll }))}
+        >
+          <Icon name="pin" size={11} />
+          {t('editorStickyScroll')}
+        </button>
         {editing ? (
           <>
             <button
@@ -227,7 +244,8 @@ export const K8sYamlTab: React.FC<K8sYamlTabProps> = ({
               className="k8s-btn k8s-tab-copy"
               disabled={loading || !!error}
               onClick={() => {
-                void copyText(text).then(() => setCopied(true))
+                // While editing, copy what is on screen — the draft.
+                void copyText(draft ?? text).then(() => setCopied(true))
               }}
             >
               <Icon name="copy" size={12} />
@@ -247,24 +265,19 @@ export const K8sYamlTab: React.FC<K8sYamlTabProps> = ({
       </div>
       {notice && <div className="k8s-tab-notice">{notice}</div>}
       {error && <div className="file-error k8s-tab-error">{error}</div>}
-      {editing ? (
-        <textarea
-          className="k8s-yaml-editor"
-          value={draft}
-          onChange={(e) => onDraftChange(e.target.value)}
-          onKeyDown={(e) => {
-            // Ctrl/Cmd+S applies, the same shortcut the editor uses to save.
-            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-              e.preventDefault()
-              void applyDraft()
-            }
-            if (e.key === 'Escape') onDraftChange(null)
-          }}
-          spellCheck={false}
-          autoFocus
-        />
+      {loading && !text ? (
+        <div className="k8s-yaml-loading">{t('k8sLoadingYaml')}</div>
       ) : (
-        <pre className="k8s-yaml">{loading ? t('k8sLoadingYaml') : text}</pre>
+        // Monaco owns the highlighting, folding and search in both states; the tab
+        // only supplies the value and the Apply action.
+        <MonacoYaml
+          value={draft ?? text}
+          readOnly={!editing}
+          stickyScroll={prefs.stickyScroll}
+          scrollBeyondLastLine={prefs.scrollBeyondLastLine}
+          onChange={onDraftChange}
+          onSave={() => void applyDraft()}
+        />
       )}
     </div>
   )

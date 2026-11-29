@@ -443,6 +443,21 @@ $ns-label-colors: (
   flex: none;
 }
 
+// Sticky-scroll toggle: icon + word, lit while on, like the editor toolbar's
+// buttons. It writes the shared editor pref, so the file editor follows too.
+.k8s-tab-sticky {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+
+  &.active {
+    border-color: $accent;
+    background: $bg-active;
+    color: $text-primary;
+  }
+}
+
 .k8s-tab-error {
   flex: none;
   padding: 8px 12px;
@@ -466,32 +481,23 @@ $ns-label-colors: (
   background: $accent;
 }
 
-// The edit surface of a manifest tab. A plain textarea, like the Apply dialog —
-// Monaco would bring a model per tab and a save flow this view does not own.
-.k8s-yaml-editor {
+// Monaco host for the manifest tab: it owns the highlighting, folding, search and
+// the read↔edit switch, so the tab only sizes it.
+.k8s-yaml-monaco {
   flex: 1;
   min-height: 0;
-  margin: 0;
-  padding: 12px 16px;
-  resize: none;
-  border: 0;
-  outline: none;
-  background: $bg-primary;
-  color: $text-primary;
-  font-family: $font-mono;
-  font-size: 12px;
-  line-height: 1.5;
-  tab-size: 2;
-  white-space: pre;
-  overflow: auto;
-  caret-color: $accent;
+  overflow: hidden;
+  // Monaco has no left padding option; without this the gutter sits flush against
+  // the window edge, where the old `<pre>` had 16px of air.
+  padding-left: 8px;
+}
 
-  // The surface is the editor: a ring around the whole pane says nothing the
-  // caret does not, and it outranks `_a11y.scss`'s global focus-visible rule.
-  &:focus,
-  &:focus-visible {
-    outline: none;
-  }
+.k8s-yaml-loading {
+  display: grid;
+  flex: 1;
+  place-items: center;
+  color: $text-dim;
+  font-size: var(--fs-sm);
 }
 
 // `height: 100%` from the shared viewer would fight a toolbar above it; the tab
