@@ -112,7 +112,7 @@ const en = {
   statusSuspect: 'Unstable',
   connectionLost: 'Connection lost',
   pressEnterToRetry: 'Press Enter to retry',
-  clickReconnectHint: 'click "Reconnect" at the top-right',
+  clickReconnectHint: 'or click the Reconnect button in the pane title bar',
   connectionFailed: 'Connection failed',
 
   // System tray
