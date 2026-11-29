@@ -4394,8 +4394,12 @@ export default function App() {
       .catch(() => {})
   }, [opacity])
 
-  // Auto-check for updates on mount
+  // Auto-check for updates on mount. Dev builds skip it: `tauri dev` runs a debug
+  // binary carrying the last release's version, so the check would either be a
+  // guaranteed no-op or pop a bogus banner. The manual button below still works,
+  // which is how the update flow gets tested.
   useEffect(() => {
+    if (import.meta.env.DEV) return
     const checkForUpdates = async () => {
       try {
         const update = await check()
