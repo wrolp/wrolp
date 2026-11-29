@@ -986,6 +986,10 @@ const zh: Partial<Record<TranslationKey, string>> = {
   k8sNotAvailable: '该主机上不可用 kubectl',
   k8sLogs: '日志',
   k8sExec: '进入 Shell',
+  k8sDebugShell: '调试 Shell',
+  k8sNoShellTitle: '该镜像没有 shell',
+  k8sNoShellMessage:
+    '“{pod}” 里既没有 /bin/sh 也没有 /bin/bash（distroless / scratch 镜像）。改用临时调试容器（busybox）打开？',
   k8sBrowseFiles: '浏览文件',
   k8sFilesOpened: '正在浏览 {namespace}/{pod} —— 切到文件面板查看。',
   k8sViewYaml: '查看 YAML',

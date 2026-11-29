@@ -1525,9 +1525,38 @@ export async function k8sApplyYaml(
   })
 }
 
+/**
+ * The first shell the pod's image actually has (`/bin/sh`, then bash and its usual
+ * paths). `null` means the image has none — distroless / scratch — and only
+ * `kubectl debug` can open a prompt; `kubectl`-level failures reject instead.
+ */
+export async function k8sPodShell(host: K8sHostRef, exec: K8sExecTarget): Promise<string | null> {
+  return await invoke<string | null>('k8s_pod_shell', {
+    host,
+    context: exec.context ?? null,
+    namespace: exec.namespace,
+    pod: exec.pod,
+    container: exec.container ?? null,
+  })
+}
+
 /** The line an SSH pane types to enter a pod's shell (`postConnectCmd`). */
-export async function k8sPodExecCommand(exec: K8sExecTarget): Promise<string> {
+export async function k8sPodExecCommand(
+  exec: K8sExecTarget,
+  shell?: string | null,
+): Promise<string> {
   return await invoke<string>('k8s_pod_exec_command', {
+    context: exec.context ?? null,
+    namespace: exec.namespace,
+    pod: exec.pod,
+    container: exec.container ?? null,
+    shell: shell ?? exec.shell ?? null,
+  })
+}
+
+/** The line an SSH pane types to attach an ephemeral `kubectl debug` container. */
+export async function k8sPodDebugCommand(exec: K8sExecTarget): Promise<string> {
+  return await invoke<string>('k8s_pod_debug_command', {
     context: exec.context ?? null,
     namespace: exec.namespace,
     pod: exec.pod,
@@ -1544,6 +1573,27 @@ export async function openLocalKubectlShell(
   rows?: number,
 ): Promise<void> {
   return await invoke('open_local_kubectl_shell', {
+    tabId,
+    context: exec.context ?? null,
+    namespace: exec.namespace,
+    pod: exec.pod,
+    container: exec.container ?? null,
+    shell: exec.shell ?? null,
+    reuseExisting,
+    cols: cols ?? 0,
+    rows: rows ?? 0,
+  })
+}
+
+/** Start a local PTY running `kubectl debug -it` into an ephemeral container. */
+export async function openLocalKubectlDebugShell(
+  tabId: number,
+  exec: K8sExecTarget,
+  reuseExisting: boolean = true,
+  cols?: number,
+  rows?: number,
+): Promise<void> {
+  return await invoke('open_local_kubectl_debug_shell', {
     tabId,
     context: exec.context ?? null,
     namespace: exec.namespace,

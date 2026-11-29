@@ -137,6 +137,8 @@ import {
   startDockerContainer,
   stopDockerContainer,
   k8sPodExecCommand,
+  k8sPodShell,
+  k8sPodDebugCommand,
   localClose,
   disconnectSession,
   getLocalTerminals,
@@ -4607,7 +4609,9 @@ export default function App() {
         // Ctrl-A/E raw sequences). Left undefined it would fall back to the Windows
         // default and send `cls` inside a Linux container.
         localShellType: container || kubectlExec ? 'sh' : shell,
-        localShellName: container ?? (kubectlExec ? kubectlExec.pod : name),
+        // An explicit label wins (a debug shell names itself), then the container,
+        // then the pod the exec entered.
+        localShellName: container ?? name ?? (kubectlExec ? kubectlExec.pod : undefined),
         localShellDistro: distro,
         localShellEntryId: entryId,
         dockerContainer: container,
@@ -4651,14 +4655,66 @@ export default function App() {
     [focusedLeafTabId, tabs, connections, openInSplit, openLocalShellTab],
   )
 
-  // "Open shell" from the Kubernetes panel. A jump host gets a split pane of that
-  // session with `kubectl exec -it` typed into it (persisted as `postConnectCmd`, so
-  // a reconnect re-enters the pod); a local cluster gets a PTY of its own.
+  // Pod shells whose image has none (distroless / scratch) land here after the probe
+  // comes back empty; the dialog offers the `kubectl debug` route instead.
+  const [noShellTarget, setNoShellTarget] = useState<K8sExecTarget | null>(null)
+
+  // "Open shell" from the Kubernetes panel. The image decides which shell exists:
+  // probe first (`/bin/sh`, then bash), and when neither does, offer an ephemeral
+  // container instead of spawning a kubectl that can only fail. A jump host gets a
+  // split pane with the line typed into it (persisted as `postConnectCmd`, so a
+  // reconnect re-enters the pod); a local cluster gets a PTY of its own.
   const handleExecK8sPod = useCallback(
     async (target: K8sExecTarget) => {
       if (!k8sHost) return
+      try {
+        const shell = await k8sPodShell(k8sHost, target)
+        if (!shell) {
+          setNoShellTarget(target)
+          return
+        }
+        const execTarget: K8sExecTarget = { ...target, shell }
+        if (k8sHost.kind === 'local') {
+          openLocalShellTab(
+            undefined,
+            'sh',
+            target.pod,
+            undefined,
+            undefined,
+            undefined,
+            execTarget,
+          )
+          return
+        }
+        const activeTab =
+          focusedLeafTabId != null ? tabs.find((t) => t.tabId === focusedLeafTabId) : null
+        if (!activeTab?.connectionId) return
+        const conn = connections.find((c) => c.id === activeTab.connectionId)
+        if (!conn) return
+        const cmd = await k8sPodExecCommand(execTarget, shell)
+        openInSplit(conn, 'column', undefined, {
+          postConnectCmd: `${cmd}\r`,
+          commandLabel: target.container ? `${target.pod}:${target.container}` : target.pod,
+          kubectlExec: execTarget,
+        })
+      } catch (e) {
+        setToast({ kind: 'error', text: String(e) })
+      }
+    },
+    [k8sHost, focusedLeafTabId, tabs, connections, openInSplit, openLocalShellTab],
+  )
+
+  // "Debug shell": an ephemeral container with its own shell, for images that have
+  // none of their own. Same two host paths as the pod shell.
+  const handleDebugK8sPod = useCallback(
+    async (target: K8sExecTarget) => {
+      if (!k8sHost) return
+      const label = `${target.pod} (debug)`
       if (k8sHost.kind === 'local') {
-        openLocalShellTab(undefined, 'sh', target.pod, undefined, undefined, undefined, target)
+        openLocalShellTab(undefined, 'sh', label, undefined, undefined, undefined, {
+          ...target,
+          debug: true,
+        })
         return
       }
       const activeTab =
@@ -4667,10 +4723,10 @@ export default function App() {
       const conn = connections.find((c) => c.id === activeTab.connectionId)
       if (!conn) return
       try {
-        const cmd = await k8sPodExecCommand(target)
+        const cmd = await k8sPodDebugCommand(target)
         openInSplit(conn, 'column', undefined, {
           postConnectCmd: `${cmd}\r`,
-          commandLabel: target.container ? `${target.pod}:${target.container}` : target.pod,
+          commandLabel: label,
           kubectlExec: target,
         })
       } catch (e) {
@@ -9834,6 +9890,7 @@ export default function App() {
               connectionName={k8sConnectionName}
               resolveRuleHost={resolveK8sRuleHost}
               onExecPod={(target) => void handleExecK8sPod(target)}
+              onDebugPod={(target) => void handleDebugK8sPod(target)}
               onBrowsePod={handleBrowsePod}
               onOpenLogs={handleOpenK8sLogs}
               onOpenYaml={handleOpenK8sYaml}
@@ -10551,6 +10608,23 @@ export default function App() {
           onSave={() => void confirmCloseSave()}
           onConfirm={confirmCloseDiscard}
           onCancel={confirmCloseCancel}
+        />
+      )}
+
+      {/* A pod image with no shell at all (distroless / scratch): `kubectl exec` can
+          only fail, so offer the ephemeral container instead. */}
+      {noShellTarget != null && (
+        <ConfirmDialog
+          title={t('k8sNoShellTitle')}
+          message={t('k8sNoShellMessage', { pod: noShellTarget.pod })}
+          confirmLabel={t('k8sDebugShell')}
+          cancelLabel={t('cancel')}
+          onConfirm={() => {
+            const target = noShellTarget
+            setNoShellTarget(null)
+            void handleDebugK8sPod(target)
+          }}
+          onCancel={() => setNoShellTarget(null)}
         />
       )}
 

@@ -173,6 +173,8 @@ interface K8sPanelProps {
   refreshSignal?: number
   /** Absent on a read-only panel. Opens a shell in the row's pod. */
   onExecPod?: (target: K8sExecTarget) => void
+  /** Opens an ephemeral `kubectl debug` container for a pod whose image has no shell. */
+  onDebugPod?: (target: K8sExecTarget) => void
   /** Opens the pod's filesystem in the Files panel. Absent for a read-only panel. */
   onBrowsePod?: (target: K8sExecTarget) => void
   /** Opens the pod's log view as a tab. Falls back to the in-panel dialog when absent. */
@@ -220,6 +222,7 @@ export const K8sPanel: React.FC<K8sPanelProps> = ({
   filter = '',
   refreshSignal,
   onExecPod,
+  onDebugPod,
   onBrowsePod,
   onOpenLogs,
   onOpenYaml,
@@ -1519,6 +1522,23 @@ export const K8sPanel: React.FC<K8sPanelProps> = ({
                 <div className="context-menu-item" onClick={() => exec(menu.row)}>
                   <Icon name="terminal" size={14} />
                   {t('k8sExec')}
+                </div>
+              )}
+              {onDebugPod && (
+                <div
+                  className="context-menu-item"
+                  onClick={() => {
+                    onDebugPod({
+                      context: context || null,
+                      namespace: rowNamespace(menu.row, namespace),
+                      pod: menu.row.name,
+                      container: menu.row.containers[0] ?? null,
+                    })
+                    setMenu(null)
+                  }}
+                >
+                  <Icon name="boxes" size={14} />
+                  {t('k8sDebugShell')}
                 </div>
               )}
               {onBrowsePod && (

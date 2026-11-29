@@ -22,6 +22,7 @@ import {
   openLocalShell,
   openLocalDockerShell,
   openLocalKubectlShell,
+  openLocalKubectlDebugShell,
   localSendInput,
   localResize,
   pollWorkingDir,
@@ -112,7 +113,9 @@ function openLocalPty(
   rows: number,
 ): Promise<void> {
   if (kubectlExec) {
-    return openLocalKubectlShell(tabId, kubectlExec, reuseExisting, cols, rows)
+    return kubectlExec.debug
+      ? openLocalKubectlDebugShell(tabId, kubectlExec, reuseExisting, cols, rows)
+      : openLocalKubectlShell(tabId, kubectlExec, reuseExisting, cols, rows)
   }
   return container
     ? openLocalDockerShell(tabId, container, reuseExisting, cols, rows)

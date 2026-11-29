@@ -155,6 +155,11 @@ export interface TauriMockOptions {
   k8sYaml?: string
   /** Log text returned by `k8s_pod_logs`. */
   k8sLogs?: string
+  /**
+   * Answer to `k8s_pod_shell`: the shell the probe finds, or `null` for an image
+   * with none (the UI then offers `kubectl debug`). Defaults to `/bin/sh`.
+   */
+  k8sPodShell?: string | null
   /** Scripted `poll_k8s_logs` answers, drained one array per poll. */
   k8sLogChunks?: string[][]
   /** Saved forward rules returned by `list_k8s_forward_rules`. */
@@ -776,8 +781,12 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
             return ''
           case 'k8s_apply_yaml':
             return 'mock applied'
+          case 'k8s_pod_shell':
+            return opts.k8sPodShell === undefined ? '/bin/sh' : opts.k8sPodShell
           case 'k8s_pod_exec_command':
-            return 'kubectl -n apps exec -it web-0 -- /bin/sh'
+            return `kubectl -n ${String(args.namespace)} exec -it ${String(args.pod)} -- ${String(args.shell ?? '/bin/sh')}`
+          case 'k8s_pod_debug_command':
+            return `kubectl -n ${String(args.namespace)} debug -it ${String(args.pod)} --image busybox:1.36 -- sh`
           case 'k8s_list_port_forwards':
             return opts.k8sPortForwards ?? []
           case 'k8s_port_forward_start':
@@ -835,6 +844,7 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
           case 'helm_upgrade_install':
             return 'Release "web" has been upgraded.'
           case 'open_local_kubectl_shell':
+          case 'open_local_kubectl_debug_shell':
             return null
           // Follow mode (the viewer's default) streams instead of fetching; the
           // stream command/ids are unused by tests that turn Follow off, but a

@@ -197,14 +197,30 @@ pub fn kubectl_argv(
   argv
 }
 
-/// argv for `kubectl exec -it <pod> -- /bin/sh`, without the program name. Shared by
+/// The shells tried when entering a pod, in order. `/bin/sh` is what Alpine, slim
+/// and most distro images ship; the rest cover images that ship bash (or a busybox
+/// at a nonstandard path) without a `/bin/sh`. A distroless / scratch image has none
+/// of them — the caller then offers `kubectl debug` instead of an exec.
+pub const POD_SHELL_CANDIDATES: &[&str] = &[
+  "/bin/sh",
+  "/bin/bash",
+  "/usr/bin/sh",
+  "/usr/bin/bash",
+  "/busybox/sh",
+];
+
+/// Image an ephemeral debug container runs when the pod's own image has no shell.
+/// Tagged rather than `latest`, so the layer a debug session pulls stays the same.
+pub const POD_DEBUG_IMAGE: &str = "busybox:1.36";
+
+/// argv for `kubectl exec -it <pod> -- <shell>`, without the program name. Shared by
 /// the SSH path (turned into a shell-quoted line) and the local PTY (spawned directly).
-/// `/bin/sh` rather than bash: it exists in Alpine, distroless-adjacent and slim images.
 pub fn pod_exec_args(
   context: Option<&str>,
   namespace: &str,
   pod: &str,
   container: Option<&str>,
+  shell: &str,
 ) -> Vec<String> {
   let mut args = kubectl_argv(context, Some(namespace), false, &[]);
   args.push("exec".into());
@@ -215,26 +231,46 @@ pub fn pod_exec_args(
     args.push(c.to_string());
   }
   args.push("--".into());
-  args.push("/bin/sh".into());
+  args.push(shell.to_string());
   args
 }
 
-/// Render `pod_exec_args` as one line for `postConnectCmd`, which the terminal types
-/// into the SSH shell — every element quoted, so a context or pod name cannot inject.
-pub fn pod_exec_command(
+/// argv for `kubectl debug -it <pod> --image=… [--target <container>] -- sh`, without
+/// the program name. `--target` joins the target container's process namespace, which
+/// is what makes `ps` inside the ephemeral container show the pod's own processes.
+pub fn pod_debug_args(
   context: Option<&str>,
   namespace: &str,
   pod: &str,
   container: Option<&str>,
-) -> String {
-  let argv = pod_exec_args(context, namespace, pod, container);
+) -> Vec<String> {
+  let mut args = kubectl_argv(context, Some(namespace), false, &[]);
+  args.push("debug".into());
+  args.push("-it".into());
+  args.push(pod.to_string());
+  if let Some(c) = container.map(str::trim).filter(|c| !c.is_empty()) {
+    // Two elements on purpose: the value keeps the shell quoting, `-`-prefixed
+    // tokens never do (see `render_kubectl_line`).
+    args.push("--target".into());
+    args.push(c.to_string());
+  }
+  args.push("--image".into());
+  args.push(POD_DEBUG_IMAGE.into());
+  args.push("--".into());
+  args.push("sh".into());
+  args
+}
+
+/// Render a kubectl argv as one line for `postConnectCmd`, which the terminal types
+/// into the SSH shell — every value quoted, so a context or pod name cannot inject.
+fn render_kubectl_line(argv: &[String]) -> String {
   let program = &argv[0];
   let quoted = argv[1..]
     .iter()
     .map(|a| {
       // Flags and verbs are word-safe; only the values (context, namespace, pod,
-      // container) can carry characters a shell would reinterpret.
-      if a.starts_with('-') || a == "exec" {
+      // container, image) can carry characters a shell would reinterpret.
+      if a.starts_with('-') || a == "exec" || a == "debug" {
         a.clone()
       } else {
         crate::docker_fs::shell_quote(a)
@@ -243,6 +279,27 @@ pub fn pod_exec_command(
     .collect::<Vec<_>>()
     .join(" ");
   format!("{program} {quoted}")
+}
+
+/// Render `pod_exec_args` as one line for `postConnectCmd`.
+pub fn pod_exec_command(
+  context: Option<&str>,
+  namespace: &str,
+  pod: &str,
+  container: Option<&str>,
+  shell: &str,
+) -> String {
+  render_kubectl_line(&pod_exec_args(context, namespace, pod, container, shell))
+}
+
+/// Render `pod_debug_args` as one line for `postConnectCmd`.
+pub fn pod_debug_command(
+  context: Option<&str>,
+  namespace: &str,
+  pod: &str,
+  container: Option<&str>,
+) -> String {
+  render_kubectl_line(&pod_debug_args(context, namespace, pod, container))
 }
 
 fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
@@ -929,15 +986,39 @@ mod tests {
 
   #[test]
   fn the_exec_line_quotes_every_argument() {
-    let line = pod_exec_command(Some("prod"), "apps", "web-0", Some("web"));
+    let line = pod_exec_command(Some("prod"), "apps", "web-0", Some("web"), "/bin/sh");
     assert_eq!(
       line,
       "kubectl --context 'prod' -n 'apps' exec -it 'web-0' -c 'web' -- '/bin/sh'"
     );
     assert_eq!(
-      pod_exec_command(None, "apps", "web-0", None),
+      pod_exec_command(None, "apps", "web-0", None, "/bin/sh"),
       "kubectl -n 'apps' exec -it 'web-0' -- '/bin/sh'"
     );
+    // The probe may have picked bash on an image without `/bin/sh`.
+    assert_eq!(
+      pod_exec_command(None, "apps", "web-0", None, "/bin/bash"),
+      "kubectl -n 'apps' exec -it 'web-0' -- '/bin/bash'"
+    );
+  }
+
+  #[test]
+  fn the_debug_line_targets_the_container_and_pins_the_image() {
+    assert_eq!(
+      pod_debug_command(Some("prod"), "apps", "web-0", Some("web")),
+      "kubectl --context 'prod' -n 'apps' debug -it 'web-0' --target 'web' --image 'busybox:1.36' -- 'sh'"
+    );
+    assert_eq!(
+      pod_debug_command(None, "apps", "web-0", None),
+      "kubectl -n 'apps' debug -it 'web-0' --image 'busybox:1.36' -- 'sh'"
+    );
+  }
+
+  #[test]
+  fn the_shell_candidates_start_with_sh_and_cover_bash() {
+    assert_eq!(POD_SHELL_CANDIDATES.first().copied(), Some("/bin/sh"));
+    assert!(POD_SHELL_CANDIDATES.contains(&"/bin/bash"));
+    assert!(POD_SHELL_CANDIDATES.contains(&"/usr/bin/bash"));
   }
 
   /// Against a real kubectl/kubeconfig: `cargo test --lib k8s_host -- --ignored`.

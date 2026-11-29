@@ -1045,6 +1045,10 @@ An invalid regex gets a red border and simply never fires; “Reset defaults” 
   k8sNotAvailable: 'kubectl is not available on this host',
   k8sLogs: 'Logs',
   k8sExec: 'Open shell',
+  k8sDebugShell: 'Debug shell',
+  k8sNoShellTitle: 'This image has no shell',
+  k8sNoShellMessage:
+    '“{pod}” has neither /bin/sh nor /bin/bash — it is a distroless or scratch image. Attach an ephemeral debug container (busybox) instead?',
   k8sBrowseFiles: 'Browse files',
   k8sFilesOpened: 'Browsing {namespace}/{pod} — open the Files panel to see it.',
   k8sViewYaml: 'View YAML',

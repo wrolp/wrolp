@@ -704,6 +704,10 @@ export interface K8sExecTarget {
   namespace: string
   pod: string
   container?: string | null
+  /** The shell the probe found in the image; absent means "not probed, use /bin/sh". */
+  shell?: string | null
+  /** Open an ephemeral `kubectl debug` container instead of exec'ing the image. */
+  debug?: boolean
 }
 
 /**

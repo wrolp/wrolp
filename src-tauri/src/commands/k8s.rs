@@ -488,6 +488,79 @@ pub async fn k8s_apply_yaml(
   Ok(text.trim().to_string())
 }
 
+/// Only an absolute path can name a shell. The value comes from the probe below, but
+/// a stray caller must not be able to turn it into an argv trick either.
+fn checked_shell(shell: Option<&str>) -> String {
+  shell
+    .map(str::trim)
+    .filter(|s| s.starts_with('/') && !s.chars().any(char::is_whitespace))
+    .unwrap_or("/bin/sh")
+    .to_string()
+}
+
+/// Probe the pod for a shell that actually runs. `/bin/sh` covers nearly every image,
+/// bash covers images that drop sh, and `None` means neither exists — a distroless /
+/// scratch image, where only `kubectl debug` can get a prompt.
+///
+/// One `exec` per candidate, without `-it`: the common case costs a single extra
+/// round trip before the PTY opens, and a missing candidate is told apart from a real
+/// failure (pod gone, container gone, no RBAC) by the runtime's own wording.
+#[tauri::command]
+pub async fn k8s_pod_shell(
+  state: tauri::State<'_, AppState>,
+  host: K8sHostRef,
+  context: Option<String>,
+  namespace: String,
+  pod: String,
+  container: Option<String>,
+) -> Result<Option<String>, String> {
+  let pod = pod.trim().to_string();
+  if pod.is_empty() {
+    return Err("missing pod name".to_string());
+  }
+  let ns = {
+    let t = namespace.trim();
+    if t.is_empty() {
+      "default"
+    } else {
+      t
+    }
+  };
+  let container = container
+    .as_deref()
+    .map(str::trim)
+    .filter(|c| !c.is_empty());
+  for shell in crate::k8s_host::POD_SHELL_CANDIDATES {
+    let mut argv = kubectl_argv(context.as_deref(), Some(ns), false, &[]);
+    argv.push("exec".into());
+    argv.push(pod.clone());
+    if let Some(c) = container {
+      argv.push("-c".into());
+      argv.push(c.to_string());
+    }
+    argv.push("--".into());
+    argv.push((*shell).to_string());
+    // `-c true` is a builtin in every candidate and exits without needing a TTY.
+    argv.push("-c".into());
+    argv.push("true".into());
+    match exec_kubectl(&state, &host, &argv, None).await {
+      Ok((_, _, 0)) => return Ok(Some((*shell).to_string())),
+      Ok((_, err, _)) => {
+        let text = String::from_utf8_lossy(&err).to_lowercase();
+        // The candidate itself is missing — try the next one. Everything else (pod
+        // gone, container gone, no permission) is the real answer and must surface.
+        if text.contains("no such file or directory") || text.contains("executable file not found")
+        {
+          continue;
+        }
+        return Err(text.trim().to_string());
+      }
+      Err(e) => return Err(e),
+    }
+  }
+  Ok(None)
+}
+
 /// The shell line that enters a pod's shell from an SSH terminal. The frontend types
 /// it as the pane's `postConnectCmd`, so a reconnect re-enters the same pod.
 #[tauri::command]
@@ -496,6 +569,7 @@ pub fn k8s_pod_exec_command(
   namespace: String,
   pod: String,
   container: Option<String>,
+  shell: Option<String>,
 ) -> Result<String, String> {
   if pod.trim().is_empty() {
     return Err("missing pod name".to_string());
@@ -505,10 +579,31 @@ pub fn k8s_pod_exec_command(
     &namespace,
     &pod,
     container.as_deref(),
+    &checked_shell(shell.as_deref()),
   ))
 }
 
-/// Open a PTY running `kubectl exec -it <pod> -- /bin/sh` on this machine. Mirrors
+/// The `kubectl debug` line for an SSH pane: an ephemeral container, for pods whose
+/// image has no shell at all.
+#[tauri::command]
+pub fn k8s_pod_debug_command(
+  context: Option<String>,
+  namespace: String,
+  pod: String,
+  container: Option<String>,
+) -> Result<String, String> {
+  if pod.trim().is_empty() {
+    return Err("missing pod name".to_string());
+  }
+  Ok(crate::k8s_host::pod_debug_command(
+    context.as_deref(),
+    &namespace,
+    &pod,
+    container.as_deref(),
+  ))
+}
+
+/// Open a PTY running `kubectl exec -it <pod> -- <shell>` on this machine. Mirrors
 /// `open_local_docker_shell`: a local cluster's pod shell is a real PTY of its own,
 /// not a command typed into somebody else's session.
 #[tauri::command]
@@ -520,6 +615,7 @@ pub async fn open_local_kubectl_shell(
   namespace: String,
   pod: String,
   container: Option<String>,
+  shell: Option<String>,
   reuse_existing: bool,
   cols: u32,
   rows: u32,
@@ -534,9 +630,58 @@ pub async fn open_local_kubectl_shell(
   if pod.trim().is_empty() {
     return Err("missing pod name".to_string());
   }
+  let shell = checked_shell(shell.as_deref());
   // `pod_exec_args` starts with the program name; the PTY spawn takes it separately.
+  let args = crate::k8s_host::pod_exec_args(
+    context.as_deref(),
+    &namespace,
+    &pod,
+    container.as_deref(),
+    &shell,
+  )
+  .into_iter()
+  .skip(1)
+  .collect();
+  crate::commands::local_shell::spawn_local_pty(
+    app,
+    &state,
+    tab_id,
+    "kubectl".to_string(),
+    args,
+    None,
+    cols,
+    rows,
+  )
+  .await
+}
+
+/// Open a PTY running `kubectl debug -it <pod> --image=…` on this machine: an
+/// ephemeral container that carries its own shell, for images that have none.
+#[tauri::command]
+pub async fn open_local_kubectl_debug_shell(
+  app: tauri::AppHandle,
+  state: tauri::State<'_, AppState>,
+  tab_id: u32,
+  context: Option<String>,
+  namespace: String,
+  pod: String,
+  container: Option<String>,
+  reuse_existing: bool,
+  cols: u32,
+  rows: u32,
+) -> Result<(), String> {
+  if reuse_existing && crate::commands::local_shell::live_local_shell(&state, tab_id)? {
+    eprintln!(
+      "[open_local_kubectl_debug_shell] reusing live shell for tab={}",
+      tab_id
+    );
+    return Ok(());
+  }
+  if pod.trim().is_empty() {
+    return Err("missing pod name".to_string());
+  }
   let args =
-    crate::k8s_host::pod_exec_args(context.as_deref(), &namespace, &pod, container.as_deref())
+    crate::k8s_host::pod_debug_args(context.as_deref(), &namespace, &pod, container.as_deref())
       .into_iter()
       .skip(1)
       .collect();
