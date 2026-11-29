@@ -46,6 +46,8 @@ import {
   type TransferRow,
 } from '../lib/transferQueue'
 import { Icon } from './Icon'
+import { FsErrorCard } from './FsErrorCard'
+import { isTransientFsError } from '../lib/fsError'
 import { useI18n } from '../i18n'
 
 /** How many file transfers run at once for a multi-file upload batch. */
@@ -463,6 +465,9 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   const [tree, setTree] = useState<TreeNode[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  // First load of a target: retries stay silent behind a "Loading…" placeholder, so
+  // a session that is still opening never flashes an error between attempts.
+  const [booting, setBooting] = useState(false)
   // Source node of the in-progress remote-internal copy (set by the "Copy"
   // context-menu action). Consumed by "Paste" to copy it into the target dir.
   const [copiedNode, setCopiedNode] = useState<TreeNode | null>(null)
@@ -598,20 +603,27 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
 
   /* ---- tree load ---- */
   const loadRootDir = useCallback(
-    async (path: string, sendCd = false): Promise<boolean> => {
-      setLoading(true)
-      setError('')
+    async (path: string, sendCd = false, opts?: { silent?: boolean }): Promise<string | null> => {
+      const silent = opts?.silent === true
+      // A silent attempt is part of the first-load retry window: publishing `loading`
+      // and then the failure on every round is what made the panel blink.
+      if (!silent) {
+        setLoading(true)
+        setError('')
+      }
       try {
         const result = await fsListFiles(target, path)
         setTree(result.map(toNode))
         setCurrentPath(path)
+        setError('')
         if (sendCd) cdToTerminal(path)
-        return true
+        return null
       } catch (e) {
-        setError(String(e))
-        return false
+        const message = String(e)
+        if (!silent) setError(message)
+        return message
       } finally {
-        setLoading(false)
+        if (!silent) setLoading(false)
       }
     },
     [target, cdToTerminal],
@@ -776,16 +788,28 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
       let cancelled = false
       let attempt = 0
       let timer: ReturnType<typeof setTimeout> | undefined
+      setBooting(true)
       const attemptLoad = async () => {
         if (cancelled) return
-        const ok = await loadRootDir(startPath)
+        // Silent inside the window: the retry decides what to publish, once.
+        const failure = await loadRootDir(startPath, false, { silent: true })
         if (cancelled) return
-        if (ok) {
+        if (failure == null) {
           targetInitRef.current = targetKey
-        } else if (attempt < 30) {
-          attempt++
-          timer = setTimeout(attemptLoad, 250)
+          setBooting(false)
+          return
         }
+        // Only "the session is not up yet" can heal by waiting — a missing shell, a
+        // denied path or a vanished container is final. Retrying those every 250ms
+        // is what made the panel blink.
+        if (attempt < 5 && isTransientFsError(failure)) {
+          const delay = Math.min(2000, 250 * 2 ** attempt)
+          attempt++
+          timer = setTimeout(attemptLoad, delay)
+          return
+        }
+        setBooting(false)
+        setError(failure)
       }
       attemptLoad()
       if (sessionTabId != null) {
@@ -798,6 +822,8 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
         if (timer) clearTimeout(timer)
       }
     }
+    // Disconnected: no retry window is open, so the placeholder must not stay.
+    setBooting(false)
   }, [isConnected, sessionTabId, targetKey, defaultPath, remoteCwd])
 
   // Persist the browse state per target so switching back restores it. Runs
@@ -2330,9 +2356,12 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
                 setContextMenu({ x: e.clientX, y: e.clientY, node: null })
               }}
             >
-              {error && <div className="file-error">{error}</div>}
-              {!loading && renderNodes(tree, 0)}
-              {!loading && tree.length === 0 && !error && (
+              {booting && <div className="file-loading">{t('loading')}</div>}
+              {error && !booting && (
+                <FsErrorCard message={error} onRetry={() => void loadRootDir(currentPath)} />
+              )}
+              {!loading && !booting && renderNodes(tree, 0)}
+              {!loading && !booting && tree.length === 0 && !error && (
                 <div className="file-empty">{t('emptyDirectory')}</div>
               )}
             </div>
