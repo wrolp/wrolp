@@ -1,5 +1,5 @@
 import { test, expect, type Page } from './helpers/fixtures'
-import { installTauriMock, invokedCalls } from './helpers/tauriMock'
+import { installTauriMock, invokedCalls, type TauriMockOptions } from './helpers/tauriMock'
 import { selectRailMode } from './helpers/sections'
 
 // The Kubernetes mode with a stubbed kubectl: the panel's contract is the set of
@@ -37,6 +37,7 @@ async function boot(
   page: Page,
   namespace: string | null = 'apps',
   resources: Record<string, unknown[]> = { pods: [POD] },
+  extra: TauriMockOptions = {},
 ) {
   await installTauriMock(page, {
     k8sContexts: CONTEXTS,
@@ -49,6 +50,7 @@ async function boot(
     // Two drains, then the stream reports itself ended — enough to prove the viewer
     // appends across polls instead of replacing its buffer each time.
     k8sLogChunks: [['hello from '], ['web-0\n']],
+    ...extra,
   })
   await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
   await page.goto('/')
@@ -80,7 +82,9 @@ test('the panel opens in All namespaces and shows the row YAML', async ({ page }
 
   // The manifest opens as a tab, not as a dialog over the rail it was picked from.
   await row.click()
-  await expect(page.locator('.k8s-tab-overlay .k8s-yaml')).toContainText('kind: Pod')
+  // Monaco renders the manifest with YAML highlighting; its visible lines carry the
+  // text of the object.
+  await expect(page.locator('.k8s-tab-overlay .monaco-editor')).toContainText('kind: Pod')
   await expect(page.locator('.tab-item.active')).toContainText('web-0')
   await expect(page.locator('.k8s-modal')).toHaveCount(0)
   // Re-opening the same object focuses its tab instead of stacking a second one.
@@ -92,8 +96,15 @@ test('the panel opens in All namespaces and shows the row YAML', async ({ page }
   expect(named[0]?.args).toMatchObject({ kind: 'pods', namespace: null, context: 'prod' })
 })
 
-// The manifest tab is editable in place: Edit swaps the pre for a textarea, Apply
-// sends exactly what the user typed through `k8s_apply_yaml`, then the tab re-reads
+/** Replace the manifest tab's Monaco text: focus it, select all, insert. */
+async function setYamlTabText(page: Page, text: string) {
+  await page.locator('.k8s-tab-overlay .monaco-editor').click()
+  await page.keyboard.press('ControlOrMeta+A')
+  await page.keyboard.insertText(text)
+}
+
+// The manifest tab is editable in place: Edit unlocks the Monaco surface, Apply
+// sends exactly what is in the model through `k8s_apply_yaml`, then the tab re-reads
 // the object so the view shows what the cluster accepted.
 test('the manifest tab edits, applies and re-reads the object', async ({ page }) => {
   await boot(page, 'apps')
@@ -101,10 +112,9 @@ test('the manifest tab edits, applies and re-reads the object', async ({ page })
   const tab = page.locator('.k8s-tab-overlay')
 
   await tab.getByRole('button', { name: 'Edit' }).click()
-  const editor = tab.locator('.k8s-yaml-editor')
-  await expect(editor).toHaveValue(/kind: Pod/)
+  await expect(tab.locator('.monaco-editor')).toContainText('kind: Pod')
   const edited = 'apiVersion: v1\nkind: Pod\nmetadata:\n  name: web-0\n  labels:\n    edited: "1"\n'
-  await editor.fill(edited)
+  await setYamlTabText(page, edited)
   await expect(tab.locator('.k8s-tab-dirty')).toHaveCount(1)
 
   await tab.getByRole('button', { name: 'Apply YAML' }).click()
@@ -112,11 +122,66 @@ test('the manifest tab edits, applies and re-reads the object', async ({ page })
     .poll(async () =>
       (await invokedCalls(page)).filter((c) => c.cmd === 'k8s_apply_yaml').map((c) => c.args),
     )
-    .toContainEqual(expect.objectContaining({ context: 'prod', namespace: 'apps', yaml: edited }))
-  // Back to the read view, holding the reloaded manifest and a confirmation.
-  await expect(tab.locator('.k8s-yaml-editor')).toHaveCount(0)
-  await expect(tab.locator('.k8s-yaml')).toContainText('kind: Pod')
+    // Monaco re-indents the lines as `insertText` types them, so the assertion is on
+    // the marker rather than the byte-identical string; the model is what was sent.
+    .toContainEqual(
+      expect.objectContaining({
+        context: 'prod',
+        namespace: 'apps',
+        yaml: expect.stringContaining('edited: "1"'),
+      }),
+    )
+  // Back to the read state (the toolbar offers Edit again), with a confirmation.
+  await expect(tab.getByRole('button', { name: 'Edit' })).toBeVisible()
+  await expect(tab.locator('.monaco-editor')).toContainText('kind: Pod')
   await expect(tab.locator('.k8s-tab-notice')).toHaveText('Applied')
+})
+
+// Sticky scroll is a view pref shared with the file editor: the manifest tab's
+// toggle has to write the same key and read the same store, not a private flag.
+test('the manifest tab toggles sticky scroll through the shared editor pref', async ({ page }) => {
+  await boot(page, 'apps')
+  await page.locator('.k8s-item').click()
+  const toggle = page.locator('.k8s-tab-overlay .k8s-tab-sticky')
+  const stored = () => page.evaluate(() => localStorage.getItem('wrolp-editor-sticky-scroll'))
+
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+  expect(await stored()).toBe('1')
+
+  // And back: the button is a two-way switch, not a one-shot.
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+  expect(await stored()).toBe('0')
+})
+
+// Monaco pins the tail to the bottom edge unless it is given room after the last
+// line. A long manifest has to be scrollable until only its last line is visible —
+// the same tail room the file editor leaves by default.
+test('a long manifest scrolls until only its last line is visible', async ({ page }) => {
+  const long = Array.from({ length: 80 }, (_, i) => `  key${i}: value${i}`).join('\n')
+  const yaml = `apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: long\ndata:\n${long}\n`
+  await boot(page, 'apps', { pods: [POD] }, { k8sYaml: yaml })
+  await page.locator('.k8s-item').click()
+  const overlay = page.locator('.k8s-tab-overlay')
+  await expect(overlay.locator('.monaco-editor')).toContainText('key0')
+
+  const editorBox = (await overlay.locator('.monaco-editor').boundingBox())!
+  await page.mouse.move(editorBox.x + editorBox.width / 2, editorBox.y + editorBox.height / 2)
+  // Small steps: one huge wheel delta is coalesced and lands mid-file.
+  for (let i = 0; i < 60; i++) {
+    await page.mouse.wheel(0, 400)
+    await page.waitForTimeout(8)
+  }
+  await page.waitForTimeout(400)
+
+  // At the very bottom the last line sits at the top of the viewport, with a
+  // viewport's worth of room under it (without tail room it hugs the bottom edge).
+  const lastBox = (await overlay.locator('.view-line').last().boundingBox())!
+  const roomBelow = editorBox.y + editorBox.height - (lastBox.y + lastBox.height)
+  expect(lastBox.y - editorBox.y).toBeLessThan(24)
+  expect(roomBelow).toBeGreaterThan(editorBox.height / 2)
 })
 
 // A draft is not a file buffer, but it is still work: switching tabs keeps it, and
@@ -127,15 +192,17 @@ test('an unapplied manifest draft survives a tab switch and guards the close', a
   const tab = page.locator('.k8s-tab-overlay')
   await tab.getByRole('button', { name: 'Edit' }).click()
   const edited = 'apiVersion: v1\nkind: Pod\nmetadata:\n  name: web-0\n  labels:\n    draft: "1"\n'
-  await tab.locator('.k8s-yaml-editor').fill(edited)
+  await setYamlTabText(page, edited)
   await expect(tab.locator('.k8s-tab-dirty')).toHaveCount(1)
 
-  // Another tab takes the surface; coming back has to show the same draft.
+  // Another tab takes the surface; coming back has to show the same draft — the
+  // dirty dot and the still-open edit state are the visible proof.
   await page.locator('.k8s-item').click({ button: 'right' })
   await menuItem(page, /^Logs$/).click()
   await expect(page.locator('.k8s-tab-overlay .dlv-output')).toContainText('hello from web-0')
   await page.locator('.tab-item', { hasText: 'web-0 · YAML' }).click()
-  await expect(page.locator('.k8s-tab-overlay .k8s-yaml-editor')).toHaveValue(edited)
+  await expect(page.locator('.k8s-tab-overlay .k8s-tab-dirty')).toHaveCount(1)
+  await expect(page.locator('.k8s-tab-overlay .monaco-editor')).toContainText('draft: "1"')
 
   // Closing asks first; Cancel keeps the tab and the draft.
   const dialog = page.locator('.confirm-dialog')
@@ -144,7 +211,8 @@ test('an unapplied manifest draft survives a tab switch and guards the close', a
   await expect(dialog).toContainText('not applied to the cluster')
   await dialog.locator('.btn-cancel').click()
   await expect(dialog).toHaveCount(0)
-  await expect(page.locator('.k8s-tab-overlay .k8s-yaml-editor')).toHaveValue(edited)
+  await expect(page.locator('.k8s-tab-overlay .k8s-tab-dirty')).toHaveCount(1)
+  await expect(page.locator('.k8s-tab-overlay .monaco-editor')).toContainText('draft: "1"')
 
   // Confirming discards the draft and closes the tab.
   await page.locator('.tab-item.active .tab-close').click()
@@ -433,8 +501,54 @@ test('apply sends the editor text and exec opens a local kubectl shell', async (
         pod: 'web-0',
         container: 'web',
         context: 'prod',
+        // The probe's answer, not a hard-coded `/bin/sh`.
+        shell: '/bin/sh',
       }),
     )
+})
+
+// The probe follows the image: bash-only images open bash, and an image with no
+// shell at all (distroless / scratch) must not spawn a kubectl that can only fail.
+test('the shell probe picks the image shell and offers kubectl debug when there is none', async ({
+  page,
+}) => {
+  await boot(page, 'apps', { pods: [POD] }, { k8sPodShell: '/bin/bash' })
+  await page.locator('.k8s-item').click({ button: 'right' })
+  await menuItem(page, /^Open shell$/).click()
+  await expect
+    .poll(async () =>
+      (await invokedCalls(page))
+        .filter((c) => c.cmd === 'open_local_kubectl_shell')
+        .map((c) => c.args),
+    )
+    .toContainEqual(expect.objectContaining({ pod: 'web-0', container: 'web', shell: '/bin/bash' }))
+})
+
+test('an image with no shell offers an ephemeral debug container', async ({ page }) => {
+  await boot(page, 'apps', { pods: [POD] }, { k8sPodShell: null })
+
+  // The menu carries the debug route directly, next to the plain shell.
+  await page.locator('.k8s-item').click({ button: 'right' })
+  await expect(menuItem(page, /^Debug shell$/)).toHaveCount(1)
+  await menuItem(page, /^Open shell$/).click()
+
+  // No PTY was opened; the dialog explains why and offers the alternative.
+  const dialog = page.locator('.confirm-dialog')
+  await expect(dialog).toContainText('neither /bin/sh nor /bin/bash')
+  expect(
+    (await invokedCalls(page)).filter((c) => c.cmd === 'open_local_kubectl_shell'),
+  ).toHaveLength(0)
+  await dialog.getByRole('button', { name: 'Debug shell' }).click()
+
+  await expect
+    .poll(async () =>
+      (await invokedCalls(page))
+        .filter((c) => c.cmd === 'open_local_kubectl_debug_shell')
+        .map((c) => c.args),
+    )
+    .toContainEqual(expect.objectContaining({ pod: 'web-0', container: 'web' }))
+  // The tab says it is a debug container, not the pod's own shell.
+  await expect(page.locator('.tab-item', { hasText: 'web-0 (debug)' })).toHaveCount(1)
 })
 
 // The pod's own filesystem, browsed by the same Files panel that reads containers.
@@ -461,6 +575,33 @@ test('browsing a pod points the Files panel at its filesystem', async ({ page })
     container: 'web',
     host: { kind: 'local' },
   })
+})
+
+// A distroless pod cannot be browsed at all: the listing runs `sh` inside the pod.
+// The panel must say so once, in a card, instead of printing the daemon stack and
+// retrying it every 250ms (which is what used to blink).
+test('a pod without a shell explains the failure instead of retrying it', async ({ page }) => {
+  const noShell =
+    'Failed to list directory: error: Internal error occurred: error executing command in container: failed to exec in container: failed to start exec "8d35c096674": OCI runtime exec failed: exec failed: unable to start container process: exec: "/bin/sh": stat /bin/sh: no such file or directory'
+  await boot(page, 'apps', { pods: [POD] }, { failCommands: { target_list_files: noShell } })
+
+  await page.locator('.k8s-item').click({ button: 'right' })
+  await menuItem(page, /^Browse files$/).click()
+  await selectRailMode(page, 'files')
+
+  const card = page.locator('.file-error-card')
+  await expect(card).toContainText('This image has no shell')
+  await expect(card).toContainText('distroless')
+  // Nothing to retry: the button is absent, and the raw message stays folded away.
+  await expect(card.getByRole('button', { name: 'Retry' })).toHaveCount(0)
+  await expect(card.locator('details pre')).toContainText('no such file or directory')
+
+  // One ask, no retry storm: a permanent failure must not be re-issued.
+  const asked = async () =>
+    (await invokedCalls(page)).filter((c) => c.cmd === 'target_list_files').length
+  const settled = await asked()
+  await page.waitForTimeout(700)
+  expect(await asked()).toBe(settled)
 })
 
 // Port forwarding: the dialog's two fields become the kubectl spec, and the strip
