@@ -83,8 +83,14 @@ pub(crate) async fn check_pause(control: &TransferControl) -> Result<(), String>
 /// Per-tab poll-buffer caps. Output is drained by `poll_output` every 100ms;
 /// if a tab stalls (or the frontend stops polling) this bounds memory instead
 /// of letting the queue grow without limit.
+///
+/// `MAX_OUTPUT_BYTES` is the real memory bound. `MAX_OUTPUT_CHUNKS` is only a
+/// structural guard against a pathological flood of tiny fragments; it must sit
+/// far above what a normal command produces, or a burst of small ConPTY reads
+/// (banner + resize repaints on a fresh reopen) falsely trips the truncation
+/// marker long before a single megabyte has actually been emitted.
 pub(crate) const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
-pub(crate) const MAX_OUTPUT_CHUNKS: usize = 1024;
+pub(crate) const MAX_OUTPUT_CHUNKS: usize = 65536;
 /// Marker prepended to the poll buffer once older chunks are dropped. It is an
 /// ANSI-colored line, so `parseAnsiToHtml` renders it like normal output.
 pub(crate) const OUTPUT_TRUNCATION_MARKER: &str = "\r\n\u{1b}[33m…output truncated…\u{1b}[0m\r\n";
@@ -102,6 +108,7 @@ pub(crate) fn push_capped_chunk(chunks: &mut Vec<String>, data: String) {
     return;
   }
   let mut bytes: usize = chunks.iter().map(|s| s.len()).sum();
+  let total_bytes = bytes;
   let mut drop = 0usize;
   while (bytes > MAX_OUTPUT_BYTES || chunks.len() - drop > MAX_OUTPUT_CHUNKS)
     && chunks.len() - drop > 1
@@ -112,6 +119,16 @@ pub(crate) fn push_capped_chunk(chunks: &mut Vec<String>, data: String) {
   if drop == 0 {
     return;
   }
+  // Diagnostic for the false-truncation regression: record how the cap was hit,
+  // so a real megabyte of output stays distinguishable from a fragment-count
+  // overflow (huge chunk count, tiny byte count).
+  eprintln!(
+    "[output] tab buffer truncated: {} chunks / {} bytes -> dropped {} oldest, {} bytes left",
+    chunks.len(),
+    total_bytes,
+    drop,
+    bytes
+  );
   chunks.drain(..drop);
   if !chunks.iter().any(|s| s == OUTPUT_TRUNCATION_MARKER) {
     chunks.insert(0, OUTPUT_TRUNCATION_MARKER.to_string());
@@ -146,7 +163,10 @@ pub(crate) fn push_ai_capture(buf: &mut String, data: &str) {
 
 /// Move at most one poll batch out of `chunks`, leaving the rest queued.
 /// Always drains at least one chunk so a single oversized chunk cannot stall.
-pub(crate) const MAX_POLL_CHUNKS: usize = 128;
+/// The chunk cap is deliberately generous: `MAX_POLL_BYTES` already bounds the
+/// IPC payload, and draining more small fragments per tick keeps a fragmented
+/// backlog from piling up between polls.
+pub(crate) const MAX_POLL_CHUNKS: usize = 4096;
 pub(crate) const MAX_POLL_BYTES: usize = 256 * 1024;
 
 pub(crate) fn drain_poll_batch(chunks: &mut Vec<String>, out: &mut Vec<String>) {
