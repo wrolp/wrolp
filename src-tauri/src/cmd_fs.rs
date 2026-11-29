@@ -84,14 +84,27 @@ impl<R: Runner> CmdFs<R> {
 /// Directory-listing script executed on the inner system. Entries are emitted
 /// one per line, fields separated by the ASCII unit separator \037 (octal for
 /// 0x1f, POSIX-compatible — unlike \x1f which is bash-specific).
+///
+/// The listing itself relies on shell builtins only (globbing, `test`,
+/// `printf`): a minimal container image may ship a shell without `ls`, and
+/// without `stat` either. When those two are missing, the old script skipped
+/// every entry and the panel showed an empty directory with no error. `stat`
+/// and `ls` are still used opportunistically — `stat` for size/mtime/mode,
+/// `ls -ld` for size/mode where `stat -c` is unsupported (BSD/macOS) — and
+/// both are probed once rather than per entry.
 const LIST_SCRIPT: &str = r#"cd "${1:-$HOME}" || exit 1
+if stat -c%s . >/dev/null 2>&1; then have_stat=1; else have_stat=; fi
+if ls -ld . >/dev/null 2>&1; then have_ls=1; else have_ls=; fi
 for n in * .[!.]* ..?*; do
   [ -e "$n" ] || [ -L "$n" ] || continue
   if [ -d "$n" ]; then t=d; else t=f; fi
   [ -L "$n" ] && t=l
-  if s=$(stat -c%s "$n" 2>/dev/null) && m=$(stat -c%Y "$n" 2>/dev/null); then
-    o=$(stat -c%A "$n" 2>/dev/null || echo "?")
-  else
+  s=; m=; o=
+  if [ -n "$have_stat" ]; then
+    s=$(stat -c%s "$n" 2>/dev/null) || s=
+    m=$(stat -c%Y "$n" 2>/dev/null) || m=
+    o=$(stat -c%A "$n" 2>/dev/null) || o=
+  elif [ -n "$have_ls" ]; then
     r=$(ls -ld "$n" 2>/dev/null) || continue
     set -- $r
     o="$1"; s="$5"; m="0"
@@ -389,6 +402,22 @@ mod tests {
     assert!(!entries[1].is_dir);
     assert_eq!(entries[1].size, 12);
     assert_eq!(entries[1].path, "/home/u/a.txt");
+  }
+
+  #[test]
+  fn entries_survive_a_listing_without_size_or_mode() {
+    // What a shell with neither `stat` nor `ls` emits: the type and name are
+    // there, the size/mtime/mode fields are empty. The entry must still show up
+    // — dropping it is what used to make the whole directory look empty.
+    let raw = b"d\x1f\x1f\x1f\x1fsub\n-\x1f\x1f\x1f\x1fnotes\n";
+    let entries = parse_listing("/srv", raw);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].name, "sub");
+    assert!(entries[0].is_dir);
+    assert_eq!(entries[0].path, "/srv/sub");
+    assert_eq!(entries[1].name, "notes");
+    assert_eq!(entries[1].size, 0);
+    assert_eq!(entries[1].mode, "");
   }
 
   #[test]
