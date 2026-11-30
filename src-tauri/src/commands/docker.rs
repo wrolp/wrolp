@@ -231,7 +231,7 @@ async fn docker_lifecycle(
   container_name: String,
 ) -> Result<(), String> {
   let argv = vec!["docker".into(), verb.into(), container_name];
-  crate::docker_host::exec_docker_ok(state, host, &argv)
+  crate::docker_host::exec_docker_lifecycle(state, host, &argv)
     .await
     .map(|_| ())
 }

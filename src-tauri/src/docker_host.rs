@@ -18,6 +18,12 @@ use crate::win_proc::HideConsole;
 /// down can block for many seconds on a socket connect, and the sidebar probes on boot.
 const TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Budget for the verbs that stop, start or remove a container. `docker stop`
+/// waits out the container's own grace period (10 s by default) before SIGKILL,
+/// and `restart` is stop + start, so the 3 s probe budget would fail every real
+/// stop on a container that ignores SIGTERM.
+const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Which CLI answers on this machine, and whether its daemon is reachable. Every field
 /// except `bin` is display-only; `bin` is what the local transport actually execs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +77,17 @@ async fn run_captured(
   args: &[&str],
   stdin: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<u8>, u32), String> {
+  run_captured_within(TIMEOUT, bin, args, stdin).await
+}
+
+/// `run_captured` with an explicit budget; the caller knows whether the verb is a
+/// quick query or one that may wait out a container's stop grace period.
+async fn run_captured_within(
+  budget: Duration,
+  bin: &str,
+  args: &[&str],
+  stdin: Option<&[u8]>,
+) -> Result<(Vec<u8>, Vec<u8>, u32), String> {
   let mut cmd = Command::new(bin);
   // The probe runs on every launch; without this each call flashes a console
   // window (the app itself has none — `windows_subsystem = "windows"`).
@@ -97,9 +114,9 @@ async fn run_captured(
     }
   }
   let joined = args.join(" ");
-  let output = tokio::time::timeout(TIMEOUT, child.wait_with_output())
+  let output = tokio::time::timeout(budget, child.wait_with_output())
     .await
-    .map_err(|_| format!("`{bin} {joined}` timed out after {}s", TIMEOUT.as_secs()))?
+    .map_err(|_| format!("`{bin} {joined}` timed out after {}s", budget.as_secs()))?
     .map_err(|e| format!("`{bin} {joined}` failed: {e}"))?;
   Ok((
     output.stdout,
@@ -228,11 +245,21 @@ pub async fn exec_local(
   argv: &[String],
   stdin: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<u8>, u32), String> {
+  exec_local_within(state, argv, stdin, TIMEOUT).await
+}
+
+/// `exec_local` with an explicit budget — lifecycle verbs get more than the probe's 3 s.
+pub async fn exec_local_within(
+  state: &tauri::State<'_, AppState>,
+  argv: &[String],
+  stdin: Option<&[u8]>,
+  budget: Duration,
+) -> Result<(Vec<u8>, Vec<u8>, u32), String> {
   if argv.is_empty() {
     return Err("empty docker argv".to_string());
   }
   let bin = resolve_cli(state).await?;
-  exec_bin(&bin, &argv[1..], stdin).await
+  exec_bin_within(&bin, &argv[1..], stdin, budget).await
 }
 
 /// Run an already-resolved CLI with `args` (everything *after* the program name).
@@ -244,8 +271,18 @@ pub async fn exec_bin(
   args: &[String],
   stdin: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<u8>, u32), String> {
+  exec_bin_within(bin, args, stdin, TIMEOUT).await
+}
+
+/// `exec_bin` with an explicit budget (see `exec_local_within`).
+pub async fn exec_bin_within(
+  bin: &str,
+  args: &[String],
+  stdin: Option<&[u8]>,
+  budget: Duration,
+) -> Result<(Vec<u8>, Vec<u8>, u32), String> {
   let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-  run_captured(bin, &refs, stdin).await
+  run_captured_within(budget, bin, &refs, stdin).await
 }
 
 /// `exec_bin` without the probe's 3 s budget. `docker save -o` writes the tar on
@@ -300,8 +337,35 @@ pub async fn exec_docker_ok(
   host: &DockerHostRef,
   argv: &[String],
 ) -> Result<Vec<u8>, String> {
+  exec_docker_ok_within(state, host, argv, TIMEOUT).await
+}
+
+/// Start / stop / restart / remove. Same contract as `exec_docker_ok`, but the
+/// local transport waits `LIFECYCLE_TIMEOUT` instead of the 3 s probe budget —
+/// these verbs block until the container has really stopped, which takes at
+/// least the container's stop grace period.
+pub async fn exec_docker_lifecycle(
+  state: &tauri::State<'_, AppState>,
+  host: &DockerHostRef,
+  argv: &[String],
+) -> Result<Vec<u8>, String> {
+  exec_docker_ok_within(state, host, argv, LIFECYCLE_TIMEOUT).await
+}
+
+async fn exec_docker_ok_within(
+  state: &tauri::State<'_, AppState>,
+  host: &DockerHostRef,
+  argv: &[String],
+  budget: Duration,
+) -> Result<Vec<u8>, String> {
   let verb = argv.get(1).cloned().unwrap_or_default();
-  let (out, err, status) = exec_docker(state, host, argv, None).await?;
+  let (out, err, status) = match host {
+    DockerHostRef::Ssh { jump_tab_id } => {
+      let jump = crate::remote_fs::get_jump_handle(state, *jump_tab_id)?;
+      crate::docker_fs::exec_on_jump(&jump, argv, None).await?
+    }
+    DockerHostRef::Local => exec_local_within(state, argv, None, budget).await?,
+  };
   if status != 0 {
     return Err(format!(
       "docker {} failed (exit {}): {}",
