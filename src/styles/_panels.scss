@@ -1190,11 +1190,13 @@
     padding: 0 4px;
     cursor: default;
     user-select: none;
+  }
 
-    &:hover {
-      color: $text-primary;
-      border-color: $accent;
-    }
+  // Only the image ID keeps the hover affordance. A container ID sits on its own
+  // line as plain metadata, so it must not light up under the pointer.
+  .docker-meta > .docker-id:hover {
+    color: $text-primary;
+    border-color: $accent;
   }
 
   // On the containers view the ID has a line of its own between the name and the
@@ -1215,6 +1217,37 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  // Port-mapping chips sit under the image line. Published bindings read as
+  // `hostPort→containerPort`; exposed-only ports get a dashed outline so they
+  // are not mistaken for reachable host sockets.
+  .docker-ports {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 3px;
+    min-width: 0;
+  }
+
+  .docker-port-chip {
+    flex-shrink: 0;
+    font-family: $font-mono;
+    font-size: 10px;
+    line-height: 14px;
+    padding: 0 4px;
+    border-radius: var(--r-1);
+    background: $bg-secondary;
+    border: 1px solid $border;
+    color: $text-muted;
+    white-space: nowrap;
+    cursor: default;
+    user-select: none;
+
+    &.exposed {
+      border-style: dashed;
+      opacity: 0.7;
+    }
   }
 
   .docker-size,

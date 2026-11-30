@@ -1205,6 +1205,8 @@ An invalid regex gets a red border and simply never fires; “Reset defaults” 
   dockerStateDead: 'Dead',
   dockerStateCreated: 'Created',
   dockerStateUnknown: 'Unknown',
+  dockerPorts: 'Port mappings',
+  dockerPortExposed: 'Exposed, not published',
   dockerLogsViewer: 'Docker Logs',
   dockerStart: 'Start',
   dockerStop: 'Stop',

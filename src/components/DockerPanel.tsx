@@ -362,6 +362,8 @@ export const DockerPanel: React.FC<DockerPanelProps> = ({
         {view === 'containers' &&
           visible.map((c) => {
             const isRunning = c.state === 'running'
+            // Older callers / mocks may not send ports yet; treat missing as none.
+            const ports = c.ports ?? []
             const state = Object.prototype.hasOwnProperty.call(STATES, c.state)
               ? STATES[c.state]
               : undefined
@@ -411,6 +413,31 @@ export const DockerPanel: React.FC<DockerPanelProps> = ({
                   <div className="docker-meta">
                     <span className="docker-image">{c.image}</span>
                   </div>
+                  {ports.length > 0 && (
+                    <div className="docker-ports" title={t('dockerPorts')}>
+                      {ports.map((p, i) => {
+                        const published = Boolean(p.hostPort)
+                        const label = published
+                          ? `${p.hostPort}\u2192${p.containerPort}`
+                          : p.containerPort
+                        const tip = published
+                          ? `${p.hostIp || '0.0.0.0'}:${p.hostPort} \u2192 ${p.containerPort}`
+                          : `${p.containerPort} \u2014 ${t('dockerPortExposed')}`
+                        return (
+                          <span
+                            key={`${p.containerPort}-${p.hostPort ?? ''}-${i}`}
+                            className={`docker-port-chip${published ? '' : ' exposed'}`}
+                            title={tip}
+                            // A chip is metadata, not the row: don't let a click
+                            // open/close the container's file tree.
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {label}
+                          </span>
+                        )
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
             )

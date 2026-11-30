@@ -853,6 +853,9 @@ pub struct ContainerInfo {
   pub image: String,
   pub state: String,
   pub status: String,
+  /// Published/exposed port mappings parsed from the `docker ps` `.Ports` column.
+  /// Unpublished (exposed-only) entries keep `host_ip`/`host_port` as `None`.
+  pub ports: Vec<crate::docker_analysis::PortMapping>,
 }
 
 /// One repository/tag entry returned by `docker images` on the selected host.

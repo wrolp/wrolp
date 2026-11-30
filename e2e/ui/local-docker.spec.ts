@@ -26,6 +26,17 @@ const REMOTE = {
   state: 'running',
   status: 'Up 5 hours',
 }
+const WITH_PORTS = {
+  id: 'pppp1111qq22',
+  name: 'wrolp-ported',
+  image: 'wrolp/web:1.0',
+  state: 'running',
+  status: 'Up 1 hour',
+  ports: [
+    { containerPort: '80/tcp', hostIp: '0.0.0.0', hostPort: '8080' },
+    { containerPort: '443/tcp', hostIp: null, hostPort: null },
+  ],
+}
 
 const RUNNING = { installed: true, serverRunning: true, bin: 'docker', serverVersion: '27.1.1' }
 const fileEntry = (name: string) => ({
@@ -463,4 +474,21 @@ test('the container row is a card, and its active marker is a short inset bar', 
   // The accent, not the old full-row wash.
   expect(active.colour).not.toBe('rgba(0, 0, 0, 0)')
   expect(active.colour).not.toBe(active.wash)
+})
+
+test('container rows render published and exposed port mappings', async ({ page }) => {
+  await boot(page, { localDockerProbe: RUNNING, localDockerContainers: [WITH_PORTS] })
+  await selectRailMode(page, 'containers')
+  const r = row(page, WITH_PORTS.name)
+  await expect(r).toBeVisible()
+
+  const chips = r.locator('.docker-port-chip')
+  await expect(chips).toHaveCount(2)
+  // Published binding: `hostPort→containerPort`, tooltip carries the full ip:port.
+  await expect(chips.nth(0)).toHaveText('8080→80/tcp')
+  await expect(chips.nth(0)).toHaveAttribute('title', /0\.0\.0\.0:8080.*80\/tcp/)
+  // Exposed-only port: no host binding, dashed chip, tooltip flags it unpublished.
+  await expect(chips.nth(1)).toHaveText('443/tcp')
+  await expect(chips.nth(1)).toHaveClass(/exposed/)
+  await expect(chips.nth(1)).toHaveAttribute('title', /Exposed, not published/)
 })

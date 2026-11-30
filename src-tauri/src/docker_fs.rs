@@ -202,7 +202,7 @@ pub async fn list_docker_containers(
     "ps".to_string(),
     "-a".to_string(),
     "--format".to_string(),
-    "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}".to_string(),
+    "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}".to_string(),
   ];
   let (out, err, status) = crate::docker_host::exec_docker(state, host, &argv, None).await?;
   if status != 0 {
@@ -221,20 +221,96 @@ pub async fn list_docker_containers(
     if line.trim().is_empty() {
       continue;
     }
-    let mut p = line.splitn(4, '\t');
+    let mut p = line.splitn(5, '\t');
     let id = p.next().unwrap_or("").to_string();
     let name = p.next().unwrap_or("").to_string();
     let image = p.next().unwrap_or("").to_string();
     let status = p.next().unwrap_or("").to_string();
+    let ports_raw = p.next().unwrap_or("").to_string();
     list.push(ContainerInfo {
       id,
       name,
       image,
       state: normalize_state(&status),
       status,
+      ports: parse_ps_ports(&ports_raw),
     });
   }
   Ok(list)
+}
+
+/// Parse the `.Ports` column from `docker ps` (e.g.
+/// `"0.0.0.0:8080->80/tcp, :::8080->80/tcp"` or `"80/tcp"`) into structured
+/// mappings. Unpublished (exposed-only) entries keep `host_ip`/`host_port` as
+/// `None`, so the UI can render them distinctly from published bindings.
+///
+/// Docker publishes a port on both IPv4 (`0.0.0.0`) and IPv6 (`::`) by default,
+/// so `.Ports` lists the *same* `hostPort→containerPort` twice (only the host ip
+/// differs). Those dual-stack bindings collapse into one entry, keyed by
+/// `(hostPort, containerPort)`; two genuinely different host ports for one
+/// container port (e.g. `8080->80/tcp, 8081->80/tcp`) are kept apart.
+fn parse_ps_ports(raw: &str) -> Vec<crate::docker_analysis::PortMapping> {
+  use std::collections::HashSet;
+  let mut out = Vec::new();
+  let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
+  for entry in raw.split(',') {
+    let entry = entry.trim();
+    if entry.is_empty() {
+      continue;
+    }
+    let (host, container) = match entry.split_once("->") {
+      Some((h, c)) => (h.trim(), c.trim()),
+      None => ("", entry),
+    };
+    if container.is_empty() {
+      continue;
+    }
+    let (host_ip, host_port) = parse_host_side(host);
+    // Skip a binding whose hostPort+containerPort we already emitted — this is
+    // the dual-stack duplicate (0.0.0.0 vs ::), not a distinct mapping.
+    let key = (host_port.clone(), container.to_string());
+    if !seen.insert(key) {
+      continue;
+    }
+    out.push(crate::docker_analysis::PortMapping {
+      container_port: container.to_string(),
+      host_ip,
+      host_port,
+    });
+  }
+  out
+}
+
+/// Split a published binding's host side (`"0.0.0.0:8080"`, `"[::]:8080"`,
+/// `":::8080"` or just `"8080"`) into an optional ip and port.
+fn parse_host_side(host: &str) -> (Option<String>, Option<String>) {
+  if host.is_empty() {
+    return (None, None);
+  }
+  // Bracketed IPv6 form: `[::]:8080`.
+  if let Some(rest) = host.strip_prefix('[') {
+    if let Some(i) = rest.find(']') {
+      let ip = rest[..i].trim();
+      let port = rest[i + 1..].trim().strip_prefix(':').unwrap_or("").trim();
+      return (
+        (!ip.is_empty()).then(|| ip.to_string()),
+        (!port.is_empty()).then(|| port.to_string()),
+      );
+    }
+  }
+  // Split on the *last* colon so an IPv6 host ip (`:::8080` ⇒ ip `::`, port
+  // `8080`) is not mistaken for a port number.
+  match host.rfind(':') {
+    Some(idx) => {
+      let ip = host[..idx].trim();
+      let port = host[idx + 1..].trim();
+      (
+        (!ip.is_empty()).then(|| ip.to_string()),
+        (!port.is_empty()).then(|| port.to_string()),
+      )
+    }
+    None => (None, Some(host.to_string())),
+  }
 }
 
 /// Map a docker `Status` string to a normalized, lowercase state word
@@ -266,7 +342,7 @@ fn normalize_state(status: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-  use super::normalize_state;
+  use super::{normalize_state, parse_host_side, parse_ps_ports};
 
   #[test]
   fn normalize_state_recognizes_paused_up_containers() {
@@ -291,5 +367,66 @@ mod tests {
     ] {
       assert_eq!(normalize_state(status), expected, "{status}");
     }
+  }
+
+  #[test]
+  fn parse_ps_ports_handles_published_and_exposed_entries() {
+    // Empty / no ports column.
+    assert!(parse_ps_ports("").is_empty());
+    assert!(parse_ps_ports("  ").is_empty());
+
+    // Exposed-only ports (no `->`) keep host fields None.
+    let exposed = parse_ps_ports("80/tcp, 443/tcp");
+    assert_eq!(exposed.len(), 2);
+    assert_eq!(exposed[0].container_port, "80/tcp");
+    assert_eq!(exposed[0].host_ip, None);
+    assert_eq!(exposed[0].host_port, None);
+    assert_eq!(exposed[1].container_port, "443/tcp");
+
+    // Published IPv4 binding.
+    let v4 = parse_ps_ports("0.0.0.0:8080->80/tcp");
+    assert_eq!(v4.len(), 1);
+    assert_eq!(v4[0].container_port, "80/tcp");
+    assert_eq!(v4[0].host_ip.as_deref(), Some("0.0.0.0"));
+    assert_eq!(v4[0].host_port.as_deref(), Some("8080"));
+
+    // IPv6 binding rendered both ways docker emits it.
+    let v6_bracket = parse_ps_ports("[::]:443->443/tcp");
+    assert_eq!(v6_bracket[0].host_ip.as_deref(), Some("::"));
+    assert_eq!(v6_bracket[0].host_port.as_deref(), Some("443"));
+    let v6_plain = parse_ps_ports(":::9000->9000/tcp");
+    assert_eq!(v6_plain[0].host_ip.as_deref(), Some("::"));
+    assert_eq!(v6_plain[0].host_port.as_deref(), Some("9000"));
+
+    // Mixed published + exposed in one column.
+    let mixed = parse_ps_ports("0.0.0.0:8080->80/tcp, 53/udp");
+    assert_eq!(mixed.len(), 2);
+    assert_eq!(mixed[1].container_port, "53/udp");
+    assert_eq!(mixed[1].host_port, None);
+
+    // Host side with no ip is just a port.
+    let bare = parse_host_side("8080");
+    assert_eq!(bare, (None, Some("8080".to_string())));
+  }
+
+  #[test]
+  fn parse_ps_ports_collapses_dual_stack_duplicates() {
+    // Docker publishes on both 0.0.0.0 and :: → the same hostPort→containerPort
+    // is listed twice; collapse to one entry and keep the IPv4 mapping.
+    let dual = parse_ps_ports("0.0.0.0:2200->2200/tcp, :::2200->2200/tcp");
+    assert_eq!(dual.len(), 1);
+    assert_eq!(dual[0].container_port, "2200/tcp");
+    assert_eq!(dual[0].host_port.as_deref(), Some("2200"));
+    assert_eq!(dual[0].host_ip.as_deref(), Some("0.0.0.0"));
+
+    // Two genuinely different host ports for one container port are kept apart.
+    let distinct = parse_ps_ports("0.0.0.0:8080->80/tcp, 0.0.0.0:8081->80/tcp");
+    assert_eq!(distinct.len(), 2);
+
+    // A full column mixing dual-stack pairs and a distinct binding stays de-duped.
+    let col = parse_ps_ports(
+      "0.0.0.0:2200->2200/tcp, :::2200->2200/tcp, 0.0.0.0:2222->22/tcp, :::2222->22/tcp, 2443->443/tcp",
+    );
+    assert_eq!(col.len(), 3);
   }
 }

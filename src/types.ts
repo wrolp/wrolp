@@ -544,6 +544,9 @@ export interface ContainerInfo {
   image: string
   state: string
   status: string
+  /** Port mappings parsed from the `docker ps` PORTS column. Unpublished
+   *  (exposed-only) entries have `hostPort`/`hostIp` of null. */
+  ports: PortMapping[]
 }
 
 export interface ImageInfo {

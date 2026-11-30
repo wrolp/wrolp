@@ -1143,6 +1143,8 @@ const zh: Partial<Record<TranslationKey, string>> = {
   dockerStateDead: '已终止',
   dockerStateCreated: '已创建',
   dockerStateUnknown: '未知',
+  dockerPorts: '端口映射',
+  dockerPortExposed: '仅暴露，未发布',
   dockerLogsViewer: 'Docker 日志',
   dockerStart: '启动',
   dockerStop: '停止',
