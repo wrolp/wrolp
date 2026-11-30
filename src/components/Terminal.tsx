@@ -326,6 +326,9 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   // in flight, and a tick that arrives meanwhile only asks for one catch-up pull.
   const pollInFlightRef = useRef(false)
   const pollPendingRef = useRef(false)
+  // Set when `connection-closed` arrives: one more round drains the session's
+  // closing/failure text before the loop stops for good.
+  const pollCloseDrainRef = useRef(false)
   const pollFailuresRef = useRef(0)
   const pollErrorNotifiedRef = useRef(false)
   // Assigned by the mount effect, called from the reconnect effect and from
@@ -1901,7 +1904,11 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     // this guard, opening a local terminal would bail here and never start. A
     // float window (`attachOnly`) never connects, so it needs no config either.
     if (!cfg && !isLocal && !attachOnly) {
-      console.log('[Terminal] no cfg, return')
+      // Returning silently here used to leave the pane on "connecting" with an
+      // empty screen and no way to tell that nothing was ever attempted (the tab
+      // pointed at a connection missing from the cache). Surface it instead.
+      console.error('[Terminal] no connectConfig for tab', tabIdRef.current)
+      onStatusChangeRef.current('error', 'connection config unavailable')
       return
     }
 
@@ -3158,6 +3165,23 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
         pollTimerRef.current = null
       }
     }
+    // A session that dies mid-handshake (a BMC that never answers, a rejected
+    // RAKP) writes its failure line into the poll buffer and *then* emits
+    // `connection-closed`. Stopping the loop right there left that line unread —
+    // the pane went blank with no explanation at all. This drains exactly one
+    // more round after the close event, ordered through the same single-flight
+    // guard as every other round.
+    const drainAfterClose = async (): Promise<void> => {
+      pollCloseDrainRef.current = false
+      try {
+        const chunks = await pollOutput(currentTabId)
+        for (const chunk of chunks) writeOutput(chunk)
+      } catch {
+        // The session is gone; there is nothing left to report.
+      }
+      connectedRef.current = false
+      stopPolling()
+    }
     const pollOnce = async (): Promise<void> => {
       if (pollInFlightRef.current) {
         pollPendingRef.current = true
@@ -3188,7 +3212,9 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
         }
       } finally {
         pollInFlightRef.current = false
-        if (pollPendingRef.current && mountedRef.current) {
+        if (mountedRef.current && pollCloseDrainRef.current) {
+          void drainAfterClose()
+        } else if (pollPendingRef.current && mountedRef.current) {
           pollPendingRef.current = false
           void pollOnce()
         }
@@ -3228,8 +3254,12 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     listen<{ tabId: number; reason?: string }>('connection-closed', (event) => {
       if (event.payload.tabId !== currentTabId) return
       closedDuringConnectRef.current = true
-      connectedRef.current = false
-      stopPolling()
+      // Drain the closing text first (see drainAfterClose). When a round is
+      // already in flight it sets the flag and that round's tail does the drain,
+      // so two `poll_output` calls can never overlap or reorder chunks.
+      pollCloseDrainRef.current = true
+      if (pollInFlightRef.current) return
+      void drainAfterClose()
     }).then((un) => {
       unlistenClosed = un
     })
