@@ -151,6 +151,8 @@ export interface TauriMockOptions {
   k8sNamespaces?: unknown[]
   /** Resource rows keyed by kind (`pods`, `deployments`, …). */
   k8sResources?: Record<string, unknown[]>
+  /** Version info returned by `k8s_server_version` (defaults to a reachable cluster). */
+  k8sVersion?: { clientVersion?: string | null; serverVersion?: string | null } | null
   /** YAML returned by `k8s_resource_yaml`. */
   k8sYaml?: string
   /** Log text returned by `k8s_pod_logs`. */
@@ -767,6 +769,8 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
             return opts.k8sNamespaces ?? []
           case 'k8s_list_resources':
             return (opts.k8sResources ?? {})[String(args.kind ?? '')] ?? []
+          case 'k8s_server_version':
+            return opts.k8sVersion ?? { clientVersion: 'v1.31.0', serverVersion: 'v1.31.0' }
           case 'k8s_resource_yaml':
             return opts.k8sYaml ?? ''
           case 'k8s_pod_logs':

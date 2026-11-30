@@ -92,6 +92,19 @@
   }
 }
 
+// Cluster version read-out, parked just left of the chevron (which is pushed to
+// the right edge by its own margin-left:auto).
+.k8s-scope-ver {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  flex: none;
+  font-size: 10px;
+  color: $text-muted;
+  white-space: nowrap;
+}
+
 .k8s-filters {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -195,6 +208,26 @@
   // The pod whose filesystem the Files panel is showing.
   &.active {
     background: var(--menu-hover);
+  }
+}
+
+// Leading status dot on each row, mirroring the Docker panel's state mark. The
+// tone class comes from `statusTone` (ok / warn / bad).
+.k8s-state-mark {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: $text-dim;
+
+  &.ok {
+    background: var(--success-soft-40);
+  }
+  &.warn {
+    background: var(--warning-soft-40);
+  }
+  &.bad {
+    background: var(--danger-soft-40);
   }
 }
 

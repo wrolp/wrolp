@@ -393,6 +393,7 @@ pub fn run() {
       commands::k8s_list_contexts,
       commands::k8s_list_namespaces,
       commands::k8s_list_resources,
+      commands::k8s_server_version,
       commands::k8s_resource_yaml,
       commands::k8s_pod_logs,
       commands::k8s_delete_resource,

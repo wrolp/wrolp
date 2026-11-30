@@ -608,6 +608,15 @@ export interface K8sNamespace {
   status: string
 }
 
+/** Client + server versions from `kubectl version -o json`; either may be null
+ *  when kubectl could not reach that side. */
+export interface K8sVersionInfo {
+  /** kubectl client version; present even when the server is unreachable. */
+  clientVersion?: string | null
+  /** cluster apiserver version; null when the server cannot be reached. */
+  serverVersion?: string | null
+}
+
 /** One row in the Kubernetes panel; the shape is shared by every resource kind. */
 export interface K8sResource {
   kind: string

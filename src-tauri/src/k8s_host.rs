@@ -99,6 +99,17 @@ pub struct K8sResource {
   pub created_at: Option<String>,
 }
 
+/// Client + server versions from `kubectl version -o json`. When the API server is
+/// unreachable kubectl still prints `clientVersion` (and exits non-zero), so a
+/// partial result is returned rather than an error — the UI shows the client
+/// version and flags the server as unreachable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct K8sVersionInfo {
+  pub client_version: Option<String>,
+  pub server_version: Option<String>,
+}
+
 /// Run `args` (already starting with `kubectl`) against `host`.
 pub async fn exec_kubectl(
   state: &tauri::State<'_, AppState>,
@@ -436,6 +447,23 @@ pub fn parse_resources(kind: &str, json: &Value) -> Vec<K8sResource> {
     .flatten()
     .filter_map(|item| resource_from(kind, item))
     .collect()
+}
+
+/// Read `clientVersion.gitVersion` / `serverVersion.gitVersion` out of
+/// `kubectl version -o json`. Either side is absent when kubectl could not
+/// reach it (a missing kubectl binary surfaces as an exec error, not here).
+pub fn parse_version(json: &Value) -> K8sVersionInfo {
+  let git = |key| {
+    json
+      .get(key)
+      .and_then(|v| v.get("gitVersion"))
+      .and_then(Value::as_str)
+      .map(str::to_string)
+  };
+  K8sVersionInfo {
+    client_version: git("clientVersion"),
+    server_version: git("serverVersion"),
+  }
 }
 
 fn resource_from(kind: &str, item: &Value) -> Option<K8sResource> {

@@ -31,6 +31,7 @@ import type {
   K8sResource,
   K8sPortForward,
   K8sForwardRule,
+  K8sVersionInfo,
   K8sLogPoll,
   HelmRelease,
   HelmRevision,
@@ -1393,6 +1394,14 @@ export async function k8sListResources(
     namespace: namespace ?? null,
     kind,
   })
+}
+
+/** Client + server versions for the selected context (`kubectl version -o json`). */
+export async function k8sServerVersion(
+  host: K8sHostRef,
+  context?: string | null,
+): Promise<K8sVersionInfo> {
+  return await invoke<K8sVersionInfo>('k8s_server_version', { host, context: context ?? null })
 }
 
 export async function k8sResourceYaml(

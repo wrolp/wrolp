@@ -13,6 +13,7 @@ import type {
   K8sScope,
   K8sTabRef,
   K8sHelmRef,
+  K8sVersionInfo,
 } from '../types'
 import {
   helmListReleases,
@@ -30,6 +31,7 @@ import {
   k8sListNamespaces,
   k8sListPortForwards,
   k8sListResources,
+  k8sServerVersion,
   k8sLogsStreamStart,
   k8sPodLogs,
   k8sPortForwardStart,
@@ -252,6 +254,8 @@ export const K8sPanel: React.FC<K8sPanelProps> = ({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  // Client + server versions for the selected context; read-out in the scope bar.
+  const [version, setVersion] = useState<K8sVersionInfo | null>(null)
   const [localRefresh, setLocalRefresh] = useState(0)
   // Status words toggled off in the chip filter. Empty = every status is shown.
   // Local to this mount: a host switch remounts the panel (keyed by host), and a
@@ -364,6 +368,7 @@ export const K8sPanel: React.FC<K8sPanelProps> = ({
     setResources([])
     setHelmInfo(null)
     setReleases([])
+    setVersion(null)
     k8sListContexts(hostRef.current)
       .then((list) => {
         if (cancelled) return
@@ -432,6 +437,27 @@ export const K8sPanel: React.FC<K8sPanelProps> = ({
       cancelled = true
     }
   }, [context, contextReady, contexts, hostKey])
+
+  // Cluster version read-out for the selected context. The backend parses
+  // `kubectl version -o json` and returns the client version even when the
+  // apiserver is unreachable, so a value here does not guarantee the list loads.
+  useEffect(() => {
+    let cancelled = false
+    if (!contextReady) {
+      setVersion(null)
+      return
+    }
+    k8sServerVersion(hostRef.current, context)
+      .then((v) => {
+        if (!cancelled) setVersion(v)
+      })
+      .catch(() => {
+        if (!cancelled) setVersion(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [hostKey, context, contextReady])
 
   const loadResources = useCallback(() => {
     if (!scopeReady) return
@@ -1212,6 +1238,22 @@ export const K8sPanel: React.FC<K8sPanelProps> = ({
         <span className="k8s-scope-kind">
           {mode === 'helm' ? t('k8sModeHelm') : t(KIND_LABEL[kind])}
         </span>
+        {version && (version.serverVersion || version.clientVersion) && (
+          <span
+            className="k8s-scope-ver"
+            title={[
+              version.serverVersion
+                ? `${t('k8sServerVersion')}: ${version.serverVersion}`
+                : `${t('k8sServerVersion')}: ${t('k8sVersionUnreachable')}`,
+              version.clientVersion ? `${t('k8sClientVersion')}: ${version.clientVersion}` : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          >
+            <Icon name="server" size={11} />
+            {version.serverVersion ?? version.clientVersion}
+          </span>
+        )}
         <Icon name="chevronDown" size={12} className="k8s-scope-chev" />
       </button>
 
@@ -1358,6 +1400,10 @@ export const K8sPanel: React.FC<K8sPanelProps> = ({
                 r.detail ? `\n${r.detail}` : ''
               }${r.node ? `\n${r.node}` : ''}`}
             >
+              <span
+                className={`k8s-state-mark ${statusTone(r.status)}`}
+                title={`${t('k8sStatus')}: ${r.status}`}
+              />
               <span className="k8s-icon">
                 <Icon name="boxes" size={14} />
               </span>
@@ -1372,7 +1418,6 @@ export const K8sPanel: React.FC<K8sPanelProps> = ({
                 {r.node && <div className="k8s-node">{r.node}</div>}
               </div>
               <div className="k8s-chips">
-                <span className={`k8s-chip ${statusTone(r.status)}`}>{r.status}</span>
                 {r.ready && <span className="k8s-chip muted">{r.ready}</span>}
                 {r.restarts > 0 && (
                   <span className="k8s-chip bad" title={t('k8sRestarts', { n: r.restarts })}>
@@ -1398,6 +1443,10 @@ export const K8sPanel: React.FC<K8sPanelProps> = ({
                 r.updated ? `\n${r.updated}` : ''
               }\n\n${t('k8sHelmValuesHint')}`}
             >
+              <span
+                className={`k8s-state-mark ${statusTone(r.status)}`}
+                title={`${t('k8sStatus')}: ${r.status}`}
+              />
               <span className="k8s-icon">
                 <Icon name="package" size={14} />
               </span>
@@ -1414,7 +1463,6 @@ export const K8sPanel: React.FC<K8sPanelProps> = ({
                 </div>
               </div>
               <div className="k8s-chips">
-                <span className={`k8s-chip ${statusTone(r.status)}`}>{r.status}</span>
                 <span className="k8s-chip muted">r{r.revision}</span>
               </div>
             </div>

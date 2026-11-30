@@ -74,7 +74,9 @@ test('the panel opens in All namespaces and shows the row YAML', async ({ page }
   const row = page.locator('.k8s-item')
   await expect(row).toHaveCount(1)
   await expect(row).toContainText('web-0')
-  await expect(row.locator('.k8s-chip.ok')).toHaveText('Running')
+  await expect(row.locator('.k8s-state-mark.ok')).toHaveCount(1)
+  await expect(row.locator('.k8s-state-mark')).toHaveAttribute('title', 'Status: Running')
+  await expect(page.locator('.k8s-scope-ver')).toContainText('v1.31.0')
   await expect(row).toContainText('1/1')
   // The image and the node are separate lines, not one "image · node" string.
   await expect(row.locator('.k8s-detail')).toHaveText('nginx:1.29')
@@ -94,6 +96,31 @@ test('the panel opens in All namespaces and shows the row YAML', async ({ page }
   const named = (await invokedCalls(page)).filter((c) => c.cmd === 'k8s_list_resources')
   // All namespaces is sent as `null` (kubectl's --all-namespaces).
   expect(named[0]?.args).toMatchObject({ kind: 'pods', namespace: null, context: 'prod' })
+})
+
+test('shows the cluster version and a leading status dot on each row', async ({ page }) => {
+  await boot(page, 'apps', {
+    pods: [
+      { ...POD, restarts: 0 },
+      { ...POD, name: 'web-1', status: 'CrashLoopBackOff', ready: '0/1', restarts: 3 },
+    ],
+  })
+
+  // Server version is read out in the scope bar (server preferred over client).
+  await expect(page.locator('.k8s-scope-ver')).toContainText('v1.31.0')
+
+  const rows = page.locator('.k8s-item')
+  // Each row leads with a colored status dot; the tone follows the status word,
+  // and the status word no longer duplicates as a chip on the right.
+  await expect(rows.first().locator('.k8s-state-mark.ok')).toHaveCount(1)
+  await expect(rows.first().locator('.k8s-state-mark')).toHaveAttribute('title', 'Status: Running')
+  await expect(rows.nth(1).locator('.k8s-state-mark.bad')).toHaveCount(1)
+  await expect(rows.nth(1).locator('.k8s-state-mark')).toHaveAttribute(
+    'title',
+    'Status: CrashLoopBackOff',
+  )
+  // Running row keeps only its ready chip — the status chip moved to the dot.
+  await expect(rows.first().locator('.k8s-chip')).toHaveCount(1)
 })
 
 /** Replace the manifest tab's Monaco text: focus it, select all, insert. */
@@ -816,7 +843,8 @@ test('helm releases list, read values, roll back and install', async ({ page }) 
   const rows = page.locator('.k8s-item')
   await expect(rows).toHaveCount(2)
   await expect(rows.first()).toContainText('nginx-1.2.3')
-  await expect(rows.nth(1).locator('.k8s-chip.bad')).toHaveText('failed')
+  await expect(rows.nth(1).locator('.k8s-state-mark.bad')).toHaveCount(1)
+  await expect(rows.nth(1).locator('.k8s-state-mark')).toHaveAttribute('title', 'Status: failed')
 
   // A click opens the values in their own tab; the tab names the release.
   await rows.first().click()

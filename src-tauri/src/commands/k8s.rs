@@ -6,8 +6,9 @@
 
 use super::*;
 use crate::k8s_host::{
-  exec_kubectl, kubectl_argv, parse_contexts, parse_namespaces, parse_resources, spawn_logs_stream,
-  K8sContext, K8sHostRef, K8sLogPoll, K8sNamespace, K8sResource, RESOURCE_KINDS,
+  exec_kubectl, kubectl_argv, parse_contexts, parse_namespaces, parse_resources, parse_version,
+  spawn_logs_stream, K8sContext, K8sHostRef, K8sLogPoll, K8sNamespace, K8sResource,
+  K8sVersionInfo, RESOURCE_KINDS,
 };
 use serde_json::Value;
 
@@ -116,6 +117,35 @@ pub async fn k8s_list_resources(
   let json: Value = serde_json::from_slice(&out)
     .map_err(|e| format!("kubectl returned invalid {kind} JSON: {e}"))?;
   Ok(parse_resources(kind, &json))
+}
+
+/// Client and server versions for the selected context (`kubectl version -o json`).
+/// A server that cannot be reached still yields the client version, so the panel
+/// shows it and marks the server unreachable instead of erroring out.
+#[tauri::command]
+pub async fn k8s_server_version(
+  state: tauri::State<'_, AppState>,
+  host: K8sHostRef,
+  context: Option<String>,
+) -> Result<K8sVersionInfo, String> {
+  let argv = context_argv(context.as_deref(), &["version", "-o", "json"]);
+  let (out, err, status) = exec_kubectl(&state, &host, &argv, None)
+    .await
+    .map_err(|e| format!("kubectl is not available on this host: {e}"))?;
+  let text = String::from_utf8_lossy(&out).trim().to_string();
+  // Unreachable server → non-zero exit, but stdout still carries clientVersion.
+  // Parse whatever arrived; only error when there is genuinely no version data.
+  let info = serde_json::from_str::<Value>(&text)
+    .ok()
+    .map(|v| parse_version(&v))
+    .unwrap_or(K8sVersionInfo {
+      client_version: None,
+      server_version: None,
+    });
+  if info.client_version.is_none() && info.server_version.is_none() {
+    return Err(failure("version", &err, status));
+  }
+  Ok(info)
 }
 
 /// The object's full YAML, for the read-only describe modal.
