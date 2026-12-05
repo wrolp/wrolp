@@ -19,6 +19,8 @@
 
 **Wrolp Terminal** 是基于 Tauri 2 + React 19 + TypeScript 的桌面终端客户端，支持 SSH、Telnet 与串口（COM）。原生后端使用 Rust 编写，通过纯 Rust 异步库 [`russh`](https://github.com/warp-tech/russh) 直连远程服务器。文件传输与远程编辑使用 `russh-sftp`。以 Windows 为主要目标平台 —— 发布打包目标仅为 MSI —— 但也可以在 Linux / macOS 上运行与开发。
 
+> 📖 **完整文档**：[wrolp.github.io](https://wrolp.github.io)
+
 > **说明**：本 README 记录的是代码当前的状态，而非路线图。如有出入，以代码为准。
 
 ## ✨ 功能亮点

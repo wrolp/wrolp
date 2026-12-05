@@ -15,9 +15,11 @@
   <img src="https://img.shields.io/badge/built%20with-Tauri%202%20%2B%20Rust-ff4124?style=flat-square" alt="Built with Tauri" />
 </p>
 
-[中文文档](./README.zh.md) · [English](#)
+[English](#) · [中文文档](./README.zh.md)
 
 **Wrolp Terminal** is a Tauri 2 + React 19 + TypeScript desktop terminal client for SSH, Telnet and serial (COM) ports. The native backend is written in Rust and connects directly to remote servers using the pure-Rust async [`russh`](https://github.com/warp-tech/russh) library. File transfer and remote editing use `russh-sftp`. Windows is the primary target — the release bundle target is MSI only — but the app runs and can be developed on Linux/macOS too.
+
+> 📖 **Full documentation**: [wrolp.github.io](https://wrolp.github.io)
 
 > **Note**: This README tracks the current state of the code, not a roadmap. When in doubt, trust the code.
 
