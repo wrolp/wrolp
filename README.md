@@ -17,7 +17,7 @@
 
 [English](#) · [中文文档](./README.zh.md)
 
-**Wrolp Terminal** is a Tauri 2 + React 19 + TypeScript desktop terminal client for SSH, Telnet and serial (COM) ports. The native backend is written in Rust and connects directly to remote servers using the pure-Rust async [`russh`](https://github.com/warp-tech/russh) library. File transfer and remote editing use `russh-sftp`. Windows is the primary target — the release bundle target is MSI only — but the app runs and can be developed on Linux/macOS too.
+**Wrolp Terminal** is a Tauri 2 + React 19 + TypeScript desktop terminal and remote-ops client for SSH, Telnet, serial (COM) ports, VNC/SPICE remote consoles and BMC (IPMI 2.0 SOL). The native backend is written in Rust and connects directly to remote servers using the pure-Rust async [`russh`](https://github.com/warp-tech/russh) library. File transfer and remote editing use `russh-sftp`. Windows is the primary target — the release bundle target is MSI only — but the app runs and can be developed on Linux/macOS too.
 
 > 📖 **Full documentation**: [wrolp.github.io](https://wrolp.github.io)
 
@@ -27,6 +27,8 @@
 
 - 🖥️ **Multi-tab SSH terminal** with xterm.js, password/key auth, and a keepalive-driven health indicator
 - 🔌 **Telnet & serial (COM)** — plain-TCP sessions with IAC negotiation, and serial ports with auto-detected baud rate
+- 🖼️ **VNC & SPICE remote consoles** — pure-Rust RFB 3.8 / SPICE clients on a WebGL canvas, with clipboard, cursor and an optional SSH jump-host tunnel
+- 🖧 **BMC / IPMI 2.0 SOL console** — RMCP+ RAKP handshake and bidirectional Serial-over-LAN streaming
 - 🔀 **SSH tunnels** — save local port-forwarding rules per connection and start/stop them from the sidebar
 - 💻 **Local terminal** — open shells on your own machine and browse local files, side by side with remote tabs
 - 📂 **SFTP file manager** — upload/download with pause & resume, remote file tree
@@ -72,7 +74,7 @@
 
 ### SSH terminal
 
-- **Connection management**: CRUD connection profiles, grouping, drag-to-reorder, rename groups. Right-click a connection for connect / edit / delete and split-pane open (right / below); deletes use an in-app confirmation dialog (`ConfirmDialog`), not a browser `confirm()`.
+- **Connection management**: CRUD connection profiles, grouping, drag-to-reorder, rename groups. Right-click a connection for connect / edit / delete and split-pane open (right / below); deletes use an in-app confirmation dialog (`ConfirmDialog`), not a browser `confirm()`. The editor footer also has a **Save & Open** / **Update & Open** button that saves the profile and connects immediately — hidden when the edited connection is already open, since connecting again would just duplicate the tab.
 - **Interactive terminal**: xterm.js rendering per tab, multi-tab switching.
 - **Authentication**: password and SSH key authentication.
 - **PTY**: `xterm-256color` PTY + shell, resize support.
@@ -98,6 +100,21 @@
 - Enumerates available ports with friendly names (USB manufacturer / product, VID:PID); pick one from the list or type a custom port name.
 - Configurable baud rate, data bits, stop bits, parity and flow control; the baud rate can also be picked from a dropdown of common values.
 - **Baud-rate auto-detection**: UART has no clock line and no negotiation, so the peer's real rate cannot be read. The backend instead probes each common rate, listens (nudging silent devices with a newline) and scores how much the received bytes look like terminal text — results come back ranked with a confidence score and a sample preview.
+
+### Remote consoles (VNC & SPICE)
+
+- **VNC (RFB 3.8)**: a pure-Rust RFB client (`vnc_rfb.rs`) with `none` / `vnc` / `vencrypt` authentication. The backend decodes frames into a per-tab `video_frames` ring; the frontend `VncCanvas` polls it with `requestAnimationFrame` (up to ~60 Hz), passing the last rendered frame sequence so stale frames are dropped before the wire round-trip — latency stays capped even when the UI cannot keep up.
+- **SPICE**: a full SPICE client (`spice_client.rs`) — link/auth handshake (RSA-OAEP ticket), display decoding (bitmap / LZ / QUIC / JPEG with a pixmap cache), client-mouse-mode input, a cursor channel and a VDagent port channel. Ships with a QEMU QUIC decoder (`spice_quic.rs`) and a US scancode table.
+- **One canvas, two protocols**: `VncCanvas.tsx` hosts both. Pixels are uploaded straight into a WebGL2 texture from the backend's `ArrayBuffer` (no `ImageData` copy, no 2D-canvas re-upload); the canvas keeps the server's native resolution and CSS does the scaling. Keyboard / mouse are translated into the protocol's input events (RFB keysyms / SPICE scancodes; RFB pointer mask / absolute SPICE position). SPICE batches every event produced within one animation frame into a single `spiceInput` IPC.
+- **Clipboard in both directions** (SPICE): host → guest via the VDagent or simulated typing; guest → host via `CLIPBOARD_GRAB` / `REQUEST` / `DATA` written to the host clipboard. The frame header carries a `CLIPBOARD_AGENT` flag, so the canvas only offers its paste button when the guest has no agent.
+- **SSH jump-host tunnel**: either console can carry its traffic inside `direct-tcpip` channels of a saved SSH connection — pick the jump host in the connection editor's "via tunnel" picker (remote endpoint defaults to `127.0.0.1`), so a display server that only listens on loopback is reachable. All SPICE channels ride the same tunnel.
+- Both open as their own tab mounted on `VncCanvas`, share the reconnect / floating-pane lifecycle, and show a real protocol label on the welcome page.
+
+### BMC / IPMI 2.0 SOL
+
+- A pure-Rust IPMI 2.0 / RMCP+ client (`bmc_ipmi.rs`) driving a **Serial-over-LAN** console: RAKP handshake (SHA-1 and SHA-256 cipher suites), SOL payload activation with flag and contention retries, bidirectional streaming with keep-alive, and guaranteed payload / session cleanup. Defaults to port 623, password authentication only.
+- Renders in the regular terminal tab — the SOL byte stream is terminal text — so the xterm view, recording and reconnect flow all apply.
+- **Hidden entry**: the console has not been verified against real hardware yet, so the "BMC" option is not shown in the connection editor's "create new" list (`BMC_ENTRY_VISIBLE`). Saved BMC connections still open normally. A developer-only IPMI simulator ships as `cargo run --bin ipmi_sim` for local testing.
 
 ### SFTP file management
 
@@ -207,7 +224,7 @@
 
 - Custom titlebar (window `decorations: false`); window geometry/opacity persisted (`window.json`).
 - **System tray** (on by default, switchable in Settings): closing the window parks the app (and its live sessions) in the tray while the icon is shown; with it hidden, closing quits. Tray menu: show/hide the window, hide the tray icon itself (with a confirmation that points back to Settings), switch to any open session, reopen a recently used connection or local terminal, and quit (with a confirmation).
-- Auto-updater (GitHub release endpoint — set a real `pubkey` in `tauri.conf.json` before shipping).
+- Auto-updater (GitHub release endpoint — set a real `pubkey` in `tauri.conf.json` before shipping). An **auto-check on launch** toggle in Settings controls whether a new version is probed at startup; the manual "Check for Updates" action is unaffected.
 - Persistent connection configs (`connections.json`, encrypted — it also stores workspaces) and SQLite DB (`wrolp.db`, WAL mode) under the OS config dir + `wrolp-terminal/`.
 
 ### Keyboard shortcuts

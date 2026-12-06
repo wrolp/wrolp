@@ -17,7 +17,7 @@
 
 [English](./README.md) · [中文](#)
 
-**Wrolp Terminal** 是基于 Tauri 2 + React 19 + TypeScript 的桌面终端客户端，支持 SSH、Telnet 与串口（COM）。原生后端使用 Rust 编写，通过纯 Rust 异步库 [`russh`](https://github.com/warp-tech/russh) 直连远程服务器。文件传输与远程编辑使用 `russh-sftp`。以 Windows 为主要目标平台 —— 发布打包目标仅为 MSI —— 但也可以在 Linux / macOS 上运行与开发。
+**Wrolp Terminal** 是基于 Tauri 2 + React 19 + TypeScript 的桌面终端与远程运维客户端，支持 SSH、Telnet、串口（COM）、VNC / SPICE 远程控制台与 BMC（IPMI 2.0 SOL）。原生后端使用 Rust 编写，通过纯 Rust 异步库 [`russh`](https://github.com/warp-tech/russh) 直连远程服务器。文件传输与远程编辑使用 `russh-sftp`。以 Windows 为主要目标平台 —— 发布打包目标仅为 MSI —— 但也可以在 Linux / macOS 上运行与开发。
 
 > 📖 **完整文档**：[wrolp.github.io](https://wrolp.github.io)
 
@@ -27,6 +27,8 @@
 
 - 🖥️ **多标签 SSH 终端** — 基于 xterm.js，支持密码 / 密钥认证与基于保活的连接状态指示
 - 🔌 **Telnet 与串口（COM）** — 带 IAC 协商的纯 TCP 会话，以及支持波特率自动检测的串口
+- 🖼️ **VNC 与 SPICE 远程控制台** — 纯 Rust 实现的 RFB 3.8 / SPICE 客户端，WebGL 画布渲染，支持剪贴板、光标与可选的 SSH 跳板隧道
+- 🖧 **BMC / IPMI 2.0 SOL 控制台** — RMCP+ RAKP 握手与双向串口转网口（SOL）流式透传
 - 🔀 **SSH 隧道** — 按连接保存本地端口转发规则，可在侧栏启停
 - 💻 **本地终端** — 在本机打开 Shell 并浏览本地文件，与远程标签并排使用
 - 📂 **SFTP 文件管理** — 上传 / 下载支持暂停与续传，远程文件树浏览
@@ -72,7 +74,7 @@
 
 ### SSH 终端
 
-- **连接管理**：增删改查连接配置、分组、拖拽排序、重命名分组。可右键连接进行连接 / 编辑 / 删除与分栏打开（右 / 下）；删除使用应用内确认对话框（`ConfirmDialog`），而非浏览器的 `confirm()`。
+- **连接管理**：增删改查连接配置、分组、拖拽排序、重命名分组。可右键连接进行连接 / 编辑 / 删除与分栏打开（右 / 下）；删除使用应用内确认对话框（`ConfirmDialog`），而非浏览器的 `confirm()`。编辑器底部还提供 **保存后打开** / **更新后打开** 按钮，保存配置后立即连接——当编辑的连接已处于打开状态时隐藏，因为再次连接只会重复打开标签。
 - **交互式终端**：每个标签使用 xterm.js 渲染，支持多标签切换。
 - **认证方式**：支持密码与 SSH 密钥认证。
 - **PTY**：`xterm-256color` PTY + Shell，支持窗口大小调整。
@@ -98,6 +100,21 @@
 - 枚举可用端口并显示友好名称（USB 厂商 / 产品名、VID:PID）；可从列表选择，也可手动输入端口名。
 - 可配置波特率、数据位、停止位、校验位与流控；波特率也可从常用值下拉框中选取。
 - **波特率自动检测**：UART 没有时钟线也没有协商机制，因此无法读取对端的真实速率。后端改为逐个探测常用速率，监听（对静默设备发送换行试探）并对收到的字节像终端文本的程度打分 —— 结果按置信度排序返回，并附带样本预览。
+
+### 远程控制台（VNC 与 SPICE）
+
+- **VNC（RFB 3.8）**：纯 Rust 实现的 RFB 客户端（`vnc_rfb.rs`），支持 `none` / `vnc` / `vencrypt` 认证。后端解码后推入按标签隔离的 `video_frames` 环形缓冲；前端 `VncCanvas` 以 `requestAnimationFrame` 轮询（最高约 60 Hz），并带上最后渲染的帧序号，让过期帧在网络往返前就被丢弃——即使 UI 跟不上，延迟也始终受控。
+- **SPICE**：完整的 SPICE 客户端（`spice_client.rs`）—— link/auth 握手（RSA-OAEP ticket）、显示解码（bitmap / LZ / QUIC / JPEG，带 pixmap 缓存）、client mouse mode 输入、cursor 通道与 VDagent port 通道。随附 QEMU QUIC 解码器（`spice_quic.rs`）与 US 扫描码表。
+- **一套画布，两种协议**：`VncCanvas.tsx` 同时承载两者。像素从后端返回的 `ArrayBuffer` 直接上传到 WebGL2 纹理（无 `ImageData` 拷贝、无 2D 画布重传）；画布保持服务器原生分辨率，由 CSS 负责缩放。键盘 / 鼠标被翻译成对应协议的输入事件（RFB keysym / SPICE 扫描码；RFB 指针掩码 / SPICE 绝对坐标）。SPICE 把一帧动画内产生的所有事件合并成一次 `spiceInput` IPC。
+- **双向剪贴板**（SPICE）：主机 → 客机经 VDagent 或模拟键入；客机 → 主机经 `CLIPBOARD_GRAB` / `REQUEST` / `DATA` 写入主机剪贴板。帧头带 `CLIPBOARD_AGENT` 标志，客机没有 agent 时画布只提供粘贴按钮。
+- **SSH 跳板隧道**：两种控制台都可把流量承载在已保存 SSH 连接的 `direct-tcpip` 通道内——在连接编辑器的「经隧道」选择器里挑选跳板机（远端端点默认 `127.0.0.1`），即可访问只监听 loopback 的显示服务。SPICE 的所有通道都走同一条隧道。
+- 两者都作为独立标签打开（挂载在 `VncCanvas` 上），共用重连与浮动窗口生命周期，并在首页显示真实协议标签。
+
+### BMC / IPMI 2.0 SOL
+
+- 纯 Rust 实现的 IPMI 2.0 / RMCP+ 客户端（`bmc_ipmi.rs`），驱动 **串口转网口（SOL）** 控制台：RAKP 握手（SHA-1 与 SHA-256 加密套件）、带 flag 与争用重试的 SOL payload 激活、带 keep-alive 的双向流式透传，以及有保证的 payload / 会话清理。默认端口 623，仅密码认证。
+- 在常规终端标签中渲染——SOL 字节流就是终端文本——因此 xterm 视图、录制与重连流程全部适用。
+- **隐藏入口**：该控制台尚未在真实硬件上验证，因此连接编辑器的「新建」列表里不显示「BMC」选项（`BMC_ENTRY_VISIBLE`），但已保存的 BMC 连接仍可正常打开。随附仅用于开发者的 IPMI 模拟器 `cargo run --bin ipmi_sim`，供本地测试。
 
 ### SFTP 文件管理
 
@@ -207,7 +224,7 @@
 
 - 自定义标题栏（窗口 `decorations: false`）；窗口位置 / 尺寸 / 透明度持久化（`window.json`）。
 - **系统托盘**（默认显示，可在设置中关闭）：托盘图标显示时关闭窗口会让应用（含其中的会话）留在托盘；图标隐藏时关闭即退出。托盘菜单可显示 / 隐藏窗口、隐藏托盘图标本身（需确认，并提示可在设置中重新开启）、切换到任意打开的会话、重新打开最近使用的连接或本地终端，以及退出（需确认）。
-- 自动更新（GitHub Release 端点 —— 发布前需在 `tauri.conf.json` 中设置真实 `pubkey`）。
+- 自动更新（GitHub Release 端点 —— 发布前需在 `tauri.conf.json` 中设置真实 `pubkey`）。设置中的 **启动时自动检测更新** 开关控制是否在启动时探测新版本；手动的「检查更新」不受影响。
 - 持久化的连接配置（`connections.json`，已加密 —— 同时保存工作区）与 SQLite 数据库（`wrolp.db`，WAL 模式）存放在 OS 配置目录下的 `wrolp-terminal/`。
 
 ### 快捷键
