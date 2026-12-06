@@ -249,6 +249,33 @@ export function VncCanvas({
   // flip the state (a `false` initial value would compare equal and leave the
   // paste button hidden forever).
   const clipboardAgentRef = useRef<boolean | null>(null)
+  // The backend's verdict on "a key went out and the guest painted nothing for
+  // two seconds". Shown as a badge: without it "typing is ignored" and "the
+  // picture is frozen" are visually identical.
+  const [noEcho, setNoEcho] = useState(false)
+  const noEchoRef = useRef(false)
+
+  // While the backend reports "keys are not being echoed", pull the tab's
+  // diagnostics so the canvas names the reason itself. A frozen picture is the
+  // one symptom whose cause is never on screen, and a screenshot is usually all
+  // a bug report carries.
+  useEffect(() => {
+    if (kind !== 'spice' || !noEcho) return
+    let stopped = false
+    const pull = () => {
+      spiceDiagLines(tabId)
+        .then((lines) => {
+          if (!stopped) setDiagLines(lines.slice(-3))
+        })
+        .catch(() => {})
+    }
+    pull()
+    const id = window.setInterval(pull, 1000)
+    return () => {
+      stopped = true
+      window.clearInterval(id)
+    }
+  }, [kind, tabId, noEcho])
 
   // The connect effect must not re-run because the parent handed us a fresh
   // object literal; read the latest config/status callback through refs.
@@ -277,6 +304,8 @@ export function VncCanvas({
     setRemotePointer(false)
     localPosRef.current = null
     overlayDirtyRef.current = false
+    noEchoRef.current = false
+    setNoEcho(false)
     setDiagLines([])
     lastSeqRef.current = 0
 
@@ -396,7 +425,12 @@ export function VncCanvas({
     let rafId = 0
     let stopped = false
     const canvas = canvasRef.current
-    const renderer = canvas ? createFrameRenderer(canvas, kind === 'spice') : null
+    // Deliberately NOT WebGL for SPICE: when the WebView2 GPU context is lost
+    // (driver reset, RDP session, sleep/wake) every later `texSubImage2D` is a
+    // silent no-op — no exception, no lost-context event we act on — and the
+    // console keeps accepting input while the picture never updates again. The
+    // 2D path costs one `ImageData` copy per frame and cannot fail that way.
+    const renderer = canvas ? createFrameRenderer(canvas, false) : null
     if (!renderer) return
     // One-shot: make the canvas the keyboard target as soon as the session
     // proves alive, but never steal focus from another control.
@@ -463,6 +497,7 @@ export function VncCanvas({
     const SPICE_FLAG_CURSOR = 1 << 1
     const SPICE_FLAG_CURSOR_SHAPE = 1 << 2
     const SPICE_FLAG_CLIPBOARD_AGENT = 1 << 3
+    const SPICE_FLAG_NO_ECHO = 1 << 4
 
     /** Paint one `poll_spice_frame` response (frame and/or pointer). */
     const paintSpiceBlob = (buf: ArrayBuffer) => {
@@ -475,6 +510,11 @@ export function VncCanvas({
       if (agentConnected !== clipboardAgentRef.current) {
         clipboardAgentRef.current = agentConnected
         setClipboardAgent(agentConnected)
+      }
+      const stalled = (flags & SPICE_FLAG_NO_ECHO) !== 0
+      if (stalled !== noEchoRef.current) {
+        noEchoRef.current = stalled
+        setNoEcho(stalled)
       }
 
       if (flags & SPICE_FLAG_FRAME) {
@@ -951,6 +991,29 @@ export function VncCanvas({
           }}
         />
       )}
+      {kind === 'spice' && noEcho && (
+        // The backend measured "key sent, nothing painted for 2 s". Saying it
+        // turns an indistinguishable pair ("keys ignored" / "picture frozen")
+        // into one visible fact.
+        <div
+          className="vnc-no-echo"
+          style={{
+            position: 'absolute',
+            top: 8,
+            left: 8,
+            padding: '3px 10px',
+            fontSize: 12,
+            lineHeight: 1.6,
+            color: '#ffd7d7',
+            background: 'rgba(120,24,24,0.85)',
+            border: '1px solid rgba(255,120,120,0.5)',
+            borderRadius: 4,
+            pointerEvents: 'none',
+          }}
+        >
+          {t('spiceNoEcho')}
+        </div>
+      )}
       {kind === 'spice' && frameMeta && clipboardAgent === false && (
         // No guest agent: its own Ctrl+V can only reach the guest's clipboard,
         // so the host clipboard gets an explicit button (the shortcut would
@@ -983,6 +1046,27 @@ export function VncCanvas({
         >
           {t('paste')}
         </button>
+      )}
+      {kind === 'spice' && noEcho && diagLines.length > 0 && (
+        // The last diagnostics under the badge: they say which image/opcode was
+        // skipped, which is the reason a "frozen" console is not updating.
+        <pre
+          style={{
+            position: 'absolute',
+            top: 38,
+            left: 8,
+            maxWidth: '72%',
+            margin: 0,
+            color: '#e6bcbc',
+            fontSize: 11,
+            lineHeight: 1.5,
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-all',
+            pointerEvents: 'none',
+          }}
+        >
+          {diagLines.join('\n')}
+        </pre>
       )}
       {!frameMeta && !failed && (
         <>

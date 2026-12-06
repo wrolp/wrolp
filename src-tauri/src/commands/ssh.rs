@@ -599,6 +599,10 @@ pub async fn connect(
       let mut ssh_config = client::Config::default();
       ssh_config.keepalive_interval = Some(ka_interval);
       ssh_config.keepalive_max = ka_max as usize;
+      // Skip Nagle: an interactive shell sends one tiny packet per keystroke,
+      // and waiting for the previous one's ACK (delayed by the peer) showed up as
+      // "typing lags behind". Same reason the tunnel carrier sets it.
+      ssh_config.nodelay = true;
       let ssh_config = Arc::new(ssh_config);
 
       let mut handle =

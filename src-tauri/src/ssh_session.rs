@@ -836,6 +836,10 @@ pub struct SpiceSession {
   /// Whether the guest's VDagent is connected — false means paste must fall back
   /// to typing key events. Updated live by the port-channel task.
   pub agent_available: std::sync::Arc<std::sync::atomic::AtomicBool>,
+  /// True while a keystroke has been sent but the guest painted nothing for
+  /// seconds — the frontend shows it on the canvas, because "typing does
+  /// nothing" and "the picture is frozen" look identical without it.
+  pub echo_missing: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 // ==================== P6: Jump host / Docker targets ====================

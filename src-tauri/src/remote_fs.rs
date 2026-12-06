@@ -308,7 +308,14 @@ pub async fn open_via_ssh_handle(
     utf8_tail_out: Vec::new(),
     utf8_tail_err: Vec::new(),
   };
-  let ssh_config = Arc::new(client::Config::default());
+  // Carrier session for tunneled VNC / SPICE channels. Every keystroke rides it
+  // as a tiny write, so Nagle has to be off: russh defaults to `nodelay = false`,
+  // and with the peer's delayed ACK a single key could wait up to 40 ms — which
+  // on a text console (each character needs a visible echo) reads as "typing is
+  // unresponsive".
+  let mut ssh_config = client::Config::default();
+  ssh_config.nodelay = true;
+  let ssh_config = Arc::new(ssh_config);
   let mut handle = tokio::time::timeout(
     std::time::Duration::from_secs(20),
     client::connect(ssh_config, (config.host.as_str(), config.port), handler),

@@ -434,6 +434,11 @@ impl RfbClient {
       Ok(Err(e)) => return Err(format!("VNC connect to {} failed: {}", addr, e)),
       Err(_) => return Err(format!("VNC connect to {} timed out", addr)),
     };
+    // Pointer/keyboard packets are a handful of bytes each; Nagle would batch
+    // them behind the previous packet's ACK and make input feel laggy.
+    if let Err(e) = stream.set_nodelay(true) {
+      eprintln!("[vnc] set_nodelay on {addr} failed: {e} (input may lag)");
+    }
     Self::connect_over(stream, auth, password).await
   }
 

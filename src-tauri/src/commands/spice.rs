@@ -210,6 +210,10 @@ pub async fn connect_spice(
   // Paste path decision: the port-channel task flips this to true once the
   // guest agent opens the port. Until then `spice_paste_text` types key events.
   let agent_available = Arc::new(AtomicBool::new(false));
+  // "A key was sent and nothing came back": set by the echo probe below, read
+  // by `poll_spice_frame` so the canvas can say so instead of leaving the user
+  // guessing between "input is dead" and "the picture is frozen".
+  let echo_missing = Arc::new(AtomicBool::new(false));
 
   {
     let mut sessions = state.spice_sessions.lock().map_err(|e| e.to_string())?;
@@ -233,6 +237,7 @@ pub async fn connect_spice(
         cursor: cursor_handle,
         port_control_tx,
         agent_available: agent_available.clone(),
+        echo_missing: echo_missing.clone(),
       },
     );
   }
@@ -336,12 +341,20 @@ pub async fn connect_spice(
     // half-open TCP link sends nothing back, so "input just went in but
     // nothing at all came out" is the only signal we have.
     let last_input = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // Echo probe: the timestamp + code of the last key *down* we sent, cleared
+    // again as soon as the guest paints anything. A text console answers every
+    // keystroke with an echo, so the gap between the two log lines is exactly
+    // "did it get there, and did anything come back".
+    let key_at = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let key_code = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
     // Input pump: awaits writes outside any select so a pointer event can
     // never cancel a packet halfway through the socket. The other branches
     // keep the inputs socket drained and answer SET_ACK / PING, and steer the
     // pointer toward the host target whenever the guest cursor moves.
     let pump_input = last_input.clone();
+    let pump_key_at = key_at.clone();
+    let pump_key_code = key_code.clone();
     tauri::async_runtime::spawn(async move {
       let cursor_notify = writer.cursor_notify_handle();
       loop {
@@ -354,7 +367,13 @@ pub async fn connect_spice(
               // key so "does typing reach the backend at all" is answerable
               // from the dev console without a debugger.
               match writer.send_key(code, down).await {
-                Ok(()) => eprintln!("[spice] tab {tab_id_u32} key code=0x{code:03x} down={down}"),
+                Ok(()) => {
+                  eprintln!("[spice] tab {tab_id_u32} key code=0x{code:03x} down={down}");
+                  if down {
+                    pump_key_code.store(code, Ordering::Relaxed);
+                    pump_key_at.store(now_ms(), Ordering::Relaxed);
+                  }
+                }
                 Err(e) => eprintln!("[spice] tab {tab_id_u32} key send FAILED: {e}"),
               }
             }
@@ -411,6 +430,9 @@ pub async fn connect_spice(
     let mut last_rx = tokio::time::Instant::now();
     let mut suspect = false;
     let mut watchdog = tokio::time::interval(std::time::Duration::from_secs(5));
+    // Faster companion to the watchdog: reports a keystroke that produced no
+    // paint at all, which is the one case that needs saying out loud.
+    let mut echo_check = tokio::time::interval(std::time::Duration::from_millis(400));
     loop {
       tokio::select! {
         _ = &mut shutdown_rx => break,
@@ -426,6 +448,18 @@ pub async fn connect_spice(
             );
           }
         }
+        _ = echo_check.tick() => {
+          let at = key_at.load(Ordering::Relaxed);
+          if at != 0 && now_ms().saturating_sub(at) > 2_000 {
+            key_at.store(0, Ordering::Relaxed);
+            echo_missing.store(true, Ordering::Relaxed);
+            eprintln!(
+              "[spice] tab {tab_id_u32} no paint 2s after key 0x{:03x} — the guest never \
+               reacted (key not applied? try pressing Shift and watch for a modifiers line)",
+              key_code.load(Ordering::Relaxed)
+            );
+          }
+        }
         result = reader.poll_display(&mut full_frame) => {
           match result {
             Ok(Some(rect)) => {
@@ -433,6 +467,21 @@ pub async fn connect_spice(
               // link is alive.
               last_rx = tokio::time::Instant::now();
               suspect = false;
+              // Echo probe: this paint is the guest reacting to the last key.
+              echo_missing.store(false, Ordering::Relaxed);
+              let at = key_at.swap(0, Ordering::Relaxed);
+              if at != 0 {
+                eprintln!(
+                  "[spice] tab {tab_id_u32} echo {} ms after key 0x{:03x} ({}x{} at {},{} \
+                   — input and display both work)",
+                  now_ms().saturating_sub(at),
+                  key_code.load(Ordering::Relaxed),
+                  rect.w,
+                  rect.h,
+                  rect.x,
+                  rect.y
+                );
+              }
               dirty = Some(dirty.map_or(rect, |d| d.union(&rect)));
             }
             Ok(None) => {
@@ -451,6 +500,12 @@ pub async fn connect_spice(
               );
               break;
             }
+          }
+          // Whatever the client had to skip is the best explanation for a
+          // picture that stopped updating; the canvas shows these lines while
+          // the echo probe reports a stalled console.
+          if let Some(note) = reader.take_skip_note() {
+            spice_diag(&app, tab_id_u32, note);
           }
         }
         _ = tokio::time::sleep_until(next_tick), if dirty.is_some() => {
@@ -667,6 +722,9 @@ const SPICE_FRAME_FLAG_CURSOR_SHAPE: u32 = 1 << 2;
 /// (the session keeps it synced). The canvas shows its fallback paste button
 /// only while this is clear — no extra IPC just to ask.
 const SPICE_FRAME_FLAG_CLIPBOARD_AGENT: u32 = 1 << 3;
+/// A keystroke went out and the guest painted nothing for two seconds. The
+/// canvas says so: "no echo" and "frozen picture" are otherwise the same view.
+const SPICE_FRAME_FLAG_NO_ECHO: u32 = 1 << 4;
 
 /// The pointer half of a response, copied out of the shared state.
 struct CursorBlob {
@@ -706,12 +764,13 @@ pub async fn poll_spice_frame(
       .and_then(|ring| ring.pull_newest(last_seq))
   };
 
-  let (cursor, clipboard_agent) = {
+  let (cursor, clipboard_agent, no_echo) = {
     let sessions = state.spice_sessions.lock().map_err(|e| e.to_string())?;
     let Some(session) = sessions.get(&tab_id) else {
-      return Ok(spice_blob(frame, None, false));
+      return Ok(spice_blob(frame, None, false, false));
     };
     let agent = session.agent_available.load(Ordering::Relaxed);
+    let stalled = session.echo_missing.load(Ordering::Relaxed);
     let st = session.cursor.lock().map_err(|e| e.to_string())?;
     // Nothing to draw before the server has reported both a position and a
     // shape; and nothing changed since the caller's last poll means nothing to
@@ -720,7 +779,7 @@ pub async fn poll_spice_frame(
       || st.image.is_none()
       || (st.shape_seq == last_shape_seq && st.pos_seq == last_pos_seq)
     {
-      return Ok(spice_blob(frame, None, agent));
+      return Ok(spice_blob(frame, None, agent, stalled));
     }
     let img = st.image.as_ref().unwrap();
     (
@@ -736,9 +795,10 @@ pub async fn poll_spice_frame(
         rgba: (st.shape_seq != last_shape_seq).then(|| img.rgba.clone()),
       }),
       agent,
+      stalled,
     )
   };
-  Ok(spice_blob(frame, cursor, clipboard_agent))
+  Ok(spice_blob(frame, cursor, clipboard_agent, no_echo))
 }
 
 /// Assemble the header + pixels response.
@@ -746,6 +806,7 @@ fn spice_blob(
   frame: Option<crate::vnc_rfb::PendingFrame>,
   cursor: Option<CursorBlob>,
   clipboard_agent: bool,
+  no_echo: bool,
 ) -> tauri::ipc::Response {
   let frame_len = frame.as_ref().map_or(0, |f| f.rgba.len());
   let cursor_len = cursor
@@ -756,6 +817,9 @@ fn spice_blob(
   let mut flags = 0u32;
   if clipboard_agent {
     flags |= SPICE_FRAME_FLAG_CLIPBOARD_AGENT;
+  }
+  if no_echo {
+    flags |= SPICE_FRAME_FLAG_NO_ECHO;
   }
   let mut seq = 0u64;
   let (mut x, mut y, mut w, mut h, mut frame_w, mut frame_h) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);

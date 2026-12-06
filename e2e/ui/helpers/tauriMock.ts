@@ -237,6 +237,13 @@ export interface TauriMockOptions {
    */
   scanResults?: unknown[]
   /**
+   * Report the backend's "no echo" verdict in the SPICE frame header, so a test
+   * can see the canvas badge without a guest that stops repainting.
+   */
+  noEcho?: boolean
+  /** Lines returned by `spice_diag_lines` (shown under the no-echo badge). */
+  spiceDiagLines?: string[]
+  /**
    * Keep `scan_network` pending until `resolvePendingCall()` is called. Without
    * this the scan is over before the test can look, and nothing covers the UI
    * while it runs (progress read-out, the panel surviving a tab switch).
@@ -526,7 +533,12 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
       view.setUint32(32, u ? u.frameWidth : 0, true)
       view.setUint32(36, u ? u.frameHeight : 0, true)
       view.setUint32(40, frameLen, true)
-      view.setUint32(44, (u ? 1 : 0) | (cursor ? 2 : 0) | (cursorLen ? 4 : 0), true)
+      // bit 3 = guest has a VDagent, bit 4 = "key sent, nothing painted for 2 s"
+      view.setUint32(
+        44,
+        (u ? 1 : 0) | (cursor ? 2 : 0) | (cursorLen ? 4 : 0) | (opts.noEcho ? 16 : 0),
+        true,
+      )
       view.setBigUint64(48, BigInt(cursor ? 1 : 0), true)
       view.setBigUint64(56, BigInt(cursor ? 1 : 0), true)
       view.setInt32(64, cursor ? cursor.x : 0, true)
@@ -657,6 +669,8 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
           }
           case 'read_clipboard_text':
             return opts.clipboardText ?? 'host clipboard text'
+          case 'spice_diag_lines':
+            return opts.spiceDiagLines ?? []
           case 'poll_output': {
             const batch = pollChunks.shift()
             return batch ?? []

@@ -94,3 +94,24 @@ test('a guest without the agent gets a paste button for the host clipboard', asy
   const call = (await invokedCalls(page)).find((c) => c.cmd === 'spice_paste_text')
   expect(call?.args.text).toBe('ls -al')
 })
+
+test('a frozen picture says so instead of leaving typing unexplained', async ({ page }) => {
+  // The frame header carries the backend's "key sent, nothing painted for 2 s"
+  // verdict; the canvas has to surface it, because "keys are ignored" and
+  // "the picture is frozen" look identical otherwise.
+  await installTauriMock(page, {
+    connections: [SPICE_CONN],
+    pollVideo: { width: 4, height: 4 },
+    noEcho: true,
+    spiceDiagLines: [
+      'image type 0 (bitmap format 6) in message 304 is not decoded — its pixels are skipped',
+    ],
+  })
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+
+  await expect(page.locator('.vnc-no-echo')).toBeVisible()
+  // The reason travels with the badge: a screenshot of the pane is then enough
+  // to say *why* nothing repaints.
+  await expect(page.getByText('bitmap format 6', { exact: false })).toBeVisible()
+})

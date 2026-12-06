@@ -139,6 +139,11 @@ const MSG_DISPLAY_SURFACE_DESTROY: u16 = 315;
 // Client → server, display channel
 const MSGC_DISPLAY_INIT: u16 = 101;
 
+// Server → client, inputs channel. `KEY_MODIFIERS` is the guest reporting its
+// *applied* modifier state: the one message that proves inbound key events are
+// reaching the guest rather than being swallowed somewhere on the way.
+const MSG_INPUTS_KEY_MODIFIERS: u16 = 102;
+
 // Client → server, inputs channel
 //
 // `KEY_DOWN`/`KEY_UP` carry the wire scancode (see `encode_scancode`) as a
@@ -169,7 +174,20 @@ const IMAGE_TYPE_LZ_RGB: u8 = 101;
 /// setting (the server encodes them lossy).
 const IMAGE_TYPE_JPEG: u8 = 105;
 
+/// `SPICE_BITMAP_FMT_1BIT_LE` / `_BE` / `4BIT_LE` / `_BE` — paletted glyph and
+/// mask bitmaps. Expanded into 8-bit indices at parse time so the blit path
+/// stays the same.
+const BITMAP_FMT_1BIT_LE: u8 = 1;
+const BITMAP_FMT_1BIT_BE: u8 = 2;
+const BITMAP_FMT_4BIT_LE: u8 = 3;
+const BITMAP_FMT_4BIT_BE: u8 = 4;
 const BITMAP_FMT_8BIT: u8 = 5;
+/// `SPICE_BITMAP_FMT_16BIT` — RGB565. A surface created at 16bpp makes every
+/// bitmap arrive in this format, and skipping them leaves the picture frozen
+/// while input keeps working.
+const BITMAP_FMT_16BIT: u8 = 6;
+/// `SPICE_BITMAP_FMT_24BIT` — 3 bytes per pixel, B/G/R on the wire.
+const BITMAP_FMT_24BIT: u8 = 7;
 const BITMAP_FMT_32BIT: u8 = 8;
 const BITMAP_FMT_RGBA: u8 = 9;
 
@@ -226,6 +244,11 @@ impl SpiceTransport {
           Ok(Err(e)) => return Err(format!("SPICE connect to {addr} failed: {e}")),
           Err(_) => return Err(format!("SPICE connect to {addr} timed out")),
         };
+        // Interactive channel: a keystroke is a few bytes, and Nagle would hold
+        // it until the previous one is ACKed.
+        if let Err(e) = stream.set_nodelay(true) {
+          eprintln!("[spice] set_nodelay on {addr} failed: {e} (typing may lag)");
+        }
         Ok(Box::new(stream))
       }
       SpiceTransport::Ssh { handle, host, port } => {
@@ -389,22 +412,23 @@ impl Channel {
 
   async fn write_msg(&mut self, msg_type: u16, payload: &[u8]) -> Result<(), String> {
     // SpiceDataHeader: serial u64, type u16, size u32, sub_list u32.
-    let mut hdr = [0u8; 18];
-    hdr[8..10].copy_from_slice(&msg_type.to_le_bytes());
-    hdr[10..14].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    //
+    // Header and body go out in a single `write_all`: as two writes they were
+    // two small TCP segments, and Nagle (still on by default) holds the second
+    // one until the first is ACKed — with the peer's delayed ACK that is the
+    // classic 40 ms stall, felt as one keystroke per hiccup on a console where
+    // every character needs a visible echo.
+    let mut out = Vec::with_capacity(18 + payload.len());
+    out.extend_from_slice(&[0u8; 8]); // serial (unused by the server)
+    out.extend_from_slice(&msg_type.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // sub_list
+    out.extend_from_slice(payload);
     self
       .stream
-      .write_all(&hdr)
+      .write_all(&out)
       .await
-      .map_err(|e| format!("SPICE write header failed: {e}"))?;
-    if !payload.is_empty() {
-      self
-        .stream
-        .write_all(payload)
-        .await
-        .map_err(|e| format!("SPICE write payload failed: {e}"))?;
-    }
-    Ok(())
+      .map_err(|e| format!("SPICE write failed: {e}"))
   }
 
   /// Read one message off the socket. Buffered, so dropping this future
@@ -685,6 +709,10 @@ pub struct SpiceClient {
   unhandled_msgs: HashSet<u16>,
   unhandled_images: HashSet<u8>,
   cache_misses: u32,
+  /// The last thing this client had to skip (an undecodable image, an unknown
+  /// op, a cache miss). The session loop drains it into the tab's diagnostics so
+  /// the canvas can show *why* a frame stopped updating.
+  last_skip: Option<String>,
   /// Desktop size as announced by mode / surface create.
   width: u32,
   height: u32,
@@ -790,6 +818,7 @@ impl SpiceClient {
       unhandled_msgs: HashSet::new(),
       unhandled_images: HashSet::new(),
       cache_misses: 0,
+      last_skip: None,
       width: 0,
       height: 0,
       mouse_mode: Arc::new(AtomicU32::new(current_mouse_mode)),
@@ -963,10 +992,12 @@ impl SpiceClient {
       ParsedImage::FromCache(id) => match self.pixmap_cache.get(id) {
         Some(bmp) => Some(bmp),
         None => {
+          let note = format!("pixmap cache miss for image {id} — nothing drawn for it");
           if self.cache_misses < 5 {
             self.cache_misses += 1;
-            eprintln!("[spice] pixmap cache miss for image {id} — nothing drawn for it");
+            eprintln!("[spice] {note}");
           }
+          self.last_skip = Some(note);
           None
         }
       },
@@ -989,19 +1020,38 @@ impl SpiceClient {
     if !matches!(img, ParsedImage::Other) {
       return;
     }
+    // Always recorded (not only once per type): the canvas shows it, and the
+    // whole point is that a picture which stops updating names its own reason.
+    let note = match meta.fmt {
+      Some(fmt) => format!(
+        "image type {} (bitmap format {fmt}) in message {} is not decoded — its pixels are skipped",
+        meta.img_type, self.last_type
+      ),
+      None => format!(
+        "image type {} in message {} is not decoded — its pixels are skipped",
+        meta.img_type, self.last_type
+      ),
+    };
     if self.unhandled_images.insert(meta.img_type) {
-      eprintln!(
-        "[spice] image type {} is not decoded — its pixels are skipped",
-        meta.img_type
-      );
+      eprintln!("[spice] {note}");
     }
+    self.last_skip = Some(note);
   }
 
   /// Note a display opcode we do not decode, once per opcode.
   fn note_unhandled_msg(&mut self, msg_type: u16) {
+    let note = format!("display message {msg_type} is not decoded — its pixels are skipped");
     if self.unhandled_msgs.insert(msg_type) {
-      eprintln!("[spice] display message {msg_type} is not decoded — its pixels are skipped");
+      eprintln!("[spice] {note}");
     }
+    self.last_skip = Some(note);
+  }
+
+  /// Take the last "pixels were skipped" reason, if any. Drained by the session
+  /// loop into the tab's diagnostics (shown on the canvas while it is not
+  /// repainting).
+  pub fn take_skip_note(&mut self) -> Option<String> {
+    self.last_skip.take()
   }
 
   pub fn last_msg_type(&self) -> u16 {
@@ -1396,8 +1446,20 @@ impl SpiceWriter {
   pub async fn read_and_handle(&mut self) -> Result<(), String> {
     let (msg_type, payload) = self.inputs.read_one().await?;
     self.inputs.msg_count += 1;
-    self.inputs.answer_common(msg_type, &payload).await?;
+    let common = self.inputs.answer_common(msg_type, &payload).await?;
     self.inputs.maybe_ack().await?;
+    if !common && msg_type == MSG_INPUTS_KEY_MODIFIERS {
+      // The guest telling us the modifier state it now holds is the only direct
+      // evidence that our key events were applied. Typing plain letters does not
+      // produce one, but pressing Shift (or any modifier) does — which is what
+      // makes "no input" vs "no echo" separable from the log.
+      let modifiers = if payload.len() >= 2 {
+        u16::from_le_bytes([payload[0], payload[1]])
+      } else {
+        0
+      };
+      eprintln!("[spice] guest key modifiers=0x{modifiers:04x} (input reached the guest)");
+    }
     Ok(())
   }
 
@@ -2199,6 +2261,104 @@ mod lz_tests {
 }
 
 #[cfg(test)]
+mod base_clip_tests {
+  use super::*;
+
+  #[test]
+  fn a_rect_clip_is_parsed_inline() {
+    // DisplayBase: surface id, box, clip type, then the clip body.
+    let mut p = Vec::new();
+    p.extend_from_slice(&0u32.to_le_bytes());
+    for v in [0i32, 0, 720, 400] {
+      p.extend_from_slice(&v.to_le_bytes());
+    }
+    p.push(1); // SPICE_CLIP_TYPE_RECTS
+    p.extend_from_slice(&1u32.to_le_bytes()); // num_rects
+                                              // A rect whose coordinates look like a plausible offset — the shape that
+                                              // used to make the parser skip the array. Wire order is top, left, bottom,
+                                              // right.
+    for v in [208i32, 136, 224, 152] {
+      p.extend_from_slice(&v.to_le_bytes());
+    }
+    p.extend_from_slice(&0xdead_beefu32.to_le_bytes()); // field after the clip
+                                                        // Enough trailing payload that `top` (208) fits inside the message: the old
+                                                        // heuristic accepted the offset reading only in that case.
+    p.extend_from_slice(&[0u8; 256]);
+
+    let mut c = Cur::new(&p, 0);
+    let base = parse_base(&mut c);
+
+    assert_eq!(base.clip.len(), 1);
+    assert_eq!(base.clip[0].left, 136);
+    assert_eq!(base.clip[0].top, 208);
+    // The next field must start right after the inline rect, not four bytes
+    // into it: that offset drove DRAW_COPY to read its image from nowhere.
+    assert_eq!(c.u32(), 0xdead_beef);
+  }
+}
+
+#[cfg(test)]
+mod bitmap_format_tests {
+  use super::*;
+
+  /// One `SpiceImage` descriptor carrying an uncompressed bitmap.
+  fn bitmap_descriptor(fmt: u8, w: u32, h: u32, stride: u32, pixels: &[u8]) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&1u64.to_le_bytes()); // image id
+    p.push(IMAGE_TYPE_BITMAP);
+    p.push(0); // image flags
+    p.extend_from_slice(&w.to_le_bytes()); // descriptor width
+    p.extend_from_slice(&h.to_le_bytes()); // descriptor height
+    p.push(fmt);
+    p.push(0); // bitmap flags: no palette, bottom-up
+    p.extend_from_slice(&w.to_le_bytes());
+    p.extend_from_slice(&h.to_le_bytes());
+    p.extend_from_slice(&stride.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // palette offset (none)
+    p.extend_from_slice(pixels);
+    p
+  }
+
+  #[test]
+  fn a_16bpp_bitmap_is_unpacked_into_bgra() {
+    // One pixel of pure red in RGB565.
+    let payload = bitmap_descriptor(BITMAP_FMT_16BIT, 1, 1, 2, &[0x00, 0xf8]);
+    match parse_image(&payload, 0) {
+      Some((ParsedImage::Bitmap(bmp), _)) => {
+        // Packed into the 32-bit path's layout so `blit_bitmap` needs no new arm.
+        assert_eq!(bmp.format, BITMAP_FMT_32BIT);
+        assert_eq!(bmp.rgba, vec![0x00, 0x00, 0xff, 0xff]);
+      }
+      _ => panic!("a 16bpp bitmap must decode: a 16bpp surface sends only these"),
+    }
+  }
+
+  #[test]
+  fn a_4bpp_bitmap_expands_into_nibble_order() {
+    // Little-endian packing: pixel 0 is the low nibble of the first byte.
+    let payload = bitmap_descriptor(BITMAP_FMT_4BIT_LE, 2, 1, 1, &[0x21]);
+    match parse_image(&payload, 0) {
+      Some((ParsedImage::Bitmap(bmp), _)) => {
+        assert_eq!(bmp.format, BITMAP_FMT_8BIT);
+        assert_eq!(bmp.indexed, vec![1, 2]);
+      }
+      _ => panic!("a 4bpp bitmap must decode"),
+    }
+  }
+
+  #[test]
+  fn a_24bpp_bitmap_is_unpacked_into_bgra() {
+    let payload = bitmap_descriptor(BITMAP_FMT_24BIT, 1, 1, 3, &[0x10, 0x20, 0x30]);
+    match parse_image(&payload, 0) {
+      Some((ParsedImage::Bitmap(bmp), _)) => {
+        assert_eq!(bmp.rgba, vec![0x10, 0x20, 0x30, 0xff]);
+      }
+      _ => panic!("a 24bpp bitmap must decode"),
+    }
+  }
+}
+
+#[cfg(test)]
 mod jpeg_tests {
   use super::*;
   use base64::Engine as _;
@@ -2504,23 +2664,19 @@ fn parse_base(c: &mut Cur) -> Base {
   let mut clip = Vec::new();
   match clip_type {
     1 => {
-      // A rect is 16 bytes, so the payload bounds the count.
+      // `SPICE_CLIP_TYPE_RECTS`: the count and the array are both inline.
+      //
+      // This used to guess between "inline" and "an offset to an array appended
+      // later", accepting the offset reading whenever the first rect's left edge
+      // looked like a plausible offset. A clip rect starting at a large x (a
+      // text cell at x=136) satisfied that, so only the count was consumed and
+      // every field after the base was read from the middle of the rect array.
+      // For a DRAW_COPY that is the image offset — it landed in the black
+      // pixels and produced "image type 0 (bitmap format 0)", i.e. a console
+      // whose text updates were silently dropped while input kept working.
       let n = (c.u32() as usize).min(c.buf.len() / 16 + 1);
-      // `rects` is a pointer field, so the marshaller writes an offset and
-      // appends the array later in the message; some captures inline it.
-      // Take whichever reading points forward and fits inside the payload.
-      let cand = c.peek_u32() as usize;
-      let after = c.pos + 4;
-      if n > 0 && cand >= after && cand + n * 16 <= c.buf.len() {
-        let mut r = Cur::new(c.buf, cand);
-        for _ in 0..n {
-          clip.push(r.rect());
-        }
-        c.pos = after;
-      } else {
-        for _ in 0..n {
-          clip.push(c.rect());
-        }
+      for _ in 0..n {
+        clip.push(c.rect());
       }
     }
     // SPICE_CLIP_TYPE_PATH: one offset to a path we don't rasterise — it
@@ -2561,6 +2717,10 @@ struct ImageMeta {
   id: u64,
   flags: u8,
   img_type: u8,
+  /// Bitmap pixel format, for the "not decoded" log line — the image type alone
+  /// does not say *why* it was skipped (type 0 with an unsupported format is
+  /// the usual cause of a frozen picture).
+  fmt: Option<u8>,
 }
 
 struct Bitmap {
@@ -2714,10 +2874,11 @@ fn parse_image(payload: &[u8], offset: usize) -> Option<(ParsedImage, ImageMeta)
   let flags = c.u8();
   let desc_w = c.u32();
   let desc_h = c.u32();
-  let meta = ImageMeta {
+  let mut meta = ImageMeta {
     id,
     flags,
     img_type,
+    fmt: None,
   };
 
   match img_type {
@@ -2793,6 +2954,7 @@ fn parse_image(payload: &[u8], offset: usize) -> Option<(ParsedImage, ImageMeta)
 
   let format = c.u8();
   let bmp_flags = c.u8();
+  meta.fmt = Some(format);
   let width = c.u32();
   let height = c.u32();
   let stride = c.u32();
@@ -2850,6 +3012,76 @@ fn parse_image(payload: &[u8], offset: usize) -> Option<(ParsedImage, ImageMeta)
         }
         bmp.indexed.extend_from_slice(&data[start..end]);
       }
+    }
+    BITMAP_FMT_1BIT_LE | BITMAP_FMT_1BIT_BE | BITMAP_FMT_4BIT_LE | BITMAP_FMT_4BIT_BE => {
+      // Expand to one palette index per pixel; `blit_bitmap` then reads it as an
+      // 8-bit paletted bitmap.
+      let one_bit = matches!(format, BITMAP_FMT_1BIT_LE | BITMAP_FMT_1BIT_BE);
+      let big_endian = matches!(format, BITMAP_FMT_1BIT_BE | BITMAP_FMT_4BIT_BE);
+      let row_bytes = (width as usize * if one_bit { 1 } else { 4 }).div_ceil(8);
+      bmp.indexed.reserve(width as usize * height as usize);
+      for row in 0..height as usize {
+        let start = row * stride as usize;
+        if start + row_bytes > data.len() {
+          break;
+        }
+        let bits = &data[start..start + row_bytes];
+        for x in 0..width as usize {
+          let idx = if one_bit {
+            let byte = bits[x / 8];
+            let bit = if big_endian { 7 - (x % 8) } else { x % 8 };
+            (byte >> bit) & 1
+          } else {
+            let byte = bits[x / 2];
+            let high = if big_endian { x % 2 == 0 } else { x % 2 == 1 };
+            if high {
+              byte >> 4
+            } else {
+              byte & 0x0f
+            }
+          };
+          bmp.indexed.push(idx);
+        }
+      }
+      bmp.format = BITMAP_FMT_8BIT;
+    }
+    BITMAP_FMT_16BIT => {
+      // RGB565, little-endian. Unpacked into the same B,G,R,A byte order the
+      // 32-bit path produces, so `blit_bitmap` needs no new branch.
+      let row_bytes = width as usize * 2;
+      bmp.rgba.reserve(width as usize * height as usize * 4);
+      for row in 0..height as usize {
+        let start = row * stride as usize;
+        if start + row_bytes > data.len() {
+          break;
+        }
+        for px in data[start..start + row_bytes].chunks_exact(2) {
+          let v = u16::from_le_bytes([px[0], px[1]]);
+          let r5 = ((v >> 11) & 0x1f) as u8;
+          let g6 = ((v >> 5) & 0x3f) as u8;
+          let b5 = (v & 0x1f) as u8;
+          bmp.rgba.push((b5 << 3) | (b5 >> 2));
+          bmp.rgba.push((g6 << 2) | (g6 >> 4));
+          bmp.rgba.push((r5 << 3) | (r5 >> 2));
+          bmp.rgba.push(0xff);
+        }
+      }
+      bmp.format = BITMAP_FMT_32BIT;
+    }
+    BITMAP_FMT_24BIT => {
+      // Three bytes per pixel, B/G/R on the wire.
+      let row_bytes = width as usize * 3;
+      bmp.rgba.reserve(width as usize * height as usize * 4);
+      for row in 0..height as usize {
+        let start = row * stride as usize;
+        if start + row_bytes > data.len() {
+          break;
+        }
+        for px in data[start..start + row_bytes].chunks_exact(3) {
+          bmp.rgba.extend_from_slice(&[px[0], px[1], px[2], 0xff]);
+        }
+      }
+      bmp.format = BITMAP_FMT_32BIT;
     }
     _ => return Some((ParsedImage::Other, meta)),
   }

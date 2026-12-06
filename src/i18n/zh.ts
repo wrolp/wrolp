@@ -1256,6 +1256,7 @@ const zh: Partial<Record<TranslationKey, string>> = {
   paste: '粘贴',
   spicePasteHostHint:
     '把主机剪贴板粘贴到虚机——客机未安装 spice-vdagent，文本将以模拟按键输入（仅支持美式键盘）',
+  spiceNoEcho: '无回显——按键已发出，但虚机没有刷新画面',
   closeTerminal: '关闭终端',
   closeTab: '关闭页签',
   unpinHome: '取消常驻首页',

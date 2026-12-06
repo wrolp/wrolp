@@ -1325,6 +1325,7 @@ An invalid regex gets a red border and simply never fires; “Reset defaults” 
   paste: 'Paste',
   spicePasteHostHint:
     'Paste the host clipboard into the VM — the guest has no spice-vdagent, so the text is typed as keystrokes (US keyboard only)',
+  spiceNoEcho: 'No echo — keys are being sent, but the VM is not repainting',
   closeTerminal: 'Close Terminal',
   closeTab: 'Close tab',
   unpinHome: 'Unpin Home',
