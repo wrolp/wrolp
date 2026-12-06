@@ -621,6 +621,32 @@
   color: var(--purple-soft-40);
 }
 
+// Remote consoles get their own hues so a VNC / SPICE / BMC row is not another
+// grey tile among the terminals: the letter is the label, the hue is the scan cue.
+.wl-proto-vnc {
+  background: rgba($cyan, 0.16);
+  color: var(--cyan-soft-40);
+}
+
+.wl-proto-spice {
+  background: rgba($success, 0.16);
+  color: var(--success-soft-40);
+}
+
+.wl-proto-bmc {
+  background: rgba($danger, 0.16);
+  color: var(--danger-soft-40);
+}
+
+// An abbreviation wider than three glyphs ("SPICE") grows the tile rather than
+// overflowing its own wash, which would bleed into the name column.
+.wl-proto.wl-proto-wide {
+  width: auto;
+  min-width: 20px;
+  padding: 0 3px;
+  letter-spacing: 0;
+}
+
 // A local shell is not a protocol, but it shares the tile so the column stays
 // square. Neutral on purpose: unlike SSH/TEL/COM there is nothing to distinguish
 // one local row from another by colour, and the sidebar leaves its own local

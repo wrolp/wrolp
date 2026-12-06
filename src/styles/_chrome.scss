@@ -842,6 +842,28 @@ html[data-theme='dark'] .titlebar-btn {
     color: var(--purple-soft-40);
   }
 
+  // Remote consoles keep the same hues as the welcome card's tiles, so one kind
+  // reads the same in both lists.
+  .proto-vnc {
+    background: rgba($cyan, 0.16);
+    color: var(--cyan-soft-40);
+  }
+
+  .proto-spice {
+    background: rgba($success, 0.16);
+    color: var(--success-soft-40);
+    // Five glyphs do not fit the square tile; grow it instead of spilling out.
+    width: auto;
+    min-width: 26px;
+    padding: 0 3px;
+    letter-spacing: 0;
+  }
+
+  .proto-bmc {
+    background: rgba($danger, 0.16);
+    color: var(--danger-soft-40);
+  }
+
   .conn-info,
   .conn-item-label {
     flex: 1;

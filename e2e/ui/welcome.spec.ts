@@ -130,6 +130,42 @@ test('each row says which protocol it is and when it was used', async ({ page })
   await expect(row('Bench').locator('.wl-sub')).toHaveText('COM3 @ 115200')
 })
 
+test('remote consoles show their own protocol, not SSH', async ({ page }) => {
+  // Every kind used to fall through to the SSH label, so a VNC host and a SPICE
+  // host read exactly alike in this card.
+  await boot(page, {
+    connections: [
+      { id: 'v1', name: 'Desk', host: '192.168.1.20', port: 5900, username: '', kind: 'vnc' },
+      { id: 's1', name: 'Kvm', host: '192.168.1.21', port: 5900, username: '', kind: 'spice' },
+      { id: 'b1', name: 'Ipmi', host: '192.168.1.22', port: 623, username: 'admin', kind: 'bmc' },
+      { id: 'h1', name: 'Shell', host: '192.168.1.23', port: 22, username: 'root' },
+    ],
+  })
+
+  const row = (name: string) => remoteCard(page).locator('.welcome-list li', { hasText: name })
+  await expect(row('Desk').locator('.wl-proto')).toHaveText('VNC')
+  await expect(row('Kvm').locator('.wl-proto')).toHaveText('SPICE')
+  await expect(row('Ipmi').locator('.wl-proto')).toHaveText('BMC')
+  await expect(row('Shell').locator('.wl-proto')).toHaveText('SSH')
+
+  // A hue per kind, so the column stays scannable without reading the letters.
+  const hue = (name: string) =>
+    row(name)
+      .locator('.wl-proto')
+      .evaluate((el) => getComputedStyle(el).color)
+  const hues = await Promise.all(['Desk', 'Kvm', 'Ipmi', 'Shell'].map(hue))
+  expect(new Set(hues).size).toBe(4)
+
+  // "SPICE" is wider than the square tile: the tile grows, the text does not spill.
+  const spice = row('Kvm').locator('.wl-proto')
+  const box = await spice.evaluate((el) => ({
+    width: el.clientWidth,
+    overflow: el.scrollWidth > el.clientWidth,
+  }))
+  expect(box.width).toBeGreaterThan(20)
+  expect(box.overflow).toBe(false)
+})
+
 test('clicking a row opens that connection', async ({ page }) => {
   await boot(page, {
     connections: BASE,

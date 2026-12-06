@@ -7,13 +7,25 @@ import type { HomeRecentOrder } from '../lib/appSettings'
 import { formatRelativeTime } from '../lib/format'
 import { Icon } from './Icon'
 
-/** The protocol letters, matching the sidebar's `.conn-icon` tiles. These three
+/** The protocol letters, matching the sidebar's `.conn-icon` tiles. The
  *  abbreviations are identical in both locales, which is why they are not behind
- *  `t()` — same reasoning as the sidebar's own tiles. */
+ *  `t()` — same reasoning as the sidebar's own tiles. Every kind has to be listed:
+ *  a default arm of 'SSH' silently relabelled VNC, SPICE and BMC rows. */
 function protoOf(conn: ConnectionConfig): { cls: string; text: string } {
-  if (conn.kind === 'telnet') return { cls: 'wl-proto-telnet', text: 'TEL' }
-  if (conn.kind === 'serial') return { cls: 'wl-proto-serial', text: 'COM' }
-  return { cls: 'wl-proto-ssh', text: 'SSH' }
+  switch (conn.kind) {
+    case 'telnet':
+      return { cls: 'wl-proto-telnet', text: 'TEL' }
+    case 'serial':
+      return { cls: 'wl-proto-serial', text: 'COM' }
+    case 'vnc':
+      return { cls: 'wl-proto-vnc', text: 'VNC' }
+    case 'spice':
+      return { cls: 'wl-proto-spice', text: 'SPICE' }
+    case 'bmc':
+      return { cls: 'wl-proto-bmc', text: 'BMC' }
+    default:
+      return { cls: 'wl-proto-ssh', text: 'SSH' }
+  }
 }
 
 /** The id the backend stores a local terminal under, and the one the built-in
@@ -193,7 +205,13 @@ export function WelcomePage({
                   : onOpenConnection(row.conn)
               }
             >
-              <span className={`wl-proto ${proto.cls}`}>{proto.text}</span>
+              {/* "SPICE" is five letters and would spill out of the 20px square;
+                  the modifier lets that one tile grow instead of bleeding. */}
+              <span
+                className={`wl-proto ${proto.cls}${proto.text.length > 3 ? ' wl-proto-wide' : ''}`}
+              >
+                {proto.text}
+              </span>
               <span className="wl-text">
                 <span className="wl-name">
                   {row.kind === 'local' ? row.entry.name : row.conn.name}
