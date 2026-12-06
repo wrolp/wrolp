@@ -71,10 +71,14 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
         }),
       )
       unlisteners.push(
-        await listen<ScanResult>('scan-progress', (e) => {
+        // Batched (one event per ~100 ms of probes) so a big scan cannot flood
+        // the WebView's Windows message queue.
+        await listen<ScanResult[]>('scan-progress', (e) => {
           if (!mounted || !activeRef.current) return
-          setResults((prev) => upsertResults(prev, [e.payload]))
-          setDone((d) => d + 1)
+          const batch = e.payload
+          if (batch.length === 0) return
+          setResults((prev) => upsertResults(prev, batch))
+          setDone((d) => d + batch.length)
         }),
       )
     }

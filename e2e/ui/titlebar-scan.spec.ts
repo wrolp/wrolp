@@ -28,9 +28,7 @@ test('the sidebar scan button reuses the titlebar glyph, not the magnifier', asy
   await installTauriMock(page, {})
   await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
   await page.goto('/')
-  // The hosts rail only materialises after the welcome page's own button.
-  await page.getByRole('button', { name: 'New SSH connection' }).click()
-
+  // The hosts rail is what the default layout opens on, so its head is already up.
   const sidebar = page.locator('.sidebar').getByRole('button', { name: 'Scan Network' })
   const titlebar = page.locator('.titlebar .scan-btn')
   await expect(sidebar).toBeVisible()

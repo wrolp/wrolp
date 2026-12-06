@@ -193,9 +193,10 @@ export interface TauriMockOptions {
   localTerminalsByWorkspace?: Record<string, unknown[]>
   /**
    * Rows `scan_network` resolves with. The mock also streams them exactly the
-   * way the backend does — one `scan-start` carrying `{ total }`, then one
-   * `scan-progress` per row — so the panel's event path is what the test sees,
-   * not a convenience return value.
+   * way the backend does — one `scan-start` carrying `{ total }`, then batched
+   * `scan-progress` events whose payload is an array of rows (the real scanner
+   * coalesces ~100 ms of probes per event) — so the panel's event path is what
+   * the test sees, not a convenience return value.
    */
   scanResults?: unknown[]
   /**
@@ -504,7 +505,7 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
             // Streamed before the promise settles, like the real scan: the panel
             // builds its rows from these events, not from the return value.
             emit('scan-start', { total: rows.length })
-            for (const row of rows) emit('scan-progress', row)
+            for (const row of rows) emit('scan-progress', [row])
             if (!opts.scanHold) return rows
             return new Promise<Record<string, unknown>[]>((resolve) => {
               finishPendingCall = () => resolve(rows)

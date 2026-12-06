@@ -154,8 +154,8 @@ export async function saveConnection(config: ConnectionConfig): Promise<void> {
 
 /**
  * Probe a target (CIDR / single IP / last-octet range) for open SSH / Telnet
- * services. Results are also streamed as `scan-start` / `scan-progress` Tauri
- * events while the scan runs; this promise resolves with the full list.
+ * services. Results are also streamed as `scan-start` / batched `scan-progress`
+ * Tauri events while the scan runs; this promise resolves with the full list.
  */
 export async function scanNetwork(args: {
   target: string

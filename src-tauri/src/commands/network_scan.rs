@@ -250,6 +250,42 @@ pub async fn scan_network(
 
   let _ = app.emit("scan-start", serde_json::json!({ "total": total }));
 
+  // Results go through a channel and are flushed to the WebView in batches.
+  // Emitting one `scan-progress` per probe queued tens of thousands of
+  // `PostMessage` calls for large scans (a /24 × 20 ports is 5120 probes) and
+  // exhausted the Windows message-queue quota (0x80070718); once full, EVERY
+  // later eval fails — the whole UI stops receiving events.
+  let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel::<ScanResult>();
+  let pump_app = app.clone();
+  let pump = tokio::spawn(async move {
+    let mut batch: Vec<ScanResult> = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+      tokio::select! {
+        item = result_rx.recv() => match item {
+          Some(r) => {
+            batch.push(r);
+            if batch.len() >= 200 {
+              let _ = pump_app.emit("scan-progress", std::mem::take(&mut batch));
+            }
+          }
+          None => {
+            if !batch.is_empty() {
+              let _ = pump_app.emit("scan-progress", std::mem::take(&mut batch));
+            }
+            break;
+          }
+        },
+        _ = tick.tick() => {
+          if !batch.is_empty() {
+            let _ = pump_app.emit("scan-progress", std::mem::take(&mut batch));
+          }
+        }
+      }
+    }
+  });
+
   let sem = Arc::new(Semaphore::new(concurrency));
   let mut tasks = Vec::with_capacity(total);
   for ip in ips {
@@ -261,20 +297,24 @@ pub async fn scan_network(
         .acquire_owned()
         .await
         .map_err(|e| e.to_string())?;
-      let app2 = app.clone();
+      let tx = result_tx.clone();
       tasks.push(tokio::spawn(async move {
         let _permit = permit;
         let result = probe(ip, port, timeout_ms).await;
-        let _ = app2.emit("scan-progress", &result);
+        let _ = tx.send(result.clone());
         result
       }));
     }
   }
+  // The pump drains once every clone is gone — the command's return therefore
+  // implies the final batch has been delivered.
+  drop(result_tx);
 
   let mut results = Vec::with_capacity(tasks.len());
   for task in tasks {
     results.push(task.await.map_err(|e| e.to_string())?);
   }
+  pump.await.map_err(|e| e.to_string())?;
   Ok(results)
 }
 
