@@ -22,6 +22,7 @@ import type {
   SerialConfig,
   BaudCandidate,
   TelnetConfig,
+  BmcConfig,
   SpiceConfig,
   VncConfig,
   VncFrame,
@@ -406,6 +407,26 @@ export async function connectTelnet(
  *  subnegotiation server-side for telnet sessions. */
 export async function telnetSendInput(tabId: number, data: string): Promise<boolean> {
   return await invoke<boolean>('telnet_send_input', { tabId, data })
+}
+
+/** Open a BMC (IPMI 2.0 SOL) session over UDP 623. */
+export async function connectBmc(
+  config: BmcConfig,
+  tabId: number,
+  cols: number,
+  rows: number,
+): Promise<{ status: string; tabId: number }> {
+  return await invoke<{ status: string; tabId: number }>('connect_bmc', {
+    cfg: config,
+    tabId,
+    cols,
+    rows,
+  })
+}
+
+/** Send keystrokes to a BMC SOL session (SOL-framed by the backend). */
+export async function bmcSendInput(tabId: number, data: string): Promise<boolean> {
+  return await invoke<boolean>('bmc_send_input', { tabId, data })
 }
 
 /** Open a VNC (RFB 3.8) remote display session. */

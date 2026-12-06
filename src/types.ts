@@ -16,8 +16,8 @@ export interface ConnectionConfig {
   workspaceId?: string
   /** Saved SSH tunnel definitions attached to this connection (not started). */
   tunnels?: TunnelConfig[]
-  /** Connection kind: "ssh" (default), "serial" or "telnet". When not "ssh",
-   *  the matching fields below drive the connection instead of SSH. */
+  /** Connection kind: "ssh" (default), "serial", "telnet" or "bmc". When not
+   *  "ssh", the matching fields below drive the connection instead of SSH. */
   kind?: string
   /** Serial port name (e.g. "COM3" / "/dev/ttyUSB0"). */
   portName?: string
@@ -79,6 +79,18 @@ export interface TelnetConfig {
   password?: string
   /** Opt-in best-effort auto-login. */
   autoLogin: boolean
+  group?: string
+  workspaceId?: string
+}
+
+/** BMC (IPMI 2.0 SOL) connection parameters sent to `connectBmc`. */
+export interface BmcConfig {
+  id: string
+  name: string
+  host: string
+  port: number
+  username: string
+  password?: string
   group?: string
   workspaceId?: string
 }
@@ -386,7 +398,7 @@ export type AuthType = 'password' | 'key'
  */
 export interface DeviceIdentity {
   fingerprint: string
-  kind: 'ssh' | 'local' | 'wsl' | 'serial' | 'telnet' | 'vnc' | 'spice'
+  kind: 'ssh' | 'local' | 'wsl' | 'serial' | 'telnet' | 'bmc' | 'vnc' | 'spice'
   host: string
   port: number
   username: string
@@ -428,6 +440,7 @@ export interface TabInfo {
     | 'localShell'
     | 'serial'
     | 'telnet'
+    | 'bmc'
     | 'vnc'
     | 'spice'
     | 'fileEditor'

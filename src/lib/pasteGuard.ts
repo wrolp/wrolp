@@ -32,7 +32,7 @@ export const PASTE_GUARD_DEFAULTS: PasteGuardConfig = {
 }
 
 /** The kinds of session a terminal component can be attached to. */
-export type SessionKind = 'ssh' | 'local' | 'serial' | 'telnet'
+export type SessionKind = 'ssh' | 'local' | 'serial' | 'telnet' | 'bmc'
 
 /** What `pasteIntoTerminal` should do with the (already sanitised) text. */
 export type PasteAction = 'passthrough' | 'drop-serial' | 'insert' | 'execute' | 'ask'
@@ -424,8 +424,9 @@ function pickAction(input: PastePlanInput): PasteAction {
   if (!config.enabled) return 'passthrough'
   // Serial consoles have no line editor and no concept of "commands": a
   // multi-line paste is almost always a mis-paste into a device console, so it
-  // is dropped outright instead of being turned into a dangerous dialog.
-  if (sessionKind === 'serial') return 'drop-serial'
+  // is dropped outright instead of being turned into a dangerous dialog. A BMC
+  // SOL session is the same kind of bare serial console.
+  if (sessionKind === 'serial' || sessionKind === 'bmc') return 'drop-serial'
   // A shell that enabled bracketed paste treats the paste as literal input:
   // xterm wraps it for us and nothing executes until the user presses Enter.
   if (bracketedPasteMode) return 'passthrough'

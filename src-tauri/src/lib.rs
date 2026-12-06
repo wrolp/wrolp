@@ -2,6 +2,8 @@
 
 mod ai;
 mod ai_session_file;
+// `pub` so the developer-only `ipmi_sim` binary can reuse the wire format.
+pub mod bmc_ipmi;
 mod cmd_fs;
 pub mod spice_client;
 pub mod spice_quic;
@@ -277,6 +279,8 @@ pub fn run() {
       commands::detect_serial_baud,
       commands::connect_telnet,
       commands::telnet_send_input,
+      commands::connect_bmc,
+      commands::bmc_send_input,
       commands::connect_vnc,
       commands::vnc_send_key,
       commands::vnc_send_pointer,

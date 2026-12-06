@@ -1111,6 +1111,21 @@ pub async fn disconnect(state: tauri::State<'_, AppState>, tab_id: u32) -> Resul
     }
   }
 
+  // BMC (IPMI SOL) sessions — signal the reader task to stop.
+  {
+    let tx = {
+      let mut sessions = state.bmc_sessions.lock().map_err(|e| e.to_string())?;
+      sessions.get_mut(&tab_id).and_then(|s| s.shutdown_tx.take())
+    };
+    if let Some(tx) = tx {
+      let _ = tx.send(());
+      if let Ok(mut caps) = state.ai_captures.lock() {
+        caps.remove(&tab_id);
+      }
+      return Ok(true);
+    }
+  }
+
   Ok(true)
 }
 

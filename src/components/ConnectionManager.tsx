@@ -35,6 +35,12 @@ import { useI18n } from '../i18n'
 import type { TranslationKey } from '../i18n/en'
 import { ClearableInput } from './ClearableInput'
 
+/** BMC (IPMI 2.0 SOL) is implemented but has not been verified against real
+ *  hardware yet, so its "create new" entry stays hidden in the connection
+ *  editor until it is. The connection kind itself is still supported: saved
+ *  BMC connections keep opening normally. */
+const BMC_ENTRY_VISIBLE = false
+
 interface ConnectionManagerProps {
   connections: ConnectionConfig[]
   /** Ids of connections that currently have an open tab — the edit modal's
@@ -1582,6 +1588,7 @@ const ConnectionItem: React.FC<ConnectionItemProps> = ({
         className={`conn-icon proto-${
           conn.kind === 'telnet' ||
           conn.kind === 'serial' ||
+          conn.kind === 'bmc' ||
           conn.kind === 'vnc' ||
           conn.kind === 'spice'
             ? conn.kind
@@ -1592,7 +1599,9 @@ const ConnectionItem: React.FC<ConnectionItemProps> = ({
           ? 'TEL'
           : conn.kind === 'serial'
             ? 'COM'
-            : conn.kind === 'vnc'
+            : conn.kind === 'bmc'
+              ? 'BMC'
+              : conn.kind === 'vnc'
                 ? 'VNC'
                 : conn.kind === 'spice'
                   ? 'SPICE'
@@ -1772,16 +1781,18 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   }
 
   // Serial-port connection fields
-  const [kind, setKind] = useState<'ssh' | 'serial' | 'telnet' | 'vnc' | 'spice'>(
+  const [kind, setKind] = useState<'ssh' | 'serial' | 'telnet' | 'bmc' | 'vnc' | 'spice'>(
     connection?.kind === 'serial'
       ? 'serial'
       : connection?.kind === 'telnet'
         ? 'telnet'
-        : connection?.kind === 'vnc'
-          ? 'vnc'
-          : connection?.kind === 'spice'
-            ? 'spice'
-            : 'ssh',
+        : connection?.kind === 'bmc'
+          ? 'bmc'
+          : connection?.kind === 'vnc'
+            ? 'vnc'
+            : connection?.kind === 'spice'
+              ? 'spice'
+              : 'ssh',
   )
   // VNC via tunnel: an SSH connection carries the RFB stream inside a
   // `direct-tcpip` channel, so a loopback-only VNC server behind a jump host
@@ -1980,6 +1991,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   const handleSave = (openAfter?: boolean) => {
     const isSerial = kind === 'serial'
     const isTelnet = kind === 'telnet'
+    const isBmc = kind === 'bmc'
     const isVnc = kind === 'vnc'
     const isSpice = kind === 'spice'
     // Both remote-display kinds share the same connection fields: password
@@ -2001,35 +2013,37 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       host: isSerial ? portName.trim() : host.trim(),
       // The port field can be cleared while typing; fall back to the kind's
       // default so no connection is ever saved with port 0.
-      port: isSerial ? 0 : port || (isDisplay ? 5900 : isTelnet ? 23 : 22),
+      port: isSerial ? 0 : port || (isDisplay ? 5900 : isBmc ? 623 : isTelnet ? 23 : 22),
       username: isSerial ? '' : isDisplay ? '' : username.trim() || 'root',
-      // Telnet, VNC and SPICE are password-only (no SSH keys), so key fields
-      // are cleared.
+      // Telnet, BMC, VNC and SPICE are password-only (no SSH keys), so key
+      // fields are cleared.
       password: isSerial
         ? undefined
-        : isTelnet || isDisplay || authType === 'password'
+        : isTelnet || isBmc || isDisplay || authType === 'password'
           ? password
           : undefined,
       keyPath:
-        isSerial || isTelnet || isDisplay
+        isSerial || isTelnet || isBmc || isDisplay
           ? undefined
           : authType === 'key'
             ? keyPath.trim() || '~/.ssh/id_rsa'
             : undefined,
       passphrase:
-        isSerial || isTelnet || isDisplay
+        isSerial || isTelnet || isBmc || isDisplay
           ? undefined
           : authType === 'key'
             ? passphrase || undefined
             : undefined,
       group: group.trim() || undefined,
       description: description.trim() || undefined,
-      startupDir: isSerial || isDisplay ? undefined : startupDir.trim() || undefined,
+      startupDir: isSerial || isBmc || isDisplay ? undefined : startupDir.trim() || undefined,
       kind: isSerial
         ? 'serial'
         : isTelnet
           ? 'telnet'
-          : isVnc
+          : isBmc
+            ? 'bmc'
+            : isVnc
               ? 'vnc'
               : isSpice
                 ? 'spice'
@@ -2135,6 +2149,21 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
               <input type="radio" checked={kind === 'serial'} onChange={() => setKind('serial')} />
               Serial
             </label>
+            {BMC_ENTRY_VISIBLE && (
+              <label>
+                <input
+                  type="radio"
+                  checked={kind === 'bmc'}
+                  onChange={() => {
+                    setKind('bmc')
+                    // Nudge the port to the IPMI default, but only while the user
+                    // hasn't edited it away from the SSH default.
+                    if (port === 22) setPort(623)
+                  }}
+                />
+                BMC
+              </label>
+            )}
             <label>
               <input
                 type="radio"
@@ -2422,7 +2451,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                   inputMode="numeric"
                   value={port ? String(port) : ''}
                   onValueChange={(v) => setPort(Number(v.replace(/\D/g, '')) || 0)}
-                  placeholder={kind === 'telnet' ? '23' : '22'}
+                  placeholder={kind === 'bmc' ? '623' : kind === 'telnet' ? '23' : '22'}
                   spellCheck={false}
                   autoComplete="off"
                 />
@@ -2540,6 +2569,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
 
               {authType === 'password' ||
               kind === 'telnet' ||
+              kind === 'bmc' ||
               kind === 'vnc' ||
               kind === 'spice' ? (
                 <div className="form-group">

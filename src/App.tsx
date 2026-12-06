@@ -2206,6 +2206,7 @@ function isSessionTab(tab: TabInfo | undefined): boolean {
       tab.tabType === 'localShell' ||
       tab.tabType === 'serial' ||
       tab.tabType === 'telnet' ||
+      tab.tabType === 'bmc' ||
       tab.tabType === 'vnc' ||
       tab.tabType === 'spice')
   )
@@ -2912,6 +2913,7 @@ export default function App() {
       const tabId = nextTabId++
       const isSerial = conn.kind === 'serial'
       const isTelnet = conn.kind === 'telnet'
+      const isBmc = conn.kind === 'bmc'
       const isVnc = conn.kind === 'vnc'
       const isSpice = conn.kind === 'spice'
       const newTab: TabInfo = {
@@ -2924,7 +2926,9 @@ export default function App() {
           ? 'serial'
           : isTelnet
             ? 'telnet'
-            : isVnc
+            : isBmc
+              ? 'bmc'
+              : isVnc
                 ? 'vnc'
                 : isSpice
                   ? 'spice'
@@ -4638,6 +4642,7 @@ export default function App() {
       // as an SSH host and the connect fails).
       const isSerial = conn.kind === 'serial'
       const isTelnet = conn.kind === 'telnet'
+      const isBmc = conn.kind === 'bmc'
       const isVnc = conn.kind === 'vnc'
       const isSpice = conn.kind === 'spice'
       const newTab: TabInfo = {
@@ -4650,7 +4655,9 @@ export default function App() {
           ? 'serial'
           : isTelnet
             ? 'telnet'
-            : isVnc
+            : isBmc
+              ? 'bmc'
+              : isVnc
                 ? 'vnc'
                 : isSpice
                   ? 'spice'
@@ -6097,6 +6104,7 @@ export default function App() {
           isLocal: floatTab?.tabType === 'localShell',
           isSerial: floatTab?.tabType === 'serial',
           isTelnet: floatTab?.tabType === 'telnet',
+          isBmc: floatTab?.tabType === 'bmc',
           dockerContainer: floatTab?.dockerContainer ?? null,
           kubectlExec: floatTab?.kubectlExec ?? undefined,
           localCwd: floatTab?.localShellCwd,
@@ -7183,10 +7191,11 @@ export default function App() {
   // connection type (mirrors the dispatch inside Terminal.tsx).
   const connFlagsForType = (
     type?: string,
-  ): { isLocal: boolean; isSerial: boolean; isTelnet: boolean } => ({
+  ): { isLocal: boolean; isSerial: boolean; isTelnet: boolean; isBmc: boolean } => ({
     isLocal: type === 'localShell',
     isSerial: type === 'serial',
     isTelnet: type === 'telnet',
+    isBmc: type === 'bmc',
   })
 
   // The inspector's AI surface: the app-level chat. No terminal owns it, so it
@@ -7244,6 +7253,7 @@ export default function App() {
     const isLocalShell = tab.tabType === 'localShell'
     const isSerial = tab.tabType === 'serial'
     const isTelnet = tab.tabType === 'telnet'
+    const isBmc = tab.tabType === 'bmc'
     const isVnc = tab.tabType === 'vnc'
     const isSpice = tab.tabType === 'spice'
     return (
@@ -7268,6 +7278,7 @@ export default function App() {
                 isLocal={isLocalShell}
                 isSerial={isSerial}
                 isTelnet={isTelnet}
+                isBmc={isBmc}
                 dockerContainer={tab.dockerContainer}
                 kubectlExec={tab.kubectlExec}
                 localCwd={tab.localShellCwd}
@@ -8918,6 +8929,7 @@ export default function App() {
           </span>
           {tab?.tabType === 'terminal' ||
           tab?.tabType === 'serial' ||
+          tab?.tabType === 'bmc' ||
           tab?.tabType === 'vnc' ||
           tab?.tabType === 'spice' ? (
             <button
@@ -8949,7 +8961,8 @@ export default function App() {
           {(tab?.tabType === 'terminal' ||
             tab?.tabType === 'localShell' ||
             tab?.tabType === 'telnet' ||
-            tab?.tabType === 'serial') &&
+            tab?.tabType === 'serial' ||
+            tab?.tabType === 'bmc') &&
             leaf.tabId != null && (
               <button
                 className={'term-pane-ai-toggle' + (showAiByTab[leaf.tabId] ? ' active' : '')}
@@ -9157,7 +9170,8 @@ export default function App() {
           {(tab?.tabType === 'terminal' ||
             tab?.tabType === 'localShell' ||
             tab?.tabType === 'telnet' ||
-            tab?.tabType === 'serial') &&
+            tab?.tabType === 'serial' ||
+            tab?.tabType === 'bmc') &&
             leaf.tabId != null &&
             activeProfile &&
             sv === 'terminal' &&
@@ -9793,7 +9807,9 @@ export default function App() {
     // panel tracks whichever connection you clicked into.
     const filesTab =
       focusedLeafTabId != null ? tabs.find((t) => t.tabId === focusedLeafTabId) : null
-    const sessionConnected = filesTab?.status === 'connected'
+    // A BMC SOL console has no SFTP filesystem — keep the panel closed for it
+    // (same as it would be for a bare serial console).
+    const sessionConnected = filesTab?.status === 'connected' && filesTab?.tabType !== 'bmc'
     // A local container's files are read by spawning the CLI, so the panel has a
     // filesystem to show even with no session anywhere — the same reason the Docker
     // group can point at this machine without one, and why a local cluster's pod

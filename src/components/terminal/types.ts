@@ -46,6 +46,8 @@ export interface TerminalComponentProps {
   /** When true, open a Telnet (plain TCP + IAC negotiation) terminal instead of
    *  an SSH connection. */
   isTelnet?: boolean
+  /** When true, open a BMC (IPMI 2.0 SOL) terminal instead of an SSH connection. */
+  isBmc?: boolean
   /** Container name when this shell was opened as a `docker exec` from the
    *  Docker sidebar. The `docker exec` is sent programmatically (postConnectCmd),
    *  so the Enter-handler nested-session tracking never fires — this flag makes

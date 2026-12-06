@@ -28,6 +28,7 @@ export interface FloatTerminalContext {
   isLocal?: boolean
   isSerial?: boolean
   isTelnet?: boolean
+  isBmc?: boolean
   dockerContainer?: string | null
   kubectlExec?: TerminalComponentProps['kubectlExec']
   localCwd?: string

@@ -461,6 +461,7 @@ pub(crate) fn shell_quote_arg(s: &str) -> String {
 pub(crate) mod ai_chat;
 pub(crate) mod ai_sessions;
 pub(crate) mod ai_term;
+pub(crate) mod bmc;
 pub(crate) mod clipboard;
 pub(crate) mod command_history;
 pub(crate) mod connection_recents;
@@ -495,6 +496,7 @@ pub(crate) mod window;
 pub use ai_chat::*;
 pub use ai_sessions::*;
 pub use ai_term::*;
+pub use bmc::*;
 pub use clipboard::*;
 pub use command_history::*;
 pub use connection_recents::*;

@@ -249,6 +249,7 @@ export function FloatTerminal({ tabId }: { tabId: number }) {
               isLocal={context?.isLocal}
               isSerial={context?.isSerial}
               isTelnet={context?.isTelnet}
+              isBmc={context?.isBmc}
               dockerContainer={context?.dockerContainer ?? undefined}
               kubectlExec={context?.kubectlExec ?? undefined}
               localCwd={context?.localCwd}

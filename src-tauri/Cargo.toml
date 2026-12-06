@@ -86,6 +86,12 @@ path = "src/main.rs"
 name = "ssh_test"
 path = "src/ssh_test.rs"
 
+# Developer-only IPMI 2.0 / RMCP+ SOL simulator ("fake BMC") for testing the
+# BMC tab without real hardware: `cargo run --bin ipmi_sim`.
+[[bin]]
+name = "ipmi_sim"
+path = "src/bin/ipmi_sim.rs"
+
 [dev-dependencies]
 # `tauri::test` mock runtime for command-level integration tests (Phase 2 of
 # task/plans/e2e-testing.md). The `test` feature only compiles for `cargo test`.

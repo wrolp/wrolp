@@ -70,9 +70,9 @@ pub struct ConnectionConfig {
   /// connection to be currently open.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub tunnels: Vec<TunnelConfig>,
-  /// Connection kind discriminator: "ssh" (default), "serial" or "telnet".
-  /// "serial"/"telnet" are dispatched to their own `connect_*` command by the
-  /// frontend instead of SSH.
+  /// Connection kind discriminator: "ssh" (default), "serial", "telnet" or
+  /// "bmc". "serial"/"telnet"/"bmc" are dispatched to their own `connect_*`
+  /// command by the frontend instead of SSH.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub kind: Option<String>,
   /// Serial port name (e.g. "COM3" / "/dev/ttyUSB0").
@@ -161,7 +161,7 @@ pub struct PersistedConnection {
   pub workspace_id: Option<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub tunnels: Vec<TunnelConfig>,
-  /// Connection kind: "ssh" (default), "serial" or "telnet".
+  /// Connection kind: "ssh" (default), "serial", "telnet" or "bmc".
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub kind: Option<String>,
   /// Serial port name.
@@ -768,9 +768,24 @@ pub struct TelnetSession {
   pub session_id: u64,
 }
 
+/// Active BMC (IPMI 2.0 SOL) terminal session.
+///
+/// Same shape as the Telnet session: a background task owns the UDP socket and
+/// the RMCP+ session, decrypts incoming SOL payloads and pushes the clean bytes
+/// into `AppState.output_buffers`. Outgoing bytes travel through `write_tx`.
+pub struct BmcSession {
+  pub tab_id: u32,
+  /// Channel for outgoing bytes (user input, SOL-framed by the sender).
+  pub write_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+  /// Signals the reader task to stop; taken by `disconnect`.
+  pub shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+  /// Monotonic version — bumped on each reconnection for the same tab.
+  pub session_id: u64,
+}
+
 /// One control message the frontend sends into a VNC session.
 ///
-/// Unlike Telnet (a plain byte stream), VNC has two independent event
+/// Unlike Telnet/BMC (plain byte streams), VNC has two independent event
 /// channels — keyboard (keysym + up/down) and pointer (x, y, button_mask).
 /// We combine them into a single `UnboundedSender<VncControlMsg>` so the
 /// background RFB task only needs to drive one read loop.
@@ -782,8 +797,8 @@ pub enum VncControlMsg {
 
 /// Active VNC (RFB) remote-display session.
 ///
-/// Same shape as the Telnet session: a background tokio task owns the TCP
-/// socket and the `RfbClient`, decodes `FramebufferUpdate` rects and pushes the
+/// Same shape as the BMC session: a background tokio task owns the TCP socket
+/// and the `RfbClient`, decodes `FramebufferUpdate` rects and pushes the
 /// composite frame into `AppState.video_frames`. Control events arrive via
 /// `control_tx`; the session ID guards against stale-task `connection-closed`
 /// events after a reconnect.
@@ -1091,6 +1106,8 @@ pub struct AppState {
   pub serial_sessions: StdMutex<HashMap<u32, SerialSession>>,
   /// Active Telnet terminal sessions: tab_id → session.
   pub telnet_sessions: StdMutex<HashMap<u32, TelnetSession>>,
+  /// Active BMC (IPMI SOL) terminal sessions: tab_id → session.
+  pub bmc_sessions: StdMutex<HashMap<u32, BmcSession>>,
   /// Active VNC (RFB) remote-display sessions: tab_id → session.
   pub vnc_sessions: StdMutex<HashMap<u32, VncSession>>,
   /// Active SPICE remote-display sessions: tab_id → session.
@@ -1337,6 +1354,7 @@ impl AppState {
       sessions: StdMutex::new(HashMap::new()),
       serial_sessions: StdMutex::new(HashMap::new()),
       telnet_sessions: StdMutex::new(HashMap::new()),
+      bmc_sessions: StdMutex::new(HashMap::new()),
       vnc_sessions: StdMutex::new(HashMap::new()),
       spice_sessions: StdMutex::new(HashMap::new()),
       spice_diag: StdMutex::new(HashMap::new()),

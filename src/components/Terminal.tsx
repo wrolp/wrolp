@@ -33,6 +33,8 @@ import {
   serialSendInput,
   connectTelnet,
   telnetSendInput,
+  connectBmc,
+  bmcSendInput,
 } from '../commands'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
@@ -291,6 +293,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   isLocal,
   isSerial,
   isTelnet,
+  isBmc,
   dockerContainer,
   kubectlExec,
   localCwd,
@@ -489,7 +492,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     // container's prompt may carry no path at all (starship prints it on another
     // row), and the local shell's own bookkeeping never learns the inner cwd. That
     // shell gets the same hidden query SSH uses, sent through its own PTY.
-    if (isTelnet || (isLocal && !nestedShellRef.current)) return Promise.resolve(null)
+    if (isTelnet || isBmc || (isLocal && !nestedShellRef.current)) return Promise.resolve(null)
     // Cancel any in-flight query so a stale result can't clobber a newer cwd.
     if (cwdQueryPendingRef.current) {
       const old = cwdQueryPendingRef.current
@@ -764,7 +767,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   // lines and corrupt the echoed first character. Stay disabled (Telnet/Serial
   // start disabled; local starts enabled) until a real shell prompt appears, or
   // while an interactive prompt is on screen.
-  const shellReadyRef = useRef(!isTelnet && !isSerial)
+  const shellReadyRef = useRef(!isTelnet && !isSerial && !isBmc)
 
   const resetTableCapture = () => {
     const c = tableCaptureRef.current
@@ -871,11 +874,13 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
       ? 'serial'
       : isTelnet
         ? 'telnet'
-        : isLocal
-          ? 'local'
-          : 'ssh'
+        : isBmc
+          ? 'bmc'
+          : isLocal
+            ? 'local'
+            : 'ssh'
     return isPosixSession(kind, localShellTypeRef.current) ? 'posix' : 'windows'
-  }, [isLocal, isSerial, isTelnet])
+  }, [isLocal, isSerial, isTelnet, isBmc])
 
   const lsFsTarget = (): TargetRef =>
     resolveLsFsTarget({
@@ -1756,7 +1761,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     // password prompts, nested session logins, and interactive prompts inside a
     // local shell (e.g. `ssh` host-key confirmation) inside an already-colored
     // session.
-    if (isTelnet || isSerial || isLocal) {
+    if (isTelnet || isSerial || isBmc || isLocal) {
       const lines = stripAnsi(chunk).split(/[\r\n]+/)
       const last = lines[lines.length - 1] || ''
       if (looksLikeLoginPrompt(last) || looksLikeInteractivePrompt(last)) {
@@ -3021,7 +3026,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
             // startCaptureIfPrint(command, prompt)          // 命令输出高亮：cat/head/tail
             // Telnet has no SFTP channel, so `ls` entries can't be resolved or
             // opened — skip the clickable-link capture entirely for it.
-            if (!isTelnet) startLsCaptureIfMatch(command, prompt) // ls/dir 着色+可点击
+            if (!isTelnet && !isBmc) startLsCaptureIfMatch(command, prompt) // ls/dir 着色+可点击
             // startTableCaptureIfMatch(command, prompt)     // 命令输出高亮：df/ps/free/netstat/...
           }
         }
@@ -3053,6 +3058,8 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
         telnetSendInput(currentTabId, data).catch((err) =>
           console.error('telnet_send_input error:', err),
         )
+      } else if (isBmc) {
+        bmcSendInput(currentTabId, data).catch((err) => console.error('bmc_send_input error:', err))
       } else {
         sendInput(currentTabId, data)
           .then(() => {
@@ -3171,8 +3178,8 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
         pollTimerRef.current = null
       }
     }
-    // A session that dies mid-handshake (a rejected handshake) writes its
-    // failure line into the poll buffer and *then* emits
+    // A session that dies mid-handshake (a BMC that never answers, a rejected
+    // RAKP) writes its failure line into the poll buffer and *then* emits
     // `connection-closed`. Stopping the loop right there left that line unread —
     // the pane went blank with no explanation at all. This drains exactly one
     // more round after the close event, ordered through the same single-flight
@@ -3413,6 +3420,39 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
             onStatusChangeRef.current('error', errMsg)
             console.error('connect_telnet error:', err)
           })
+      } else if (isBmc) {
+        const bCfg = cfg!
+        // The RMCP+ handshake runs for seconds and stays completely silent until
+        // it either succeeds or fails, so announce the attempt first: an empty
+        // terminal must never be the only evidence that a BMC was tried.
+        term.write(`\x1b[33m[BMC] connecting ${bCfg.host}:${bCfg.port || 623} ...\x1b[0m\r\n`)
+        connectBmc(
+          {
+            id: bCfg.id,
+            name: bCfg.name || `${bCfg.username || ''}@${bCfg.host}`.replace(/^@/, ''),
+            host: bCfg.host,
+            port: bCfg.port || 623,
+            username: bCfg.username || '',
+            password: bCfg.password,
+            group: bCfg.group,
+            workspaceId: bCfg.workspaceId,
+          },
+          currentTabId,
+          cols,
+          rows,
+        )
+          .then(() => {
+            if (closedDuringConnectRef.current) return
+            connectedRef.current = true
+            onStatusChangeRef.current('connected')
+            startPolling()
+          })
+          .catch((err) => {
+            const errMsg = typeof err === 'string' ? err : (err as any)?.message || String(err)
+            term.write(`\x1b[31m[BMC] connect failed: ${errMsg}\x1b[0m\r\n`)
+            onStatusChangeRef.current('error', errMsg)
+            console.error('connect_bmc error:', err)
+          })
       } else {
         const sshCfg = cfg!
         connect(
@@ -3636,7 +3676,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     highlighterRef.current?.reset()
     // Reset login-state detection so Telnet/Serial re-enter the login prompt
     // without live coloring until the shell prompt reappears.
-    shellReadyRef.current = !isTelnet && !isSerial
+    shellReadyRef.current = !isTelnet && !isSerial && !isBmc
 
     const term = termRef.current
     if (!term) return
@@ -3779,6 +3819,42 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
             term.write(`\x1b[31m[telnet] reconnect failed: ${errMsg}\x1b[0m\r\n`)
             onStatusChangeRef.current('error', errMsg)
             console.error('connect_telnet error:', err)
+          })
+        return
+      }
+
+      if (isBmc) {
+        const bCfg = cfg!
+        term.write(`\x1b[33m[BMC] reconnecting ${bCfg.host}:${bCfg.port || 623} ...\x1b[0m\r\n`)
+        connectBmc(
+          {
+            id: bCfg.id,
+            name: bCfg.name || `${bCfg.username || ''}@${bCfg.host}`.replace(/^@/, ''),
+            host: bCfg.host,
+            port: bCfg.port || 623,
+            username: bCfg.username || '',
+            password: bCfg.password,
+            group: bCfg.group,
+            workspaceId: bCfg.workspaceId,
+          },
+          currentTabId,
+          cols,
+          rows,
+        )
+          .then(() => {
+            if (closedDuringConnectRef.current) return
+            connectedRef.current = true
+            onStatusChangeRef.current('connected')
+            setTimeout(() => {
+              if (!mountedRef.current) return
+              startPollingRef.current()
+            }, 300)
+          })
+          .catch((err) => {
+            const errMsg = typeof err === 'string' ? err : (err as any)?.message || String(err)
+            term.write(`\x1b[31m[BMC] reconnect failed: ${errMsg}\x1b[0m\r\n`)
+            onStatusChangeRef.current('error', errMsg)
+            console.error('connect_bmc error:', err)
           })
         return
       }
@@ -4018,11 +4094,13 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
         serialSendInput(id, data).catch((e) => console.error('serial_send_input error:', e))
       } else if (isTelnet) {
         telnetSendInput(id, data).catch((e) => console.error('telnet_send_input error:', e))
+      } else if (isBmc) {
+        bmcSendInput(id, data).catch((e) => console.error('bmc_send_input error:', e))
       } else {
         sendInput(id, data).catch((e) => console.error('send_input error:', e))
       }
     },
-    [isLocal, isSerial, isTelnet],
+    [isLocal, isSerial, isTelnet, isBmc],
   )
 
   const pasteIntoTerminal = useCallback(
@@ -4035,9 +4113,11 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
         ? 'serial'
         : isTelnet
           ? 'telnet'
-          : isLocal
-            ? 'local'
-            : 'ssh'
+          : isBmc
+            ? 'bmc'
+            : isLocal
+              ? 'local'
+              : 'ssh'
       // NOTE: the public accessor is `term.modes.bracketedPasteMode` (xterm
       // exposes the DEC private modes under `modes`, not directly on Terminal).
       const bracketed = !!term.modes.bracketedPasteMode
@@ -4245,7 +4325,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   const [cdSuggestGlobal, setCdSuggestGlobal] = useState(
     () => readSetting('terminal.cdSuggest')?.value === true,
   )
-  const cdSuggestEnabled = cdSuggestGlobal && !isTelnet && !isSerial
+  const cdSuggestEnabled = cdSuggestGlobal && !isTelnet && !isSerial && !isBmc
   // Bumped by the init effect once xterm exists, so the key-interceptor effect can
   // re-run and claim the new instance's single key-handler slot.
   const [termCreated, setTermCreated] = useState(0)
@@ -4761,7 +4841,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   const [ghostSuggestGlobal, setGhostSuggestGlobal] = useState(
     () => readSetting('terminal.ghostSuggest')?.value === true,
   )
-  const ghostSuggestEnabled = ghostSuggestGlobal && !isSerial
+  const ghostSuggestEnabled = ghostSuggestGlobal && !isSerial && !isBmc
   // A serial console has no shell line editor to complete into — Telnet does, so it
   // stays eligible (unlike `cd`, which needs a filesystem).
   // What a plain → takes from a multi-word suggestion: the nearest space-separated
@@ -5480,9 +5560,11 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
               ? 'serial'
               : isTelnet
                 ? 'telnet'
-                : isLocal
-                  ? 'local'
-                  : 'ssh'
+                : isBmc
+                  ? 'bmc'
+                  : isLocal
+                    ? 'local'
+                    : 'ssh'
             if (isPosixSession(sk, localShellType)) sendRawToSession('\x05')
           }}
           onExecute={() => {
