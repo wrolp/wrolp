@@ -4,6 +4,43 @@
 
 ---
 
+## v0.0.14 — 2026-12-06
+
+This release adds two remote-console protocols — **VNC (RFB)** and **SPICE** — next to the terminal, deepens the **Kubernetes** panel, and gives the app a **system tray**, resumable SFTP downloads, and a round of terminal input and rendering fixes. An IPMI SOL console is present but hidden behind a disabled entry until it is verified on real hardware.
+
+### Features
+
+- **VNC console** — an RFB 3.8 client that lives in a normal tab: password and VeNCrypt authentication, server-side cursor shapes, clipboard sync, key and pointer input, and the same split, float-window and theme treatment as a terminal.
+- **SPICE console** — display, inputs, cursor and clipboard channels (clipboard through the spice-vdagent protocol), delta frames, paste and scancode-correct typing, with input latency cut on a busy link.
+- **Kubernetes** — the panel shows the cluster version and each resource's status; a manifest opens in a Monaco tab with sticky scroll and tail room; the pod image is probed for a shell and offers `kubectl debug`; logs, manifests and Helm share tabs in a more compact panel; resources filter by status chips; workloads can be restarted, stopped and started.
+- **Docker** — container rows show published port mappings, and an image exports to a tar either on the server or locally.
+- **System tray** — a tray icon with a session switcher and a configurable close action; hiding the icon asks for confirmation, and the visibility switch lives in the switcher.
+- **SFTP resume** — an interrupted download continues from the bytes already on disk after a reconnect instead of starting over.
+- **Terminal input and rendering** — keys pass through while an IME is composing, keystroke echo flushes through the single-flight poll, the WebGL renderer recovers from a lost context, and a resize no longer repaints the whole screen.
+- **Files** — delete several selected entries at once, each finished transfer row dismisses on its own timer, and a transfer list is scoped to its own connection.
+- **Settings** — smooth scrolling and wheel speed are exposed.
+- **Nettools** — path fields remember a removable history.
+- **Home and connections** — the two recency lists can swap sides; VNC, SPICE and BMC rows show their real protocol; the connection editor gains a save-and-open action, and the automatic update check gets a setting.
+
+### Fixes
+
+- **Terminal** — a failed connection no longer leaves a silent blank pane; a repainted stale command stays out of the next history entry; Tab or a paste that rewrites the line drops the grey completion tail; the `cd` panel no longer leaves that tail behind; every cwd change runs through one ordered chain; a shell that ends clears the connected dot; the `ls` hover card anchors to the viewport instead of the page bottom; the output chunk cap was widened so a large burst is no longer falsely truncated.
+- **Files** — a container directory with neither `ls` nor `stat` still lists, and a listing failure renders one card instead of a retry loop.
+- **Docker** — lifecycle operations are allowed to finish gracefully.
+- **Sidebar and tunnels** — the overlay scrollbar stays in step with list content, and tunnel row actions appear only on hover.
+- **Commands** — parameter rows order by their placeholders.
+- **Dependencies** — rsa 0.10 (Marvin advisory), the minimatch / cookie / glib advisories, the updater plugin 2.14.1, and the 2026-11 batch (russh, rustls, zip).
+- **Misc** — scan progress is batched into far fewer events, the reconnect hint points at the right button, and dev builds skip the update check.
+
+### Internal
+
+- New VNC (`vnc_rfb.rs`) and SPICE (`spice_client.rs`) backends; Docker and Kubernetes now draw logs with one shared viewer.
+- The K8s shell probe, listing card and YAML tab carry tests, and stale e2e specs were realigned.
+- IPMI 2.0 / RMCP+ SOL stack (`bmc_ipmi.rs`, `commands/bmc.rs`) and a developer `ipmi_sim` binary; the BMC connection entry stays hidden until the console is verified on real hardware.
+- Release builds also emit Windows arm64 MSIs.
+
+---
+
 ## v0.0.13 — 2026-11-16
 
 Gives the window to the terminal with a **minimal mode**, pops a pane out into its own OS window, and finishes replacing the last OS-drawn surfaces — native tooltips and select popups — with themed ones. The terminal learns to read zsh + powerlevel10k and CJK prompts, a local container shell browses its container's filesystem, the editor detects and colours config-file languages, and two dead ends gain a way out: saving a file the login user cannot write, and cloning into a folder named after the repository.
