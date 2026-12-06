@@ -615,6 +615,19 @@ const DEFS: SettingDef[] = [
       'What the window close button does: "hide" parks the app in the system tray (quit from the tray menu), "quit" closes the app directly.',
   },
 
+  {
+    key: 'ui.autoCheckUpdates',
+    kind: 'boolean',
+    group: 'ui',
+    default: true,
+    // Read on boot by App.tsx before the one-shot startup check; a mid-session
+    // change simply takes effect on the next launch. Manual checks are always
+    // allowed from Settings → About.
+    storage: { kind: 'localStorage', key: 'wrolp-auto-check-updates' },
+    describe:
+      'Check for a new version automatically when the app starts. Off means updates are only looked for when the user clicks "Check for Updates" in Settings → About.',
+  },
+
   // ---- git ---------------------------------------------------------------
   {
     key: 'git.localBin',
@@ -827,6 +840,12 @@ export function readHomeRecentOrder(): HomeRecentOrder {
  *  shipped default (`true`). */
 export function readShowTray(): boolean {
   return readSetting('ui.showTray')?.value !== false
+}
+
+/** Whether the app checks for updates on startup. Unknown / corrupt storage
+ *  reads as the shipped default (`true`). */
+export function readAutoCheckUpdates(): boolean {
+  return readSetting('ui.autoCheckUpdates')?.value !== false
 }
 
 /** What the window close button does. An unknown / corrupt stored value reads

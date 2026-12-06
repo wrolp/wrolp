@@ -37,6 +37,9 @@ import { ClearableInput } from './ClearableInput'
 
 interface ConnectionManagerProps {
   connections: ConnectionConfig[]
+  /** Ids of connections that currently have an open tab — the edit modal's
+   *  "Update & Open" button only shows for a connection that is NOT already open. */
+  openConnectionIds?: Set<string>
   onConnect: (config: ConnectionConfig, tabId: number) => void
   onTabClosed: (tabId: number) => void
   activeTabId: number | null
@@ -102,6 +105,7 @@ function matchesFilter(conn: ConnectionConfig, q: string): boolean {
 
 export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
   connections,
+  openConnectionIds,
   onConnect,
   onTabClosed,
   activeTabId,
@@ -815,6 +819,7 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
           connection={editing}
           duplicate={duplicating}
           defaultGroup={defaultGroup}
+          connectionAlreadyOpen={editing != null && openConnectionIds?.has(editing.id) === true}
           existingGroups={Array.from(
             new Set(connections.map((c) => c.group?.trim()).filter((g): g is string => !!g)),
           )}
@@ -824,7 +829,7 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
             setDuplicating(false)
             setDefaultGroup('')
           }}
-          onSave={async (config) => {
+          onSave={async (config, openAfter) => {
             // B15: saveConn is async (invoke save_connection -> backend mutates
             // in-memory list + persists to disk). Calling onConnectionChange()
             // (-> loadConnections -> list_connections) before the save resolves
@@ -843,6 +848,9 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
             setEditing(null)
             setDuplicating(false)
             setDefaultGroup('')
+            // "Save & Open": connect right away using the freshly saved config
+            // (it already carries its uuid, so the tab binds to the real entry).
+            if (openAfter) onSelectConnection(config)
           }}
         />
       )}
@@ -1614,8 +1622,13 @@ interface ConnectionModalProps {
   duplicate?: boolean
   defaultGroup?: string
   existingGroups: string[]
+  /** Whether the connection being edited already has an open tab. When true the
+   *  "Update & Open" button is hidden — connecting again would just duplicate. */
+  connectionAlreadyOpen?: boolean
   onClose: () => void
-  onSave: (config: ConnectionConfig) => void
+  /** `openAfter` is true when the user picked "Save & Open" instead of plain
+   *  save — the parent connects right after persisting. */
+  onSave: (config: ConnectionConfig, openAfter?: boolean) => void
 }
 
 /** Baud rates offered by the serial baud-rate dropdown.
@@ -1651,6 +1664,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   duplicate = false,
   defaultGroup = '',
   existingGroups,
+  connectionAlreadyOpen = false,
   onClose,
   onSave,
 }) => {
@@ -1825,7 +1839,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
     }
   }
 
-  const handleSave = () => {
+  const handleSave = (openAfter?: boolean) => {
     const isSerial = kind === 'serial'
     const isTelnet = kind === 'telnet'
     const finalName = name.trim() || (isSerial ? portName.trim() : host.trim()) || 'Unnamed'
@@ -1869,7 +1883,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       flowControl: isSerial ? flowControl : undefined,
       autoLogin: isTelnet ? autoLogin : undefined,
     }
-    onSave(config)
+    onSave(config, openAfter)
   }
 
   return createPortal(
@@ -2385,7 +2399,15 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
           <button className="btn-cancel" onClick={onClose}>
             {t('cancel')}
           </button>
-          <button className="btn-primary" onClick={handleSave}>
+          {/* Save-and-open makes sense for a brand-new entry and for editing a
+              connection that has no open tab yet; when the edited connection is
+              already open, connecting again would just duplicate it. */}
+          {(!connection || duplicate || !connectionAlreadyOpen) && (
+            <button className="btn-secondary" onClick={() => handleSave(true)}>
+              {connection && !duplicate ? t('updateAndOpen') : t('saveAndOpen')}
+            </button>
+          )}
+          <button className="btn-primary" onClick={() => handleSave()}>
             {connection && !duplicate ? t('update') : t('create')}
           </button>
         </div>

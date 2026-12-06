@@ -176,6 +176,20 @@
       }
     }
 
+    // Secondary action ("Save & Open" / "Update & Open" in the connection
+    // modal): accent-tinted outline, deliberately not gray — it must read as a
+    // positive action one step below the solid primary button.
+    .btn-secondary {
+      background: rgba($accent, 0.1);
+      color: $accent;
+      border: 1px solid rgba($accent, 0.35);
+
+      &:hover {
+        background: rgba($accent, 0.2);
+        border-color: rgba($accent, 0.5);
+      }
+    }
+
     .btn-primary {
       background: $accent;
       color: white;

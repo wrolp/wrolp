@@ -232,6 +232,7 @@ import {
   readHomeRecentCount,
   readHomeRecentOrder,
   readShowTray,
+  readAutoCheckUpdates,
   readWindowCloseAction,
   TERMINAL_FONT_CHOICES,
   withNerdFontFallback,
@@ -4092,6 +4093,17 @@ export default function App() {
   >('idle')
   const [showUpdateBanner, setShowUpdateBanner] = useState(true)
   const updateRef = useRef<Update | null>(null)
+  // Startup auto-check toggle, shown as a switch next to the manual check button
+  // in Settings → About. The subscription keeps it live when the AI bridge writes
+  // the same key.
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState(() => readAutoCheckUpdates())
+  useEffect(
+    () =>
+      subscribeAppSettings(() => {
+        setAutoCheckUpdates(readAutoCheckUpdates())
+      }),
+    [],
+  )
 
   // Load connection list + workspaces
   useEffect(() => {
@@ -4397,9 +4409,11 @@ export default function App() {
   // Auto-check for updates on mount. Dev builds skip it: `tauri dev` runs a debug
   // binary carrying the last release's version, so the check would either be a
   // guaranteed no-op or pop a bogus banner. The manual button below still works,
-  // which is how the update flow gets tested.
+  // which is how the update flow gets tested. The startup check honours the
+  // `ui.autoCheckUpdates` setting — read once here, since the effect runs at boot.
   useEffect(() => {
     if (import.meta.env.DEV) return
+    if (!readAutoCheckUpdates()) return
     const checkForUpdates = async () => {
       try {
         const update = await check()
@@ -7968,6 +7982,24 @@ export default function App() {
                               <span className="settings-update-status">{t('upToDate')}</span>
                             ) : null}
                           </div>
+                          <div className="settings-field switch-field">
+                            <button
+                              type="button"
+                              className="switch"
+                              role="switch"
+                              aria-checked={autoCheckUpdates}
+                              aria-label={t('autoCheckUpdatesLabel')}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() =>
+                                applySettingChanges(
+                                  { 'ui.autoCheckUpdates': !autoCheckUpdates },
+                                  'user',
+                                )
+                              }
+                            />
+                            <span className="settings-label">{t('autoCheckUpdatesLabel')}</span>
+                            <span className="settings-help">{t('autoCheckUpdatesHelp')}</span>
+                          </div>
                           {updateInfo && (
                             <div className="settings-update-row" style={{ marginTop: 10 }}>
                               <button
@@ -9655,6 +9687,9 @@ export default function App() {
           <div className="collapsible-section" style={{ flex: 1, overflow: 'hidden' }}>
             <ConnectionManager
               connections={connections}
+              openConnectionIds={new Set(
+                tabs.map((t) => t.connectionId).filter((id): id is string => id != null),
+              )}
               onConnect={(_config, _tabId) => {
                 // Not used
               }}
