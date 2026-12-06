@@ -19,6 +19,7 @@ import {
   pasteToTerminal,
 } from './components/Terminal'
 import { FilePanel } from './components/FilePanel'
+import { VncCanvas } from './components/VncCanvas'
 import { serializeTerminal, seedScrollback } from './components/terminal/registry'
 import {
   closeFloatWindow,
@@ -2204,7 +2205,9 @@ function isSessionTab(tab: TabInfo | undefined): boolean {
     (tab.tabType === 'terminal' ||
       tab.tabType === 'localShell' ||
       tab.tabType === 'serial' ||
-      tab.tabType === 'telnet')
+      tab.tabType === 'telnet' ||
+      tab.tabType === 'vnc' ||
+      tab.tabType === 'spice')
   )
 }
 
@@ -2301,6 +2304,11 @@ export default function App() {
   // panel a previous session happened to leave open cost a step on every launch.
   const [railMode, setRailMode] = useState<RailMode>('hosts')
   const changeRailMode = useCallback((mode: RailMode) => setRailMode(mode), [])
+  // A one-shot ask for the new-connection form, raised by the places that mean
+  // "start creating one" (Home's CTA, the palette's New SSH connection) and
+  // cleared by the hosts panel as soon as it has opened the modal.
+  const [newConnectionRequested, setNewConnectionRequested] = useState(false)
+  const clearNewConnectionRequest = useCallback(() => setNewConnectionRequested(false), [])
   const [connections, setConnections] = useState<ConnectionConfig[]>([])
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([])
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>('default')
@@ -2351,6 +2359,13 @@ export default function App() {
     },
     [changeRailMode, updateLayout],
   )
+  // "New SSH connection" from outside the hosts panel. Parking the rail alone
+  // was a no-op in the default layout (the panel is already showing), so the
+  // panel is also asked to open its form — that is what the click promises.
+  const requestNewConnection = useCallback(() => {
+    openRailMode('hosts')
+    setNewConnectionRequested(true)
+  }, [openRailMode])
   // The inspector column popped out into its own window (null = docked in the
   // row). Not part of `layout`: a float shares the restart rule every other
   // popped-out pane follows, and its `z` rides the same ladder the terminal
@@ -2897,13 +2912,23 @@ export default function App() {
       const tabId = nextTabId++
       const isSerial = conn.kind === 'serial'
       const isTelnet = conn.kind === 'telnet'
+      const isVnc = conn.kind === 'vnc'
+      const isSpice = conn.kind === 'spice'
       const newTab: TabInfo = {
         tabId,
         connectionId: conn.id,
         connectionName: conn.name,
         host: isSerial ? conn.portName || 'Serial' : `${conn.host}:${conn.port}`,
         status: 'connecting',
-        tabType: isSerial ? 'serial' : isTelnet ? 'telnet' : 'terminal',
+        tabType: isSerial
+          ? 'serial'
+          : isTelnet
+            ? 'telnet'
+            : isVnc
+                ? 'vnc'
+                : isSpice
+                  ? 'spice'
+                  : 'terminal',
         embedded: true,
         dockerContainer,
         kubectlExec: shell?.kubectlExec,
@@ -4144,6 +4169,45 @@ export default function App() {
     el.style.left = `${left}px`
   }, [tabContextMenu])
 
+  // --- auto-reconnect for remote-display tabs -------------------------------
+  // A canvas tab (VNC / SPICE) that drops or fails to open retries on its own
+  // with exponential backoff: a VM that is rebooting comes back without the
+  // user re-clicking the tab. A manual reconnect resets the backoff.
+  const autoRetryRef = useRef<Record<number, { attempt: number; timer: number | null }>>({})
+
+  const resetAutoRetry = useCallback((tabId: number) => {
+    const pending = autoRetryRef.current[tabId]
+    if (pending?.timer != null) window.clearTimeout(pending.timer)
+    delete autoRetryRef.current[tabId]
+  }, [])
+
+  const scheduleAutoRetry = useCallback((tabId: number) => {
+    const pending = autoRetryRef.current[tabId]
+    if (pending?.timer != null) return
+    const attempt = (pending?.attempt ?? 0) + 1
+    // 1s, 2s, 4s … capped at 30s.
+    const delay = Math.min(1000 * 2 ** (attempt - 1), 30_000)
+    const timer = window.setTimeout(() => {
+      const entry = autoRetryRef.current[tabId]
+      if (!entry) return
+      entry.timer = null
+      const tab = tabsRef.current.find((t) => t.tabId === tabId)
+      if (!tab || (tab.tabType !== 'vnc' && tab.tabType !== 'spice')) {
+        delete autoRetryRef.current[tabId]
+        return
+      }
+      // Same effect as a manual reconnect, minus the backoff reset (this IS the
+      // backoff) and minus the focus grab.
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.tabId === tabId ? { ...t, status: 'connecting', errorMessage: undefined } : t,
+        ),
+      )
+      setReconnectKeys((prev) => ({ ...prev, [tabId]: (prev[tabId] || 0) + 1 }))
+    }, delay)
+    autoRetryRef.current[tabId] = { attempt, timer }
+  }, [])
+
   // Listen for unexpected SSH disconnections. `connect` resolves before the
   // handshake finishes, and a failed one emits this event right afterwards, so
   // `connecting` has to be included: otherwise the event lands while the tab
@@ -4167,11 +4231,17 @@ export default function App() {
             : t,
         ),
       )
+      // Canvas tabs recover on their own; terminals keep their existing
+      // keepalive/retry path.
+      const tab = tabsRef.current.find((t) => t.tabId === tid)
+      if (tab && (tab.tabType === 'vnc' || tab.tabType === 'spice')) {
+        scheduleAutoRetry(tid)
+      }
     })
     return () => {
       unlisten.then((fn) => fn())
     }
-  }, [])
+  }, [scheduleAutoRetry])
 
   // Listen for keepalive probe results: turn the status dot yellow on the first
   // failed probe (suspect), back to green when a probe succeeds again. Reaching
@@ -4568,13 +4638,23 @@ export default function App() {
       // as an SSH host and the connect fails).
       const isSerial = conn.kind === 'serial'
       const isTelnet = conn.kind === 'telnet'
+      const isVnc = conn.kind === 'vnc'
+      const isSpice = conn.kind === 'spice'
       const newTab: TabInfo = {
         tabId,
         connectionId: conn.id,
         connectionName: conn.name,
         host: isSerial ? conn.portName || 'Serial' : `${conn.host}:${conn.port}`,
         status: 'connecting',
-        tabType: isSerial ? 'serial' : isTelnet ? 'telnet' : 'terminal',
+        tabType: isSerial
+          ? 'serial'
+          : isTelnet
+            ? 'telnet'
+            : isVnc
+                ? 'vnc'
+                : isSpice
+                  ? 'spice'
+                  : 'terminal',
         // When the connection defines a startup directory, cd into it once the
         // shell is ready (same mechanism as docker-shell panes). Serial ports
         // have no shell, so they never get a startup command. Telnet only gets
@@ -4930,6 +5010,8 @@ export default function App() {
     async (tabId: number, opts?: { force?: boolean }) => {
       const root = tabsRef.current.find((t) => t.tabId === tabId)
       if (!root) return
+      // Closing the tab also cancels any pending auto-reconnect for it.
+      resetAutoRetry(tabId)
       // An edited manifest tab asks before its draft is thrown away. `force` is
       // set by the confirm handler, and by session teardown — where the host is
       // already gone and there is nothing left to apply to.
@@ -5052,7 +5134,7 @@ export default function App() {
       })
     },
     // `t` is resolved per call from the module-level language store, not per render.
-    [dropSessionFiles, setHomePinned, cancelAiForTabs],
+    [dropSessionFiles, setHomePinned, cancelAiForTabs, resetAutoRetry],
   )
 
   // Select connection — always open a new tab
@@ -5386,18 +5468,23 @@ export default function App() {
   )
 
   // Reconnect a disconnected tab
-  const handleReconnect = useCallback((tabId: number) => {
-    setTabs((prev) =>
-      prev.map((t) =>
-        t.tabId === tabId ? { ...t, status: 'connecting', errorMessage: undefined } : t,
-      ),
-    )
-    setReconnectKeys((prev) => ({ ...prev, [tabId]: (prev[tabId] || 0) + 1 }))
-    // Return keyboard focus to the terminal so the user can start typing right
-    // after the reconnect completes (the underlying xterm instance is preserved
-    // across reconnects, so focusing it is always valid).
-    requestAnimationFrame(() => focusTerminal(tabId))
-  }, [])
+  const handleReconnect = useCallback(
+    (tabId: number) => {
+      // A manual attempt starts a fresh backoff.
+      resetAutoRetry(tabId)
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.tabId === tabId ? { ...t, status: 'connecting', errorMessage: undefined } : t,
+        ),
+      )
+      setReconnectKeys((prev) => ({ ...prev, [tabId]: (prev[tabId] || 0) + 1 }))
+      // Return keyboard focus to the terminal so the user can start typing right
+      // after the reconnect completes (the underlying xterm instance is preserved
+      // across reconnects, so focusing it is always valid).
+      requestAnimationFrame(() => focusTerminal(tabId))
+    },
+    [resetAutoRetry],
+  )
 
   // Sync handleReconnect to ref for keyboard listener
   useEffect(() => {
@@ -6962,8 +7049,15 @@ export default function App() {
     for (const root of tabs) {
       if (!isWorkspaceTab(root)) continue
       const tree = splitTrees[root.tabId]
-      if (!tree) continue
-      buildTabToLeaf(tree).forEach((v, k) => m.set(k, v))
+      if (tree) {
+        buildTabToLeaf(tree).forEach((v, k) => m.set(k, v))
+      } else {
+        // Mirror the fallback leaf `terminalContent` renders below. Without it
+        // the pane is drawn but its portal has no destination, so the body
+        // paints nothing — on the transparent window that shows the desktop —
+        // and the session unmounts, taking its connection down with it.
+        m.set(root.tabId, `leaf-${root.tabId}`)
+      }
     }
     return m
   }, [tabs, splitTrees])
@@ -7150,6 +7244,8 @@ export default function App() {
     const isLocalShell = tab.tabType === 'localShell'
     const isSerial = tab.tabType === 'serial'
     const isTelnet = tab.tabType === 'telnet'
+    const isVnc = tab.tabType === 'vnc'
+    const isSpice = tab.tabType === 'spice'
     return (
       <div style={{ height: '100%', width: '100%', position: 'relative' }}>
         {tab.tabType !== 'settings' && (
@@ -7159,85 +7255,104 @@ export default function App() {
               height: '100%',
             }}
           >
-            <TerminalComponent
-              tabId={tab.tabId}
-              isActive={true}
-              isFocused={isFocused}
-              isVisible={isVisible}
-              shellView={getShellView(tab.tabId)}
-              reconnectTrigger={reconnectKeys[tab.tabId] || 0}
-              connectConfig={connectConfig}
-              autoConnect={!!tab.connectionId || isLocalShell}
-              isLocal={isLocalShell}
-              isSerial={isSerial}
-              isTelnet={isTelnet}
-              dockerContainer={tab.dockerContainer}
-              kubectlExec={tab.kubectlExec}
-              localCwd={tab.localShellCwd}
-              localShellType={tab.localShellType}
-              localDistro={tab.localShellDistro}
-              onNotify={(kind, text) => setToast({ kind, text })}
-              maxScrollback={typeof maxScrollback === 'number' ? maxScrollback : 5000}
-              onStatusChange={(status, errorMessage) => {
-                setTabs((prev) =>
-                  prev.map((t) => (t.tabId === tab.tabId ? { ...t, status, errorMessage } : t)),
-                )
-                if (status === 'connected') {
-                  refreshRecordingState(tab.tabId)
-                  // Start any tunnels queued for this connection while it was offline.
-                  const connId = tab.connectionId ?? ''
-                  const pending = pendingTunnelStartsRef.current[connId]
-                  if (pending && pending.length > 0) {
-                    pendingTunnelStartsRef.current[connId] = []
-                    for (const cfg of pending) {
-                      void startTunnel({
-                        tabId: tab.tabId,
-                        connectionId: tab.connectionId,
-                        configId: cfg.id,
-                        localAddr: cfg.localAddr,
-                        localPort: cfg.localPort,
-                        remoteHost: cfg.remoteHost,
-                        remotePort: cfg.remotePort,
-                        name: cfg.name,
-                      })
-                        .then(() => loadTunnels())
-                        .catch((err) => {
-                          const msg = String(err)
-                          console.error('Failed to start tunnel:', msg)
-                          setToast({
-                            kind: 'error',
-                            text: t('tunnelStartFailed', {
-                              name: cfg.name ?? `${cfg.localPort}`,
-                              err: msg,
-                            }),
-                          })
+            {!isVnc && !isSpice && (
+              <TerminalComponent
+                tabId={tab.tabId}
+                isActive={true}
+                isFocused={isFocused}
+                isVisible={isVisible}
+                shellView={getShellView(tab.tabId)}
+                reconnectTrigger={reconnectKeys[tab.tabId] || 0}
+                connectConfig={connectConfig}
+                autoConnect={!!tab.connectionId || isLocalShell}
+                isLocal={isLocalShell}
+                isSerial={isSerial}
+                isTelnet={isTelnet}
+                dockerContainer={tab.dockerContainer}
+                kubectlExec={tab.kubectlExec}
+                localCwd={tab.localShellCwd}
+                localShellType={tab.localShellType}
+                localDistro={tab.localShellDistro}
+                onNotify={(kind, text) => setToast({ kind, text })}
+                maxScrollback={typeof maxScrollback === 'number' ? maxScrollback : 5000}
+                onStatusChange={(status, errorMessage) => {
+                  setTabs((prev) =>
+                    prev.map((t) => (t.tabId === tab.tabId ? { ...t, status, errorMessage } : t)),
+                  )
+                  if (status === 'connected') {
+                    refreshRecordingState(tab.tabId)
+                    // Start any tunnels queued for this connection while it was offline.
+                    const connId = tab.connectionId ?? ''
+                    const pending = pendingTunnelStartsRef.current[connId]
+                    if (pending && pending.length > 0) {
+                      pendingTunnelStartsRef.current[connId] = []
+                      for (const cfg of pending) {
+                        void startTunnel({
+                          tabId: tab.tabId,
+                          connectionId: tab.connectionId,
+                          configId: cfg.id,
+                          localAddr: cfg.localAddr,
+                          localPort: cfg.localPort,
+                          remoteHost: cfg.remoteHost,
+                          remotePort: cfg.remotePort,
+                          name: cfg.name,
                         })
+                          .then(() => loadTunnels())
+                          .catch((err) => {
+                            const msg = String(err)
+                            console.error('Failed to start tunnel:', msg)
+                            setToast({
+                              kind: 'error',
+                              text: t('tunnelStartFailed', {
+                                name: cfg.name ?? `${cfg.localPort}`,
+                                err: msg,
+                              }),
+                            })
+                          })
+                      }
                     }
                   }
+                }}
+                tailRoomOverride={leafId ? (tailRoomByPane[leafId] ?? null) : null}
+                onSetTailRoom={(on) => {
+                  if (leafId) setTailRoomByPane((prev) => ({ ...prev, [leafId]: on }))
+                }}
+                lineNumbersOverride={leafId ? (lineNumbersByPane[leafId] ?? null) : null}
+                onSetLineNumbers={(on) => {
+                  if (leafId) setLineNumbersByPane((prev) => ({ ...prev, [leafId]: on }))
+                }}
+                onSizeChange={(cols, rows) => {
+                  if (leafId) setTermSizes((prev) => ({ ...prev, [leafId]: { cols, rows } }))
+                }}
+                onCommandSubmitted={(command) =>
+                  rememberCommand(tab.tabId, command, tab.tabType ?? '', tab.host ?? '')
                 }
-              }}
-              tailRoomOverride={leafId ? (tailRoomByPane[leafId] ?? null) : null}
-              onSetTailRoom={(on) => {
-                if (leafId) setTailRoomByPane((prev) => ({ ...prev, [leafId]: on }))
-              }}
-              lineNumbersOverride={leafId ? (lineNumbersByPane[leafId] ?? null) : null}
-              onSetLineNumbers={(on) => {
-                if (leafId) setLineNumbersByPane((prev) => ({ ...prev, [leafId]: on }))
-              }}
-              onSizeChange={(cols, rows) => {
-                if (leafId) setTermSizes((prev) => ({ ...prev, [leafId]: { cols, rows } }))
-              }}
-              onCommandSubmitted={(command) =>
-                rememberCommand(tab.tabId, command, tab.tabType ?? '', tab.host ?? '')
-              }
-              commandPool={commandPoolFor(tab.tabId, tab.connectionId, tab.device?.fingerprint)}
-              onAskAi={(selectedText) => {
-                handleOpenAiChat(selectedText)
-              }}
-              onAddCommandSnippet={handleAddCommandSnippet}
-              onOpenFile={openInEditor}
-              onCwdChange={(cwd) => handleCwdChange(tab.tabId, cwd)}
-            />
+                commandPool={commandPoolFor(tab.tabId, tab.connectionId, tab.device?.fingerprint)}
+                onAskAi={(selectedText) => {
+                  handleOpenAiChat(selectedText)
+                }}
+                onAddCommandSnippet={handleAddCommandSnippet}
+                onOpenFile={openInEditor}
+                onCwdChange={(cwd) => handleCwdChange(tab.tabId, cwd)}
+              />
+            )}
+            {(isVnc || isSpice) && (
+              <VncCanvas
+                tabId={tab.tabId}
+                kind={isSpice ? 'spice' : 'vnc'}
+                config={tabConn ?? null}
+                reconnectTrigger={reconnectKeys[tab.tabId] || 0}
+                onStatusChange={(status, errorMessage) => {
+                  setTabs((prev) =>
+                    prev.map((t) => (t.tabId === tab.tabId ? { ...t, status, errorMessage } : t)),
+                  )
+                  // Failed canvas opens retry on their own; a successful one
+                  // clears the backoff.
+                  if (status === 'connected') resetAutoRetry(tab.tabId)
+                  else scheduleAutoRetry(tab.tabId)
+                }}
+              />
+            )}
           </div>
         )}
         {tab.tabType === 'settings' && (
@@ -8599,8 +8714,17 @@ export default function App() {
                 {tab.errorMessage}
               </div>
             )}
+            <button
+              className="terminal-placeholder-reconnect"
+              onClick={(e) => {
+                e.stopPropagation()
+                handleReconnect(tab.tabId)
+              }}
+            >
+              {t('reconnect')}
+            </button>
             <div style={{ fontSize: '12px', color: '#666', marginTop: 8 }}>
-              {t('pressEnterToRetry')} / {t('clickReconnectHint')}
+              {t('pressEnterToRetry')}
             </div>
           </div>
         ) : tab.tabType !== 'settings' && tab.status === 'error' ? (
@@ -8627,13 +8751,23 @@ export default function App() {
                   marginTop: '8px',
                   maxWidth: '500px',
                   wordBreak: 'break-word',
+                  textAlign: 'center',
                 }}
               >
                 {tab.errorMessage}
               </div>
             )}
+            <button
+              className="terminal-placeholder-reconnect"
+              onClick={(e) => {
+                e.stopPropagation()
+                handleReconnect(tab.tabId)
+              }}
+            >
+              {t('reconnect')}
+            </button>
             <div style={{ fontSize: '12px', color: '#666', marginTop: 12 }}>
-              Press Enter to retry / {t('clickReconnectHint')}
+              {t('pressEnterToRetry')}
             </div>
           </div>
         ) : null}
@@ -8782,7 +8916,10 @@ export default function App() {
           >
             {tab ? getTabLabel(tab) : 'No terminal'}
           </span>
-          {tab?.tabType === 'terminal' || tab?.tabType === 'serial' ? (
+          {tab?.tabType === 'terminal' ||
+          tab?.tabType === 'serial' ||
+          tab?.tabType === 'vnc' ||
+          tab?.tabType === 'spice' ? (
             <button
               className="term-pane-reconnect"
               onMouseDown={(e) => e.stopPropagation()}
@@ -9469,12 +9606,7 @@ export default function App() {
       alwaysShowHome={alwaysShowHome}
       onAlwaysShowChange={setHomePinned}
       onOpenConnection={handleSelectConnection}
-      onNewConnection={() => {
-        changeRailMode('hosts')
-        updateLayout((l) =>
-          l.sidebar.visible ? l : { ...l, sidebar: { ...l.sidebar, visible: true } },
-        )
-      }}
+      onNewConnection={requestNewConnection}
       onOpenLocalTerminal={(entry) =>
         void handleOpenLocalTerminal(
           entry?.cwd,
@@ -9730,6 +9862,8 @@ export default function App() {
               onStartTunnel={handleStartTunnel}
               onRemoveTunnel={handleRemoveTunnel}
               onTunnelsChanged={loadTunnels}
+              openNewConnection={newConnectionRequested}
+              onNewConnectionOpened={clearNewConnectionRequest}
             />
           </div>
         )}
@@ -10568,14 +10702,9 @@ export default function App() {
         onRunCommand={handleSendSnippetToTerminal}
         onOpenCommandList={() => setCommandListOpen(true)}
         onOpenDualPane={openDualPane}
-        // Creating a connection lives in the hosts panel (it needs the full
-        // form), so this just parks the rail there.
-        onNewConnection={() => {
-          changeRailMode('hosts')
-          updateLayout((l) =>
-            l.sidebar.visible ? l : { ...l, sidebar: { ...l.sidebar, visible: true } },
-          )
-        }}
+        // Same action as Home's CTA: the form lives in the hosts panel, so the
+        // palette parks the rail there and asks the panel to open it.
+        onNewConnection={requestNewConnection}
         onScanNetwork={() =>
           updateLayout((l) => ({
             ...l,

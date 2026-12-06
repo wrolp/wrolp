@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex as StdMutex};
 use tauri::Manager;
@@ -70,8 +70,9 @@ pub struct ConnectionConfig {
   /// connection to be currently open.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub tunnels: Vec<TunnelConfig>,
-  /// Connection kind discriminator: "ssh" (default) or "serial". When "serial",
-  /// the serial-port fields below drive `connect_serial` instead of SSH.
+  /// Connection kind discriminator: "ssh" (default), "serial" or "telnet".
+  /// "serial"/"telnet" are dispatched to their own `connect_*` command by the
+  /// frontend instead of SSH.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub kind: Option<String>,
   /// Serial port name (e.g. "COM3" / "/dev/ttyUSB0").
@@ -91,6 +92,15 @@ pub struct ConnectionConfig {
   /// matching). Never on by default — Telnet is plaintext.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub auto_login: Option<bool>,
+  /// VNC only: saved SSH connection id used as a jump host — the RFB stream
+  /// runs inside an SSH `direct-tcpip` channel instead of a direct TCP
+  /// connection.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub vnc_via_connection_id: Option<String>,
+  /// VNC only: host to reach from inside the tunnel (default "127.0.0.1" —
+  /// the VNC server usually listens on the jump host's loopback).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub vnc_via_remote_host: Option<String>,
 }
 
 /// A saved SSH local-port-forwarding tunnel definition attached to a
@@ -151,7 +161,7 @@ pub struct PersistedConnection {
   pub workspace_id: Option<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub tunnels: Vec<TunnelConfig>,
-  /// Connection kind: "ssh" (default) or "serial".
+  /// Connection kind: "ssh" (default), "serial" or "telnet".
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub kind: Option<String>,
   /// Serial port name.
@@ -170,6 +180,12 @@ pub struct PersistedConnection {
   /// Telnet only: opt-in best-effort auto-login (see `ConnectionConfig`).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub auto_login: Option<bool>,
+  /// VNC only: jump-host SSH connection id (see `ConnectionConfig`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub vnc_via_connection_id: Option<String>,
+  /// VNC only: endpoint inside the tunnel (see `ConnectionConfig`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub vnc_via_remote_host: Option<String>,
 }
 
 /// Envelope written to `connections.json`. Version history:
@@ -227,6 +243,8 @@ impl PersistedConnection {
       parity: c.parity.clone(),
       flow_control: c.flow_control.clone(),
       auto_login: c.auto_login,
+      vnc_via_connection_id: c.vnc_via_connection_id.clone(),
+      vnc_via_remote_host: c.vnc_via_remote_host.clone(),
     })
   }
 }
@@ -264,6 +282,8 @@ impl ConnectionConfig {
       parity: p.parity.clone(),
       flow_control: p.flow_control.clone(),
       auto_login: p.auto_login,
+      vnc_via_connection_id: p.vnc_via_connection_id.clone(),
+      vnc_via_remote_host: p.vnc_via_remote_host.clone(),
     })
   }
 }
@@ -748,6 +768,76 @@ pub struct TelnetSession {
   pub session_id: u64,
 }
 
+/// One control message the frontend sends into a VNC session.
+///
+/// Unlike Telnet (a plain byte stream), VNC has two independent event
+/// channels — keyboard (keysym + up/down) and pointer (x, y, button_mask).
+/// We combine them into a single `UnboundedSender<VncControlMsg>` so the
+/// background RFB task only needs to drive one read loop.
+#[derive(Debug, Clone, Copy)]
+pub enum VncControlMsg {
+  Key { keysym: u32, down: bool },
+  Pointer { x: u32, y: u32, button_mask: u8 },
+}
+
+/// Active VNC (RFB) remote-display session.
+///
+/// Same shape as the Telnet session: a background tokio task owns the TCP
+/// socket and the `RfbClient`, decodes `FramebufferUpdate` rects and pushes the
+/// composite frame into `AppState.video_frames`. Control events arrive via
+/// `control_tx`; the session ID guards against stale-task `connection-closed`
+/// events after a reconnect.
+pub struct VncSession {
+  pub tab_id: u32,
+  pub control_tx: tokio::sync::mpsc::UnboundedSender<VncControlMsg>,
+  pub shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+  pub session_id: u64,
+}
+
+/// Control events for a SPICE session (inputs channel semantics: PC scancodes
+/// and absolute pointer positions).
+pub enum SpiceControlMsg {
+  Key {
+    code: u32,
+    down: bool,
+  },
+  MousePosition {
+    x: u32,
+    y: u32,
+  },
+  MouseButton {
+    button: u8,
+    down: bool,
+  },
+  /// Type a string as a burst of key events (the no-agent paste fallback).
+  TypeText {
+    text: String,
+  },
+}
+
+/// Control events for the SPICE agent (VDagent clipboard over the port channel).
+pub enum SpicePortMsg {
+  /// The host clipboard changed; announce it so the guest can request it.
+  Grab { text: String },
+}
+
+/// Active SPICE remote-display session — same lifecycle shape as [`VncSession`].
+pub struct SpiceSession {
+  pub tab_id: u32,
+  pub control_tx: tokio::sync::mpsc::UnboundedSender<SpiceControlMsg>,
+  pub shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+  pub session_id: u64,
+  /// Pointer samples received on this session, for the input-path diagnostics.
+  pub mouse_samples: std::sync::atomic::AtomicU32,
+  /// Shared pointer state for the frontend's overlay canvas.
+  pub(crate) cursor: std::sync::Arc<StdMutex<crate::spice_client::CursorState>>,
+  /// Agent control channel (host clipboard → VDagent clipboard grab).
+  pub port_control_tx: tokio::sync::mpsc::UnboundedSender<SpicePortMsg>,
+  /// Whether the guest's VDagent is connected — false means paste must fall back
+  /// to typing key events. Updated live by the port-channel task.
+  pub agent_available: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 // ==================== P6: Jump host / Docker targets ====================
 
 /// Credentials for a secondary target (independent of the jump host).
@@ -997,6 +1087,17 @@ pub struct AppState {
   pub serial_sessions: StdMutex<HashMap<u32, SerialSession>>,
   /// Active Telnet terminal sessions: tab_id → session.
   pub telnet_sessions: StdMutex<HashMap<u32, TelnetSession>>,
+  /// Active VNC (RFB) remote-display sessions: tab_id → session.
+  pub vnc_sessions: StdMutex<HashMap<u32, VncSession>>,
+  /// Active SPICE remote-display sessions: tab_id → session.
+  pub spice_sessions: StdMutex<HashMap<u32, SpiceSession>>,
+  /// Per-tab SPICE connection diagnostics, newest last. Surfaced in the UI
+  /// while a console is still connecting, so a screenshot carries the failure
+  /// instead of it living only in the dev terminal.
+  pub spice_diag: StdMutex<HashMap<u32, VecDeque<String>>>,
+  /// VNC frame ring buffers: tab_id → VideoRing (persistent full-frame +
+  /// queue of up-to-4 recently decoded frames the frontend polls).
+  pub video_frames: StdMutex<HashMap<u32, crate::vnc_rfb::VideoRing>>,
   /// Active FTP client sessions: tab_id → control stream (no terminal, file panel only).
   pub ftp_sessions: StdMutex<HashMap<u32, crate::ftp_fs::FtpSession>>,
   /// Running in-app FTP server (tools panel).
@@ -1232,6 +1333,10 @@ impl AppState {
       sessions: StdMutex::new(HashMap::new()),
       serial_sessions: StdMutex::new(HashMap::new()),
       telnet_sessions: StdMutex::new(HashMap::new()),
+      vnc_sessions: StdMutex::new(HashMap::new()),
+      spice_sessions: StdMutex::new(HashMap::new()),
+      spice_diag: StdMutex::new(HashMap::new()),
+      video_frames: StdMutex::new(HashMap::new()),
       ftp_sessions: StdMutex::new(HashMap::new()),
       ftp_server: StdMutex::new(None),
       http_server: StdMutex::new(None),
@@ -1424,6 +1529,8 @@ mod kind_inference_tests {
       parity: None,
       flow_control: None,
       auto_login: None,
+      vnc_via_connection_id: None,
+      vnc_via_remote_host: None,
     }
   }
 
@@ -1532,5 +1639,42 @@ mod switched_user_tests {
     assert_eq!(take_switched_user(&mut slot).unwrap().username, "deploy");
     assert!(slot.is_none(), "a one-shot grant must not be reusable");
     assert!(take_switched_user(&mut slot).is_none());
+  }
+}
+
+#[cfg(test)]
+mod vnc_via_tunnel_persist_tests {
+  use super::*;
+
+  /// `save_connection` deserialises the frontend payload into
+  /// `ConnectionConfig`, so a field missing from that struct is silently
+  /// dropped before the encrypted write — the selection then "cannot be
+  /// saved". This walks the whole save→disk→load path.
+  #[test]
+  fn vnc_via_tunnel_fields_survive_save_and_load() {
+    let cfg: ConnectionConfig = serde_json::from_value(serde_json::json!({
+      "id": "v1",
+      "name": "VNC box",
+      "host": "192.168.12.130",
+      "port": 5902,
+      "username": "",
+      "kind": "vnc",
+      "vncViaConnectionId": "ssh1",
+      "vncViaRemoteHost": "10.0.0.5"
+    }))
+    .expect("frontend payload must deserialize into ConnectionConfig");
+
+    let dir = std::env::temp_dir().join(format!("wrolp-vnc-via-rt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = connections_path_in(&dir);
+
+    write_encrypted_connections(&path, &[cfg], &[default_workspace()], "default")
+      .expect("write encrypted connections");
+    let (loaded, _, _) = get_initial_connections(Some(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].vnc_via_connection_id.as_deref(), Some("ssh1"));
+    assert_eq!(loaded[0].vnc_via_remote_host.as_deref(), Some("10.0.0.5"));
   }
 }

@@ -242,6 +242,17 @@ const en = {
   duplicateNameSuffix: ' copy',
   selectSshKey: 'Select SSH Private Key',
   fillHost: 'Please fill in host',
+  vncViaTunnel: 'SSH tunnel (via jump host)',
+  vncViaNone: 'No tunnel — direct connection',
+  vncViaHint:
+    'Runs the VNC stream inside this SSH connection’s direct-tcpip channel. Useful when the VNC server only listens on the jump host’s loopback (e.g. TigerVNC -localhost=1).',
+  vncViaRemoteHost: 'Remote host (inside the tunnel)',
+  vncViaRemoteHostHint:
+    'Hostname as seen from the tunnel’s SSH connection; the port follows the VNC port above.',
+  vncViaSearchPlaceholder: 'Search SSH connections…',
+  vncViaNoMatch: 'No matching connection',
+  vncViaSameHost: 'Same host ({host})',
+  vncViaTotal: '{count} SSH connections — scroll or search',
   splitRight: 'Split Right',
   splitDown: 'Split Down',
   deleteConnectionConfirm: 'Delete connection "{name}"?',
@@ -733,7 +744,8 @@ const en = {
   updates: 'Updates',
   checkForUpdates: 'Check for Updates',
   autoCheckUpdatesLabel: 'Check for updates automatically',
-  autoCheckUpdatesHelp: 'Look for a new version when the app starts. The manual check above always works.',
+  autoCheckUpdatesHelp:
+    'Look for a new version when the app starts. The manual check above always works.',
   newVersion: 'New version v{ver}',
   upToDate: 'Up to date',
   downloadAndInstall: 'Download & Install',
@@ -1311,6 +1323,8 @@ An invalid regex gets a red border and simply never fires; “Reset defaults” 
   retry: 'Retry',
   copy: 'Copy',
   paste: 'Paste',
+  spicePasteHostHint:
+    'Paste the host clipboard into the VM — the guest has no spice-vdagent, so the text is typed as keystrokes (US keyboard only)',
   closeTerminal: 'Close Terminal',
   closeTab: 'Close tab',
   unpinHome: 'Unpin Home',

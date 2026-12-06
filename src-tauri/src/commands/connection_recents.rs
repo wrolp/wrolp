@@ -33,7 +33,7 @@ pub async fn record_connection_used(
     db::record_connection_used(&conn, &connection_id, now_ms() as i64)
   })
   .await
-  .map_err(|e| e.to_string())?;
+  .map_err(|e| e.to_string())??;
   Ok(true)
 }
 

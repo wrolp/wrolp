@@ -66,6 +66,9 @@ fn conn(id: &str, name: &str) -> ConnectionConfig {
     flow_control: None,
     // Telnet field (unused by these tests).
     auto_login: None,
+    // VNC via-tunnel fields (unused by these tests).
+    vnc_via_connection_id: None,
+    vnc_via_remote_host: None,
   }
 }
 

@@ -67,6 +67,11 @@ test('a failed serial open reports the backend error instead of going green', as
   const placeholder = page.locator('.terminal-placeholder')
   await expect(placeholder).toBeVisible()
   await expect(placeholder).toContainText('Access is denied (COM9 is in use)')
+
+  // An unsplit pane has no title bar, so the overlay itself carries Retry.
+  const before = await countInvoked(page, 'connect_serial')
+  await page.locator('.terminal-placeholder-reconnect').click()
+  await expect.poll(() => countInvoked(page, 'connect_serial')).toBeGreaterThan(before)
 })
 
 test('a saved tunnel starts and stops from the sidebar tree', async ({ page }) => {
@@ -129,4 +134,156 @@ test('connection-closed rolls the tab back and Reconnect starts a fresh session'
   await expect(placeholder).toHaveCount(0)
   // ...and a new session is opened (the reconnect trigger bumped).
   await expect.poll(() => countInvoked(page, 'connect')).toBeGreaterThan(before)
+})
+
+const VNC_CONN: MockConnection = {
+  id: 'v1',
+  name: 'VNC Box',
+  host: '192.168.12.130',
+  port: 5902,
+  username: '',
+  kind: 'vnc',
+}
+
+const SPICE_CONN: MockConnection = {
+  id: 'sp1',
+  name: 'SPICE VM',
+  host: 'spice.local',
+  port: 5900,
+  username: '',
+  kind: 'spice',
+}
+
+test('the SPICE pointer is drawn as its own overlay layer', async ({ page }) => {
+  await installTauriMock(page, {
+    connections: [SPICE_CONN],
+    pollVideo: { width: 4, height: 4 },
+    pollCursor: { x: 2, y: 1, w: 1, h: 1, rgba: [255, 0, 0, 255] },
+  })
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+
+  const overlay = page.locator('.vnc-cursor')
+  await expect(overlay).toBeVisible()
+  const pixel = async (x: number, y: number) =>
+    page.evaluate(
+      ([px, py]) => {
+        const cv = document.querySelector('.vnc-cursor') as HTMLCanvasElement | null
+        const ctx = cv?.getContext('2d')
+        if (!ctx) return null
+        return Array.from(ctx.getImageData(px as number, py as number, 1, 1).data)
+      },
+      [x, y],
+    )
+  // The pointer shape lands at its framebuffer position…
+  await expect.poll(async () => pixel(2, 1)).toEqual([255, 0, 0, 255])
+  // …everything else stays transparent (the overlay must not repaint the
+  // screen), and the local arrow is hidden while the remote pointer is drawn.
+  expect(await pixel(0, 0)).toEqual([0, 0, 0, 0])
+  await expect
+    .poll(async () =>
+      page.evaluate(
+        () => getComputedStyle(document.querySelector('.vnc-canvas') as Element).cursor,
+      ),
+    )
+    .toBe('none')
+})
+
+test('a failed canvas open shows the reason once and then recovers on its own', async ({
+  page,
+}) => {
+  const reason = 'VNC connect to 192.168.12.130:5902 failed: connection refused (os error 10061)'
+  await installTauriMock(page, {
+    connections: [VNC_CONN],
+    // The first attempt fails; the automatic retry is not failed and connects.
+    failCommands: { connect_vnc: [reason] },
+    pollVideo: { width: 4, height: 4 },
+  })
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+
+  // The reason appears exactly once (the tab placeholder's copy)…
+  await expect(
+    page.getByText('VNC connect to 192.168.12.130:5902 failed', { exact: false }),
+  ).toHaveCount(1)
+
+  // …and the tab retries by itself (1 s backoff), then paints frames.
+  await expect.poll(() => countInvoked(page, 'connect_vnc')).toBeGreaterThanOrEqual(2)
+  await expect(page.locator('.vnc-canvas')).toBeVisible()
+  await expect(page.getByText('… connecting …')).toHaveCount(0)
+})
+
+test('connection-closed auto-reconnects a canvas tab', async ({ page }) => {
+  await installTauriMock(page, {
+    connections: [VNC_CONN],
+    pollVideo: { width: 4, height: 4 },
+  })
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+  await expect(page.locator('.vnc-canvas')).toBeVisible()
+
+  const before = await countInvoked(page, 'connect_vnc')
+  const tabId = (await invokedCalls(page)).find((c) => c.cmd === 'connect_vnc')?.args
+    .tabId as number
+  expect(typeof tabId).toBe('number')
+  // The backend reports a dropped link; no user action follows.
+  await emitTauriEvent(page, 'connection-closed', { tabId, reason: 'vnc-error' })
+  await expect.poll(() => countInvoked(page, 'connect_vnc')).toBeGreaterThan(before)
+})
+
+test('the connecting overlay stays away after an in-place reconnect', async ({ page }) => {
+  // Frames flow through poll_video. The canvas resizes once and hides the
+  // "… connecting …" hint. A reconnect (pane header's ↻) resets that state
+  // but resumes frames at the SAME dimensions — the resize path must still
+  // re-arm, or the hint would come back and stay forever while frames paint
+  // underneath.
+  await installTauriMock(page, {
+    connections: [VNC_CONN],
+    pollVideo: { width: 4, height: 4 },
+  })
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+
+  await expect(page.locator('.vnc-canvas')).toBeVisible()
+  await expect(page.getByText('… connecting …')).toHaveCount(0)
+
+  const before = await countInvoked(page, 'connect_vnc')
+  await page.locator('.term-pane-reconnect').click()
+  await expect.poll(() => countInvoked(page, 'connect_vnc')).toBeGreaterThan(before)
+  await expect(page.getByText('… connecting …')).toHaveCount(0)
+})
+
+test('a partial frame paints at its own offset instead of resizing the canvas', async ({
+  page,
+}) => {
+  // The backend sends the first frame whole, then only the rectangle that
+  // changed. The canvas must apply the delta at (x, y) and leave the rest of
+  // the surface untouched — painting it at (0,0) would shift the picture and
+  // repainting the whole surface would defeat the delta transport.
+  await installTauriMock(page, {
+    connections: [VNC_CONN],
+    pollVideo: { width: 4, height: 4 },
+    pollVideoDeltas: [{ x: 1, y: 1, w: 1, h: 1, rgba: [255, 0, 0, 255] }],
+  })
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+
+  const canvas = page.locator('.vnc-canvas')
+  await expect(canvas).toBeVisible()
+
+  const pixel = async (x: number, y: number) =>
+    page.evaluate(
+      ([px, py]) => {
+        const cv = document.querySelector('.vnc-canvas') as HTMLCanvasElement | null
+        const ctx = cv?.getContext('2d')
+        if (!ctx) return null
+        return Array.from(ctx.getImageData(px as number, py as number, 1, 1).data)
+      },
+      [x, y],
+    )
+
+  await expect.poll(async () => pixel(1, 1)).toEqual([255, 0, 0, 255])
+  // Neighbours keep the full frame's grey, and the canvas keeps its size.
+  expect(await pixel(0, 0)).toEqual([0x20, 0x20, 0x20, 0xff])
+  expect(await canvas.evaluate((cv) => [cv.width, cv.height])).toEqual([4, 4])
 })

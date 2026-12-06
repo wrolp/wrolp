@@ -14,6 +14,7 @@ pub(crate) use super::ssh_session::{
   DirUploadSummary, FileEntry, HostKeySeen, HostKeyWatch, LocalShell, LocalShellDir,
   LocalTerminalEntry, SerialSession, SshError, SshHandler, SshSession, SwitchedUser, TargetRef,
   TelnetSession, TransferControl, TransferRegistry, TunnelInfo, UploadBatch, UploadSession,
+  VncControlMsg, VncSession,
 };
 #[allow(unused_imports)]
 pub(crate) use crate::db::{
@@ -460,6 +461,7 @@ pub(crate) fn shell_quote_arg(s: &str) -> String {
 pub(crate) mod ai_chat;
 pub(crate) mod ai_sessions;
 pub(crate) mod ai_term;
+pub(crate) mod clipboard;
 pub(crate) mod command_history;
 pub(crate) mod connection_recents;
 pub(crate) mod connections;
@@ -478,6 +480,7 @@ pub(crate) mod network_scan;
 pub(crate) mod recordings;
 pub(crate) mod serial;
 pub(crate) mod sftp;
+pub(crate) mod spice;
 pub(crate) mod ssh;
 pub(crate) mod sudo_write;
 pub(crate) mod telnet;
@@ -485,12 +488,14 @@ pub(crate) mod tftp;
 pub(crate) mod tftp_server;
 pub(crate) mod tunnels;
 pub(crate) mod upload;
+pub(crate) mod vnc;
 pub(crate) mod window;
 
 // Re-export every command so `crate::commands::<name>` keeps working from lib.rs.
 pub use ai_chat::*;
 pub use ai_sessions::*;
 pub use ai_term::*;
+pub use clipboard::*;
 pub use command_history::*;
 pub use connection_recents::*;
 pub use connections::*;
@@ -508,6 +513,7 @@ pub use local_shell::*;
 pub use network_scan::*;
 pub use recordings::*;
 pub use sftp::*;
+pub use spice::*;
 pub use ssh::*;
 pub use sudo_write::*;
 pub use telnet::*;
@@ -515,6 +521,7 @@ pub use tftp::*;
 pub use tftp_server::*;
 pub use tunnels::*;
 pub use upload::*;
+pub use vnc::*;
 pub use window::*;
 
 #[cfg(test)]

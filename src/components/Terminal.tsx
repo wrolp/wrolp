@@ -867,7 +867,13 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   // command on the user's behalf goes through this, so there is one answer to
   // "how do I quote a path here" instead of one per call site.
   const cdShellKind = useCallback((): CdShellKind => {
-    const kind: SessionKind = isSerial ? 'serial' : isTelnet ? 'telnet' : isLocal ? 'local' : 'ssh'
+    const kind: SessionKind = isSerial
+      ? 'serial'
+      : isTelnet
+        ? 'telnet'
+        : isLocal
+          ? 'local'
+          : 'ssh'
     return isPosixSession(kind, localShellTypeRef.current) ? 'posix' : 'windows'
   }, [isLocal, isSerial, isTelnet])
 
@@ -3165,8 +3171,8 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
         pollTimerRef.current = null
       }
     }
-    // A session that dies mid-handshake (a BMC that never answers, a rejected
-    // RAKP) writes its failure line into the poll buffer and *then* emits
+    // A session that dies mid-handshake (a rejected handshake) writes its
+    // failure line into the poll buffer and *then* emits
     // `connection-closed`. Stopping the loop right there left that line unread —
     // the pane went blank with no explanation at all. This drains exactly one
     // more round after the close event, ordered through the same single-flight

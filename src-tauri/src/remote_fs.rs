@@ -257,6 +257,89 @@ pub async fn open_jump_sftp(
   sftp_over_handle(handle, sftp_close).await
 }
 
+/// Open a direct-tcpip channel to `host:port` over a *fresh* SSH connection
+/// built from a saved SSH connection config. This is the transport for
+/// "VNC via tunnel": no local port is bound, the RFB bytes simply ride the
+/// encrypted channel. The caller must keep the returned handle alive for as
+/// long as the stream is in use — dropping it tears the connection down.
+pub async fn open_via_ssh_tcp_channel(
+  app: &tauri::AppHandle,
+  config: &crate::ssh_session::ConnectionConfig,
+  tab_id: u32,
+  host: &str,
+  port: u16,
+) -> Result<(Handle<SshHandler>, russh::ChannelStream<russh::client::Msg>), String> {
+  let handle = open_via_ssh_handle(app, config, tab_id).await?;
+  let channel = open_ssh_direct_tcpip_channel(&handle, host, port).await?;
+  Ok((handle, channel))
+}
+
+/// Open one `direct-tcpip` channel over an already-authenticated auxiliary
+/// SSH handle. Multi-channel protocols (SPICE opens one TCP connection per
+/// channel) call this once per channel on the same carrier session.
+pub async fn open_ssh_direct_tcpip_channel(
+  handle: &Handle<SshHandler>,
+  host: &str,
+  port: u16,
+) -> Result<russh::ChannelStream<russh::client::Msg>, String> {
+  handle
+    .channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0)
+    .await
+    .map(|c| c.into_stream())
+    .map_err(|e| format!("Tunnel channel to {}:{} failed: {}", host, port, e))
+}
+
+/// Authenticate a fresh SSH connection built from a saved SSH connection —
+/// the carrier session for tunneled remote-display traffic (VNC / SPICE).
+pub async fn open_via_ssh_handle(
+  app: &tauri::AppHandle,
+  config: &crate::ssh_session::ConnectionConfig,
+  tab_id: u32,
+) -> Result<Handle<SshHandler>, String> {
+  let handler = SshHandler {
+    app_handle: app.clone(),
+    tab_id,
+    session_id: None,
+    is_sftp: true,
+    // Auxiliary handler: no device record, no enforcement (see `SshHandler::host_key`).
+    host_key: None,
+    shell_channel_id: None,
+    sftp_close_notify: None,
+    utf8_tail_out: Vec::new(),
+    utf8_tail_err: Vec::new(),
+  };
+  let ssh_config = Arc::new(client::Config::default());
+  let mut handle = tokio::time::timeout(
+    std::time::Duration::from_secs(20),
+    client::connect(ssh_config, (config.host.as_str(), config.port), handler),
+  )
+  .await
+  .map_err(|_| {
+    format!(
+      "Tunnel SSH connect to {}:{} timed out",
+      config.host, config.port
+    )
+  })?
+  .map_err(|e| {
+    format!(
+      "Tunnel SSH connect to {}:{} failed: {}",
+      config.host, config.port, e
+    )
+  })?;
+
+  authenticate_handle(
+    &mut handle,
+    &config.username,
+    config.password.as_deref(),
+    config.key_path.as_deref(),
+    config.passphrase.as_deref(),
+  )
+  .await
+  .map_err(|e| format!("Tunnel SSH auth failed: {e}"))?;
+
+  Ok(handle)
+}
+
 /// Clone the shared jump-host session handle for a connected tab.
 pub(crate) fn get_jump_handle(
   state: &tauri::State<'_, AppState>,

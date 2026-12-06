@@ -27,16 +27,17 @@ test('choosing "+ New Group…" starts with an empty name box', async ({ page })
   await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
   await page.goto('/')
 
-  await page.getByRole('button', { name: 'New SSH connection' }).click()
   // The group header's "+" only materialises on hover; it seeds the editor with
-  // that group.
+  // that group. It starts from an empty editor (the Home CTA would open one).
   await page.locator('.conn-group-header', { hasText: 'Network' }).hover()
   await page.locator('.conn-group-add[title="Add connection to Network"]').click()
 
   const modal = page.locator('.modal')
   await expect(modal).toBeVisible()
 
-  const groupSelect = modal.locator('select').filter({ has: page.locator('option[value="__new__"]') })
+  const groupSelect = modal
+    .locator('select')
+    .filter({ has: page.locator('option[value="__new__"]') })
   await expect(groupSelect).toHaveValue('Network')
 
   await groupSelect.selectOption('__new__')

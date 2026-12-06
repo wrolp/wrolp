@@ -1298,6 +1298,25 @@
   }
 }
 
+// The overlay's own Retry button — an unsplit pane has no title bar, so
+// "click Reconnect in the pane title bar" alone leaves the user with only
+// the Enter shortcut.
+.terminal-placeholder-reconnect {
+  margin-top: 4px;
+  padding: 5px 18px;
+  font-size: var(--fs-sm);
+  color: $text-primary;
+  background: transparent;
+  border: 1px solid rgba($text-primary, 0.35);
+  border-radius: var(--r-1);
+  cursor: pointer;
+
+  &:hover {
+    background: rgba($text-primary, 0.1);
+    border-color: rgba($text-primary, 0.6);
+  }
+}
+
 // ===== Terminal Split Panes (Phase 2) =====
 .terminal-split-root {
   flex: 1 1 auto;

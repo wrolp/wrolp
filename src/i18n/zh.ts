@@ -241,6 +241,16 @@ const zh: Partial<Record<TranslationKey, string>> = {
   /** 追加到复制出来的连接 / 本地终端名称后面。 */
   duplicateNameSuffix: ' 副本',
   selectSshKey: '选择 SSH 私钥',
+  vncViaTunnel: 'SSH 隧道（通过跳板机）',
+  vncViaNone: '不使用隧道 — 直连',
+  vncViaHint:
+    'VNC 数据经该 SSH 连接的 direct-tcpip 通道传输。适用于 VNC 服务只监听跳板机回环地址的情况（如 TigerVNC -localhost=1），无需另开本地端口。',
+  vncViaRemoteHost: '隧道内目标主机',
+  vncViaRemoteHostHint: '从隧道 SSH 连接视角看到的主机名；端口沿用上方的 VNC 端口。',
+  vncViaSearchPlaceholder: '搜索 SSH 连接…',
+  vncViaNoMatch: '没有匹配的连接',
+  vncViaSameHost: '同主机（{host}）',
+  vncViaTotal: '共 {count} 个 SSH 连接,可滚动或搜索',
   fillHost: '请填写主机地址',
   splitRight: '右侧拆分',
   splitDown: '下方拆分',
@@ -1244,6 +1254,8 @@ const zh: Partial<Record<TranslationKey, string>> = {
   retry: '重试',
   copy: '复制',
   paste: '粘贴',
+  spicePasteHostHint:
+    '把主机剪贴板粘贴到虚机——客机未安装 spice-vdagent，文本将以模拟按键输入（仅支持美式键盘）',
   closeTerminal: '关闭终端',
   closeTab: '关闭页签',
   unpinHome: '取消常驻首页',

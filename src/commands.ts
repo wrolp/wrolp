@@ -5,6 +5,7 @@ import type {
   FileEntry,
   SessionSummary,
   SessionEventDto,
+  SpiceInputEvent,
   CommandSetDto,
   CommandSnippetDto,
   CommandHistoryEntry,
@@ -21,6 +22,9 @@ import type {
   SerialConfig,
   BaudCandidate,
   TelnetConfig,
+  SpiceConfig,
+  VncConfig,
+  VncFrame,
   ContainerInfo,
   ImageInfo,
   DockerHostRef,
@@ -402,6 +406,107 @@ export async function connectTelnet(
  *  subnegotiation server-side for telnet sessions. */
 export async function telnetSendInput(tabId: number, data: string): Promise<boolean> {
   return await invoke<boolean>('telnet_send_input', { tabId, data })
+}
+
+/** Open a VNC (RFB 3.8) remote display session. */
+export async function connectVnc(
+  cfg: VncConfig,
+  tabId: number,
+): Promise<{ status: string; tabId: number }> {
+  return await invoke<{ status: string; tabId: number }>('connect_vnc', { cfg, tabId })
+}
+
+/** Send a VNC KeyEvent (keysym + up/down flag). */
+export async function vncSendKey(tabId: number, keysym: number, down: boolean): Promise<boolean> {
+  return await invoke<boolean>('vnc_send_key', { tabId, keysym, down })
+}
+
+/** Send a VNC PointerEvent (x, y in server native pixels, button_mask bitfield). */
+export async function vncSendPointer(
+  tabId: number,
+  x: number,
+  y: number,
+  buttonMask: number,
+): Promise<boolean> {
+  return await invoke<boolean>('vnc_send_pointer', { tabId, x, y, buttonMask })
+}
+
+/** Poll the newest decoded VNC frame for a tab. Returns null if nothing fresh
+ *  since `lastSeenSeq`. */
+export async function pollVideo(tabId: number, lastSeenSeq: number): Promise<VncFrame | null> {
+  return await invoke<VncFrame | null>('poll_video', { tabId, lastSeenSeq })
+}
+
+/** Shutdown a VNC session from the frontend (closes socket + cleans up state). */
+export async function closeVnc(tabId: number): Promise<void> {
+  await invoke<void>('close_vnc', { tabId })
+}
+
+/** Open a SPICE remote display session (QEMU / libvirt VM console). */
+export async function connectSpice(
+  cfg: SpiceConfig,
+  tabId: number,
+): Promise<{ status: string; tabId: number }> {
+  return await invoke<{ status: string; tabId: number }>('connect_spice', { cfg, tabId })
+}
+
+/**
+ * Apply one frame's worth of input events, in order.
+ *
+ * Pointer motion is the hot path, so the canvas buffers it for an animation
+ * frame and sends the batch once. Keys and buttons are rare enough to go out
+ * immediately, and still reuse this command.
+ */
+export async function spiceInput(tabId: number, events: SpiceInputEvent[]): Promise<boolean> {
+  return await invoke<boolean>('spice_input', { tabId, events })
+}
+
+/**
+ * Read the host clipboard from Rust.
+ *
+ * `navigator.clipboard.readText()` is permission-gated and WebView2 can deny it
+ * without showing anything, which made "paste into the VM" fail silently. This
+ * path has no such gate; callers fall back to the WebView API on non-Windows.
+ */
+export async function readClipboardText(): Promise<string> {
+  return await invoke<string>('read_clipboard_text')
+}
+
+/** Paste text into a SPICE guest — via VDagent clipboard when available, typed as keys otherwise. */
+export async function spicePasteText(tabId: number, text: string): Promise<boolean> {
+  return await invoke<boolean>('spice_paste_text', { tabId, text })
+}
+
+/** SPICE connection diagnostics for the canvas's "connecting" hint. */
+export async function spiceDiagLines(tabId: number): Promise<string[]> {
+  return await invoke<string[]>('spice_diag_lines', { tabId })
+}
+
+/**
+ * One SPICE frame update *and* the pointer state, as a single binary response.
+ *
+ * Replaces the old `pollVideo` + `pollCursor` pair: the canvas needs both
+ * inside one animation frame, and two sequential IPC round trips per frame
+ * capped responsiveness. The layout is documented next to the command in
+ * `commands/spice.rs` (92-byte header, then frame pixels, then cursor pixels).
+ */
+export async function pollSpiceFrame(
+  tabId: number,
+  lastSeq: number,
+  lastShapeSeq: number,
+  lastPosSeq: number,
+): Promise<ArrayBuffer | null> {
+  return await invoke<ArrayBuffer | null>('poll_spice_frame', {
+    tabId,
+    lastSeq,
+    lastShapeSeq,
+    lastPosSeq,
+  })
+}
+
+/** Shutdown a SPICE session from the frontend. */
+export async function closeSpice(tabId: number): Promise<void> {
+  await invoke<void>('close_spice', { tabId })
 }
 
 export async function resizeTerminal(tabId: number, cols: number, rows: number): Promise<boolean> {

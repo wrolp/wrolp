@@ -47,6 +47,43 @@ export interface TauriMockOptions {
   commandSnippets?: unknown[]
   /** Value returned by `list_workspaces`. */
   workspaces?: { workspaces: unknown[]; activeWorkspaceId: string }
+  /**
+   * When set, every `poll_video` call resolves with a frame of this size and
+   * an increasing seq — enough to drive the remote-display canvas's
+   * first-frame path (frameMeta / overlay / pointer mapping). The first
+   * frame is the whole surface in grey; `pollVideoDeltas` then drives the
+   * partial-update path.
+   */
+  pollVideo?: { width: number; height: number }
+  /**
+   * Partial updates returned after the first full frame: each is a flat
+   * coloured rectangle, painted by the canvas at its own offset. Drained in
+   * order; once empty `poll_video` returns null.
+   */
+  pollVideoDeltas?: Array<{
+    x: number
+    y: number
+    w: number
+    h: number
+    rgba: [number, number, number, number]
+  }>
+  /**
+   * SPICE pointer for the overlay canvas: a flat-coloured shape at (x, y).
+   * `poll_spice_frame` carries it in the same binary response as the frame,
+   * so the overlay has no poll of its own.
+   */
+  pollCursor?: {
+    x: number
+    y: number
+    w: number
+    h: number
+    rgba: [number, number, number, number]
+  }
+  /**
+   * Text returned by `read_clipboard_text` — the host clipboard the canvas
+   * pastes from (it reads it in Rust because the WebView API is gated).
+   */
+  clipboardText?: string
   /** Value returned by `load_window_config`. */
   windowConfig?: Record<string, unknown>
   /** Raw JSON string returned by `load_layout`. */
@@ -404,6 +441,108 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
     // Every invoke is recorded here so tests can assert backend interactions
     // (e.g. "connect was called", "poll_output stopped after connection-closed").
     const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = []
+    // Frame seq for the `pollVideo` option, and the queued partial updates.
+    // `pollVideoGen` bumps on every connect_* so a reconnect gets a fresh
+    // full frame, like the real backend's new session.
+    let pollVideoSeq = 0
+    let pollVideoGen = 0
+    let pollVideoServedGen = -1
+    const pollVideoDeltas = (opts.pollVideoDeltas ?? []).map((d) => ({ ...d }))
+
+    const rgbaBytes = (w: number, h: number, fill: [number, number, number, number]) => {
+      const rgba = new Uint8Array(w * h * 4)
+      for (let i = 0; i < rgba.length; i += 4) {
+        rgba[i] = fill[0]
+        rgba[i + 1] = fill[1]
+        rgba[i + 2] = fill[2]
+        rgba[i + 3] = fill[3]
+      }
+      return rgba
+    }
+    /**
+     * The next scripted framebuffer update, shared by `poll_video` (VNC,
+     * base64 JSON) and `poll_spice_frame` (SPICE, binary blob) so both kinds
+     * see the same first-frame / delta sequence. `null` once drained.
+     */
+    const nextVideoUpdate = () => {
+      const f = opts.pollVideo
+      if (!f) return null
+      if (pollVideoServedGen !== pollVideoGen) {
+        // First update of a session: the whole surface, opaque grey.
+        pollVideoServedGen = pollVideoGen
+        pollVideoSeq += 1
+        return {
+          seq: pollVideoSeq,
+          x: 0,
+          y: 0,
+          width: f.width,
+          height: f.height,
+          frameWidth: f.width,
+          frameHeight: f.height,
+          rgba: rgbaBytes(f.width, f.height, [0x20, 0x20, 0x20, 0xff]),
+        }
+      }
+      const d = pollVideoDeltas.shift()
+      if (!d) return null
+      pollVideoSeq += 1
+      return {
+        seq: pollVideoSeq,
+        x: d.x,
+        y: d.y,
+        width: d.w,
+        height: d.h,
+        frameWidth: f.width,
+        frameHeight: f.height,
+        rgba: rgbaBytes(d.w, d.h, d.rgba),
+      }
+    }
+    /**
+     * One `poll_spice_frame` response: the 92-byte header documented in
+     * `commands/spice.rs`, then frame pixels, then pointer-shape pixels. The
+     * pointer is always included (shape each poll) so a spec sees the overlay
+     * without having to model the backend's change tracking.
+     */
+    const packSpiceBlob = (
+      u: ReturnType<typeof nextVideoUpdate>,
+      cursor: {
+        x: number
+        y: number
+        w: number
+        h: number
+        rgba: [number, number, number, number]
+      } | null,
+    ) => {
+      const frameLen = u ? u.rgba.length : 0
+      const cursorLen = cursor ? cursor.w * cursor.h * 4 : 0
+      const buf = new ArrayBuffer(92 + frameLen + cursorLen)
+      const view = new DataView(buf)
+      view.setUint32(0, 0x46505357, true) // "WSPF"
+      view.setUint32(4, 1, true)
+      view.setBigUint64(8, BigInt(u ? u.seq : 0), true)
+      view.setUint32(16, u ? u.x : 0, true)
+      view.setUint32(20, u ? u.y : 0, true)
+      view.setUint32(24, u ? u.width : 0, true)
+      view.setUint32(28, u ? u.height : 0, true)
+      view.setUint32(32, u ? u.frameWidth : 0, true)
+      view.setUint32(36, u ? u.frameHeight : 0, true)
+      view.setUint32(40, frameLen, true)
+      view.setUint32(44, (u ? 1 : 0) | (cursor ? 2 : 0) | (cursorLen ? 4 : 0), true)
+      view.setBigUint64(48, BigInt(cursor ? 1 : 0), true)
+      view.setBigUint64(56, BigInt(cursor ? 1 : 0), true)
+      view.setInt32(64, cursor ? cursor.x : 0, true)
+      view.setInt32(68, cursor ? cursor.y : 0, true)
+      view.setUint32(72, cursor ? cursor.w : 0, true)
+      view.setUint32(76, cursor ? cursor.h : 0, true)
+      view.setInt32(80, 0, true) // hot spot
+      view.setInt32(84, 0, true)
+      view.setUint32(88, cursorLen, true)
+      if (u) new Uint8Array(buf, 92, frameLen).set(u.rgba)
+      if (cursor)
+        new Uint8Array(buf, 92 + frameLen, cursorLen).set(
+          rgbaBytes(cursor.w, cursor.h, cursor.rgba),
+        )
+      return buf
+    }
     // Commands that can take arbitrarily long (the subnet scan) hold their
     // resolution here so a test can look at the UI while they are still running.
     let finishPendingCall: (() => void) | null = null
@@ -487,6 +626,37 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
         }
 
         switch (cmd) {
+          case 'connect_vnc':
+          case 'connect_spice': {
+            // A new session starts with a full frame again (see poll_video).
+            pollVideoGen += 1
+            return null
+          }
+          case 'poll_video': {
+            const u = nextVideoUpdate()
+            if (!u) return null
+            return {
+              seq: u.seq,
+              x: u.x,
+              y: u.y,
+              width: u.width,
+              height: u.height,
+              frameWidth: u.frameWidth,
+              frameHeight: u.frameHeight,
+              pixelsBase64: (() => {
+                let bin = ''
+                for (const b of u.rgba) bin += String.fromCharCode(b)
+                return btoa(bin)
+              })(),
+            }
+          }
+          // Frame and pointer in one binary response (see commands/spice.rs).
+          case 'poll_spice_frame': {
+            const c = opts.pollCursor
+            return packSpiceBlob(nextVideoUpdate(), c ?? null)
+          }
+          case 'read_clipboard_text':
+            return opts.clipboardText ?? 'host clipboard text'
           case 'poll_output': {
             const batch = pollChunks.shift()
             return batch ?? []

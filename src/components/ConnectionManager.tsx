@@ -75,6 +75,11 @@ interface ConnectionManagerProps {
   /** Delete a saved tunnel definition (backend also stops it if running). */
   onRemoveTunnel?: (connectionId: string, tunnelId: string) => void
   onTunnelsChanged?: () => void
+  /** A one-shot ask from the shell (Home's CTA, the palette) to open the
+   *  new-connection form. The form is owned here, so the ask is a flag and the
+   *  shell clears it via `onNewConnectionOpened` once the modal is up. */
+  openNewConnection?: boolean
+  onNewConnectionOpened?: () => void
 }
 
 // Built-in shell presets selectable for a local terminal entry.
@@ -128,6 +133,8 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
   onStartTunnel,
   onRemoveTunnel,
   onTunnelsChanged,
+  openNewConnection = false,
+  onNewConnectionOpened,
 }) => {
   const { t } = useI18n()
   const [showModal, setShowModal] = useState(false)
@@ -171,6 +178,19 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
   const [tfRemotePort, setTfRemotePort] = useState('')
   const [tfName, setTfName] = useState('')
   const [tunnelStarting, setTunnelStarting] = useState(false)
+
+  // The shell's "new connection" ask (Home's CTA, the palette). The form lives
+  // here, so the ask is a flag turned into the same modal the panel's own "+"
+  // opens — a fresh form, no template. Cleared immediately so a later remount
+  // of the panel cannot resurrect it.
+  useEffect(() => {
+    if (!openNewConnection) return
+    setEditing(null)
+    setDuplicating(false)
+    setDefaultGroup('')
+    setShowModal(true)
+    onNewConnectionOpened?.()
+  }, [openNewConnection, onNewConnectionOpened])
 
   // Drag-and-drop state
   const dragDataRef = useRef<{
@@ -819,6 +839,7 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
           connection={editing}
           duplicate={duplicating}
           defaultGroup={defaultGroup}
+          connections={connections}
           connectionAlreadyOpen={editing != null && openConnectionIds?.has(editing.id) === true}
           existingGroups={Array.from(
             new Set(connections.map((c) => c.group?.trim()).filter((g): g is string => !!g)),
@@ -1559,10 +1580,23 @@ const ConnectionItem: React.FC<ConnectionItemProps> = ({
           serial row indistinguishable at a glance. */}
       <span
         className={`conn-icon proto-${
-          conn.kind === 'telnet' || conn.kind === 'serial' ? conn.kind : 'ssh'
+          conn.kind === 'telnet' ||
+          conn.kind === 'serial' ||
+          conn.kind === 'vnc' ||
+          conn.kind === 'spice'
+            ? conn.kind
+            : 'ssh'
         }`}
       >
-        {conn.kind === 'telnet' ? 'TEL' : conn.kind === 'serial' ? 'COM' : 'SSH'}
+        {conn.kind === 'telnet'
+          ? 'TEL'
+          : conn.kind === 'serial'
+            ? 'COM'
+            : conn.kind === 'vnc'
+                ? 'VNC'
+                : conn.kind === 'spice'
+                  ? 'SPICE'
+                  : 'SSH'}
       </span>
       <div className="conn-info">
         <div className="conn-name">{conn.name}</div>
@@ -1622,6 +1656,8 @@ interface ConnectionModalProps {
   duplicate?: boolean
   defaultGroup?: string
   existingGroups: string[]
+  /** All saved connections — the VNC "via tunnel" picker lists SSH ones. */
+  connections: ConnectionConfig[]
   /** Whether the connection being edited already has an open tab. When true the
    *  "Update & Open" button is hidden — connecting again would just duplicate. */
   connectionAlreadyOpen?: boolean
@@ -1659,11 +1695,15 @@ const COMMON_BAUD_RATES: { value: number; note?: string }[] = [
   { value: 2000000 },
 ]
 
+/** One-line label for the VNC "via tunnel" picker (also used for filtering). */
+const vncViaOptionLabel = (c: ConnectionConfig) => `${c.name} (${c.username}@${c.host})`
+
 export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   connection,
   duplicate = false,
   defaultGroup = '',
   existingGroups,
+  connections,
   connectionAlreadyOpen = false,
   onClose,
   onSave,
@@ -1732,9 +1772,107 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   }
 
   // Serial-port connection fields
-  const [kind, setKind] = useState<'ssh' | 'serial' | 'telnet'>(
-    connection?.kind === 'serial' ? 'serial' : connection?.kind === 'telnet' ? 'telnet' : 'ssh',
+  const [kind, setKind] = useState<'ssh' | 'serial' | 'telnet' | 'vnc' | 'spice'>(
+    connection?.kind === 'serial'
+      ? 'serial'
+      : connection?.kind === 'telnet'
+        ? 'telnet'
+        : connection?.kind === 'vnc'
+          ? 'vnc'
+          : connection?.kind === 'spice'
+            ? 'spice'
+            : 'ssh',
   )
+  // VNC via tunnel: an SSH connection carries the RFB stream inside a
+  // `direct-tcpip` channel, so a loopback-only VNC server behind a jump host
+  // is reachable without binding a local port. Empty id = direct TCP.
+  const [vncViaConnectionId, setVncViaConnectionId] = useState(connection?.vncViaConnectionId || '')
+  const [vncViaRemoteHost, setVncViaRemoteHost] = useState(
+    connection?.vncViaRemoteHost || '127.0.0.1',
+  )
+  // Searchable picker state (same combobox pattern as the serial-port picker).
+  const [vncViaSearch, setVncViaSearch] = useState('')
+  const [showVncViaList, setShowVncViaList] = useState(false)
+  // This field sits near the bottom of the modal, so the list opens on the
+  // side with more room and is capped to it — a downward list would be cut
+  // off by the modal's bottom edge.
+  const vncViaComboRef = useRef<HTMLDivElement>(null)
+  const [viaDropUp, setViaDropUp] = useState(false)
+  const [viaListMaxH, setViaListMaxH] = useState(280)
+  const measureViaList = useCallback(() => {
+    const el = vncViaComboRef.current
+    if (!el) return
+    const r = el.getBoundingClientRect()
+    // Clipping ancestor is the modal itself, not the viewport.
+    const modal = el.closest('.conn-editor-modal') as HTMLElement | null
+    const modalRect = modal?.getBoundingClientRect()
+    const limitTop = Math.max(8, modalRect ? modalRect.top + 8 : 8)
+    const limitBottom = Math.min(
+      window.innerHeight - 8,
+      modalRect ? modalRect.bottom - 8 : window.innerHeight - 8,
+    )
+    const above = r.top - limitTop
+    const below = limitBottom - r.bottom
+    const dropUp = below < 220 && above > below
+    setViaDropUp(dropUp)
+    // Taller than the serial picker: this list holds every SSH connection.
+    setViaListMaxH(Math.max(160, Math.min(360, dropUp ? above : below)))
+  }, [])
+  // Group headers toggle their section; a search always shows its matches.
+  const [collapsedViaGroups, setCollapsedViaGroups] = useState<Record<string, boolean>>({})
+  // Every open starts at the top — the pinned same-host section lives there.
+  const vncViaListRef = useRef<HTMLUListElement>(null)
+  useEffect(() => {
+    if (showVncViaList) vncViaListRef.current?.scrollTo({ top: 0 })
+  }, [showVncViaList])
+  const sshConnections = useMemo(
+    () =>
+      connections.filter(
+        (c) =>
+          (!c.kind || c.kind.toLowerCase() === 'ssh') &&
+          // A record can't tunnel through itself, but a *duplicated* one is
+          // saved under a new id — its template stays a valid jump host.
+          (duplicate || c.id !== connection?.id),
+      ),
+    [connections, connection?.id, duplicate],
+  )
+  const filteredViaConnections = useMemo(() => {
+    const q = vncViaSearch.trim().toLowerCase()
+    if (!q) return sshConnections
+    // Name / user@host / group / port — typing an IP still matches via host.
+    return sshConnections.filter((c) =>
+      `${vncViaOptionLabel(c)} ${c.group ?? ''} ${c.port}`.toLowerCase().includes(q),
+    )
+  }, [sshConnections, vncViaSearch])
+  // SSH connections whose host equals the VNC target: pinned as their own
+  // section at the top — the jump host is almost always the machine itself.
+  const vncHostKey = host.trim().toLowerCase()
+  const sameHostViaConnections = useMemo(
+    () =>
+      vncHostKey
+        ? filteredViaConnections.filter((c) => c.host.trim().toLowerCase() === vncHostKey)
+        : [],
+    [filteredViaConnections, vncHostKey],
+  )
+  // Grouped presentation in the dropdown: named groups A→Z, ungrouped last.
+  // Same-host entries appear only in their pinned section, not twice.
+  const filteredViaGroups = useMemo(() => {
+    const pinned = new Set(sameHostViaConnections.map((c) => c.id))
+    const groups = new Map<string, ConnectionConfig[]>()
+    for (const c of filteredViaConnections) {
+      if (pinned.has(c.id)) continue
+      const g = c.group?.trim() ?? ''
+      const list = groups.get(g)
+      if (list) list.push(c)
+      else groups.set(g, [c])
+    }
+    return Array.from(groups.entries()).sort(([a], [b]) => {
+      if (!a) return 1
+      if (!b) return -1
+      return a.localeCompare(b)
+    })
+  }, [filteredViaConnections, sameHostViaConnections])
+  const selectedVia = sshConnections.find((c) => c.id === vncViaConnectionId)
   // Telnet: opt-in best-effort auto-login (`login:` / `Password:` prompt
   // matching). Off by default — Telnet is plaintext, so credentials are never
   // injected unless the user explicitly asks for it.
@@ -1842,6 +1980,11 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   const handleSave = (openAfter?: boolean) => {
     const isSerial = kind === 'serial'
     const isTelnet = kind === 'telnet'
+    const isVnc = kind === 'vnc'
+    const isSpice = kind === 'spice'
+    // Both remote-display kinds share the same connection fields: password
+    // carries the VNC auth / SPICE ticket, vncVia* the jump-host tunnel.
+    const isDisplay = isVnc || isSpice
     const finalName = name.trim() || (isSerial ? portName.trim() : host.trim()) || 'Unnamed'
     if (isSerial) {
       if (!portName.trim()) {
@@ -1858,22 +2001,39 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       host: isSerial ? portName.trim() : host.trim(),
       // The port field can be cleared while typing; fall back to the kind's
       // default so no connection is ever saved with port 0.
-      port: isSerial ? 0 : port || (isTelnet ? 23 : 22),
-      username: isSerial ? '' : username.trim() || 'root',
-      // Telnet is password-only (no SSH keys), so key fields are cleared.
-      password: isSerial ? undefined : isTelnet || authType === 'password' ? password : undefined,
+      port: isSerial ? 0 : port || (isDisplay ? 5900 : isTelnet ? 23 : 22),
+      username: isSerial ? '' : isDisplay ? '' : username.trim() || 'root',
+      // Telnet, VNC and SPICE are password-only (no SSH keys), so key fields
+      // are cleared.
+      password: isSerial
+        ? undefined
+        : isTelnet || isDisplay || authType === 'password'
+          ? password
+          : undefined,
       keyPath:
-        isSerial || isTelnet
+        isSerial || isTelnet || isDisplay
           ? undefined
           : authType === 'key'
             ? keyPath.trim() || '~/.ssh/id_rsa'
             : undefined,
       passphrase:
-        isSerial || isTelnet ? undefined : authType === 'key' ? passphrase || undefined : undefined,
+        isSerial || isTelnet || isDisplay
+          ? undefined
+          : authType === 'key'
+            ? passphrase || undefined
+            : undefined,
       group: group.trim() || undefined,
       description: description.trim() || undefined,
-      startupDir: isSerial ? undefined : startupDir.trim() || undefined,
-      kind: isSerial ? 'serial' : isTelnet ? 'telnet' : 'ssh',
+      startupDir: isSerial || isDisplay ? undefined : startupDir.trim() || undefined,
+      kind: isSerial
+        ? 'serial'
+        : isTelnet
+          ? 'telnet'
+          : isVnc
+              ? 'vnc'
+              : isSpice
+                ? 'spice'
+                : 'ssh',
       portName: isSerial ? portName.trim() : undefined,
       // The baud field can be cleared while typing; never persist 0.
       baudRate: isSerial ? baudRate || 9600 : undefined,
@@ -1882,8 +2042,52 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       parity: isSerial ? parity : undefined,
       flowControl: isSerial ? flowControl : undefined,
       autoLogin: isTelnet ? autoLogin : undefined,
+      vncViaConnectionId: isDisplay ? vncViaConnectionId || undefined : undefined,
+      vncViaRemoteHost:
+        isDisplay && vncViaConnectionId ? vncViaRemoteHost.trim() || '127.0.0.1' : undefined,
     }
     onSave(config, openAfter)
+  }
+
+  // One collapsible section of the tunnel picker (header row + entries).
+  const renderViaGroup = (key: string, label: string, conns: ConnectionConfig[]) => {
+    // While searching, matches stay visible regardless of how the user left
+    // the section toggled.
+    const collapsed = vncViaSearch.trim().length === 0 && !!collapsedViaGroups[key]
+    const header = (
+      <li
+        key={`group:${key}`}
+        className={`vnc-via-group${collapsed ? ' collapsed' : ''}`}
+        onMouseDown={(e) => {
+          e.preventDefault()
+          setCollapsedViaGroups((prev) => ({ ...prev, [key]: !prev[key] }))
+        }}
+      >
+        <span className="vnc-via-caret">{collapsed ? '▸' : '▾'}</span>
+        <span className="vnc-via-group-name">{label}</span>
+        <span className="vnc-via-count">{conns.length}</span>
+      </li>
+    )
+    if (collapsed) return [header]
+    return [
+      header,
+      ...conns.map((c) => (
+        <li
+          key={c.id}
+          onMouseDown={(e) => {
+            e.preventDefault()
+            setVncViaConnectionId(c.id)
+            setVncViaSearch('')
+            setShowVncViaList(false)
+          }}
+        >
+          <span className="port-name">{c.name}</span>
+          <span className="port-desc">
+            {c.username}@{c.host}
+          </span>
+        </li>
+      )),
+    ]
   }
 
   return createPortal(
@@ -1929,6 +2133,28 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             <label>
               <input type="radio" checked={kind === 'serial'} onChange={() => setKind('serial')} />
               Serial
+            </label>
+            <label>
+              <input
+                type="radio"
+                checked={kind === 'vnc'}
+                onChange={() => {
+                  setKind('vnc')
+                  if (port === 22) setPort(5900)
+                }}
+              />
+              VNC
+            </label>
+            <label>
+              <input
+                type="radio"
+                checked={kind === 'spice'}
+                onChange={() => {
+                  setKind('spice')
+                  if (port === 22) setPort(5900)
+                }}
+              />
+              SPICE
             </label>
           </div>
           {kind === 'serial' && (
@@ -2311,7 +2537,10 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 </div>
               )}
 
-              {authType === 'password' || kind === 'telnet' ? (
+              {authType === 'password' ||
+              kind === 'telnet' ||
+              kind === 'vnc' ||
+              kind === 'spice' ? (
                 <div className="form-group">
                   <label>{t('password')}</label>
                   <ClearableInput
@@ -2389,6 +2618,120 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                   <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
                     Best-effort: matches <code>login:</code> / <code>Password:</code> prompts.
                     Telnet is unencrypted — credentials travel in plain text.
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+          {(kind === 'vnc' || kind === 'spice') && (
+            <>
+              <div className="form-group">
+                <label>{t('vncViaTunnel')}</label>
+                <div
+                  ref={vncViaComboRef}
+                  className="vnc-via-combo"
+                  onBlur={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                      setShowVncViaList(false)
+                      setVncViaSearch('')
+                    }
+                  }}
+                >
+                  <input
+                    className="form-input vnc-via-input"
+                    value={
+                      showVncViaList
+                        ? vncViaSearch
+                        : selectedVia
+                          ? vncViaOptionLabel(selectedVia)
+                          : ''
+                    }
+                    placeholder={showVncViaList ? t('vncViaSearchPlaceholder') : t('vncViaNone')}
+                    onChange={(e) => {
+                      setVncViaSearch(e.target.value)
+                      setShowVncViaList(true)
+                      measureViaList()
+                    }}
+                    onFocus={() => {
+                      measureViaList()
+                      setShowVncViaList(true)
+                      setVncViaSearch('')
+                    }}
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                  {vncViaConnectionId && (
+                    <button
+                      type="button"
+                      className="input-clear-btn"
+                      title="Clear"
+                      aria-label="Clear"
+                      onMouseDown={(e) => {
+                        e.preventDefault()
+                        setVncViaConnectionId('')
+                        setVncViaSearch('')
+                      }}
+                    >
+                      ✕
+                    </button>
+                  )}
+                  {showVncViaList && (
+                    <ul
+                      ref={vncViaListRef}
+                      className={`serial-port-suggestions vnc-via-suggestions${viaDropUp ? ' drop-up' : ''}`}
+                      style={{ maxHeight: viaListMaxH }}
+                    >
+                      <li
+                        className="vnc-via-none"
+                        onMouseDown={(e) => {
+                          e.preventDefault()
+                          setVncViaConnectionId('')
+                          setVncViaSearch('')
+                          setShowVncViaList(false)
+                        }}
+                      >
+                        {t('vncViaNone')}
+                      </li>
+                      {sameHostViaConnections.length > 0 &&
+                        renderViaGroup(
+                          '__same_host__',
+                          t('vncViaSameHost', { host: host.trim() }),
+                          sameHostViaConnections,
+                        )}
+                      {filteredViaGroups.flatMap(([g, conns]) =>
+                        renderViaGroup(g || '__none__', g || t('ungrouped'), conns),
+                      )}
+                      {filteredViaConnections.length === 0 && (
+                        <li className="vnc-via-empty">{t('vncViaNoMatch')}</li>
+                      )}
+                      {/* Sticky summary: the list scrolls (overlay scrollbars
+                          leave no visible hint), so state the total size. */}
+                      <li className="vnc-via-total">
+                        {t('vncViaTotal', {
+                          count: String(
+                            vncViaSearch.trim()
+                              ? filteredViaConnections.length
+                              : sshConnections.length,
+                          ),
+                        })}
+                      </li>
+                    </ul>
+                  )}
+                </div>
+                <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>{t('vncViaHint')}</div>
+              </div>
+              {vncViaConnectionId && (
+                <div className="form-group">
+                  <label>{t('vncViaRemoteHost')}</label>
+                  <ClearableInput
+                    value={vncViaRemoteHost}
+                    onValueChange={setVncViaRemoteHost}
+                    placeholder="127.0.0.1"
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                  <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
+                    {t('vncViaRemoteHostHint')}
                   </div>
                 </div>
               )}

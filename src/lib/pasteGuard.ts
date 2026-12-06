@@ -31,7 +31,7 @@ export const PASTE_GUARD_DEFAULTS: PasteGuardConfig = {
   appendContinuation: true,
 }
 
-/** The four kinds of session a terminal component can be attached to. */
+/** The kinds of session a terminal component can be attached to. */
 export type SessionKind = 'ssh' | 'local' | 'serial' | 'telnet'
 
 /** What `pasteIntoTerminal` should do with the (already sanitised) text. */

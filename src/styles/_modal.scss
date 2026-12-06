@@ -457,6 +457,15 @@
     }
   }
 
+  // VNC "via tunnel" picker: searchable over saved SSH connections.
+  .vnc-via-combo {
+    position: relative;
+
+    .vnc-via-input {
+      padding-right: 30px;
+    }
+  }
+
   .serial-port-suggestions {
     position: absolute;
     z-index: 30;
@@ -493,6 +502,83 @@
         font-size: var(--fs-sm);
         color: $text-secondary;
       }
+    }
+
+    // Collapsible group headers in the VNC tunnel picker. Rows toggle their
+    // section; the count makes a collapsed section informative at a glance.
+    li.vnc-via-group {
+      flex-direction: row;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px 2px;
+      font-size: var(--fs-sm);
+      font-weight: 600;
+      color: $text-secondary;
+      cursor: pointer;
+      user-select: none;
+
+      &:hover {
+        background: rgba(0, 122, 204, 0.12);
+      }
+
+      .vnc-via-caret {
+        width: 10px;
+        flex: 0 0 auto;
+      }
+
+      .vnc-via-group-name {
+        flex: 1 1 auto;
+      }
+
+      .vnc-via-count {
+        flex: 0 0 auto;
+        font-weight: 400;
+        opacity: 0.8;
+      }
+    }
+
+    li.vnc-via-empty {
+      color: $text-secondary;
+      cursor: default;
+
+      &:hover {
+        background: transparent;
+      }
+    }
+
+    // Sticky size hint: the dropdown scrolls and overlay scrollbars give no
+    // visible sign that more rows exist, so the total is always on screen.
+    li.vnc-via-total {
+      position: sticky;
+      bottom: 0;
+      display: block;
+      padding: 5px 12px;
+      font-size: var(--fs-xs);
+      color: $text-secondary;
+      background: $bg-tertiary;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      cursor: default;
+
+      &:hover {
+        background: $bg-tertiary;
+      }
+    }
+
+    scrollbar-width: thin;
+
+    &::-webkit-scrollbar {
+      width: 8px;
+    }
+
+    &::-webkit-scrollbar-thumb {
+      background: rgba($text-primary, 0.25);
+      border-radius: 4px;
+    }
+
+    &.drop-up {
+      top: auto;
+      bottom: calc(100% + 2px);
+      margin: 0 0 2px;
     }
   }
 
@@ -723,7 +809,8 @@ input[type='password']::-ms-clear {
 // serial comboboxes, which own their wrapper.
 .clearable-input .input-clear-btn,
 .serial-port-combo .input-clear-btn,
-.baud-rate-combo .input-clear-btn {
+.baud-rate-combo .input-clear-btn,
+.vnc-via-combo .input-clear-btn {
   position: absolute;
   top: 50%;
   right: 8px;
@@ -759,7 +846,9 @@ input[type='password']::-ms-clear {
 .serial-port-combo:hover .input-clear-btn,
 .serial-port-combo:focus-within .input-clear-btn,
 .baud-rate-combo:hover .input-clear-btn,
-.baud-rate-combo:focus-within .input-clear-btn {
+.baud-rate-combo:focus-within .input-clear-btn,
+.vnc-via-combo:hover .input-clear-btn,
+.vnc-via-combo:focus-within .input-clear-btn {
   opacity: 1;
   pointer-events: auto;
 }

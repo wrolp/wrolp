@@ -16,8 +16,8 @@ export interface ConnectionConfig {
   workspaceId?: string
   /** Saved SSH tunnel definitions attached to this connection (not started). */
   tunnels?: TunnelConfig[]
-  /** Connection kind: "ssh" (default), "serial" or "telnet". When "serial", the
-   *  serial-port fields below drive the connection instead of the SSH host/port. */
+  /** Connection kind: "ssh" (default), "serial" or "telnet". When not "ssh",
+   *  the matching fields below drive the connection instead of SSH. */
   kind?: string
   /** Serial port name (e.g. "COM3" / "/dev/ttyUSB0"). */
   portName?: string
@@ -31,7 +31,43 @@ export interface ConnectionConfig {
   /** Telnet only: opt-in best-effort auto-login (`login:` / `Password:` prompt
    *  matching). Off unless explicitly enabled — Telnet is plaintext. */
   autoLogin?: boolean
+  /** VNC (RFB) authentication mode: "none" | "vnc" | "vencrypt". */
+  vncAuthType?: string
+  /** VNC/SPICE via tunnel: id of a saved SSH connection that carries the
+   *  display traffic inside `direct-tcpip` channels (jump host). */
+  vncViaConnectionId?: string
+  /** Host to reach from inside the tunnel (default "127.0.0.1" — the display
+   *  server usually runs on the jump host itself). */
+  vncViaRemoteHost?: string
 }
+
+/** SPICE connection parameters sent to `connectSpice`. */
+export interface SpiceConfig {
+  id: string
+  name: string
+  host: string
+  port: number
+  password?: string
+  group?: string
+  workspaceId?: string
+  /** Saved SSH connection id whose tunnel carries every SPICE channel. */
+  viaConnectionId?: string
+  /** Endpoint as seen from the tunnel's SSH connection (default 127.0.0.1). */
+  viaRemoteHost?: string
+}
+
+/**
+ * One frontend input event for a SPICE session.
+ *
+ * The canvas buffers these for one animation frame and hands the whole batch
+ * to `spiceInput` (one IPC per frame instead of one per pointer move), so the
+ * order in the array is the order the user produced them.
+ */
+export type SpiceInputEvent =
+  | { kind: 'move'; x: number; y: number }
+  | { kind: 'button'; button: number; down: boolean }
+  | { kind: 'key'; code: number; down: boolean }
+  | { kind: 'text'; text: string }
 
 /** Telnet connection parameters sent to `connectTelnet`. */
 export interface TelnetConfig {
@@ -45,6 +81,38 @@ export interface TelnetConfig {
   autoLogin: boolean
   group?: string
   workspaceId?: string
+}
+
+/** VNC (RFB 3.8) connection parameters sent to `connectVnc`. */
+export interface VncConfig {
+  id: string
+  name: string
+  host: string
+  port: number
+  authType: 'none' | 'vnc' | 'vencrypt'
+  password?: string
+  group?: string
+  workspaceId?: string
+  /** Saved SSH connection id whose tunnel carries the RFB traffic. */
+  viaConnectionId?: string
+  /** Endpoint as seen from the tunnel's SSH connection (default 127.0.0.1). */
+  viaRemoteHost?: string
+}
+
+/** One decoded frame the VncCanvas consumes from `pollVideo`. */
+export interface VncFrame {
+  seq: number
+  /** Top-left of the transmitted rectangle in framebuffer coordinates. */
+  x: number
+  y: number
+  /** Dimensions of the transmitted rectangle (what `pixelsBase64` holds). */
+  width: number
+  height: number
+  /** Dimensions of the whole framebuffer (the canvas sizes itself to this). */
+  frameWidth: number
+  frameHeight: number
+  /** Base64-encoded RGBA8 pixels (length = width * height * 4 raw bytes). */
+  pixelsBase64: string
 }
 
 /** A serial (COM) port discovered on the machine, with a device-manager-style
@@ -318,7 +386,7 @@ export type AuthType = 'password' | 'key'
  */
 export interface DeviceIdentity {
   fingerprint: string
-  kind: 'ssh' | 'local' | 'wsl' | 'serial' | 'telnet'
+  kind: 'ssh' | 'local' | 'wsl' | 'serial' | 'telnet' | 'vnc' | 'spice'
   host: string
   port: number
   username: string
@@ -360,6 +428,8 @@ export interface TabInfo {
     | 'localShell'
     | 'serial'
     | 'telnet'
+    | 'vnc'
+    | 'spice'
     | 'fileEditor'
     | 'home'
   /**

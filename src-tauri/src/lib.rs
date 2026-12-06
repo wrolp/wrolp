@@ -3,6 +3,9 @@
 mod ai;
 mod ai_session_file;
 mod cmd_fs;
+pub mod spice_client;
+pub mod spice_quic;
+pub mod vnc_rfb;
 // `commands`/`db`/`ssh_session` are `pub` so `src-tauri/tests/` integration
 // tests can drive the `#[tauri::command]` handlers via `tauri::test`.
 pub mod commands;
@@ -274,6 +277,18 @@ pub fn run() {
       commands::detect_serial_baud,
       commands::connect_telnet,
       commands::telnet_send_input,
+      commands::connect_vnc,
+      commands::vnc_send_key,
+      commands::vnc_send_pointer,
+      commands::poll_video,
+      commands::close_vnc,
+      commands::connect_spice,
+      commands::poll_spice_frame,
+      commands::spice_diag_lines,
+      commands::spice_input,
+      commands::spice_paste_text,
+      commands::read_clipboard_text,
+      commands::close_spice,
       commands::open_local_shell,
       commands::local_send_input,
       commands::local_resize,

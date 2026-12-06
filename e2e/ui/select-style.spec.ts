@@ -27,7 +27,6 @@ async function openConnectionEditor(page: Page, connections: unknown[] = [DEMO_C
     workspaces: WORKSPACES,
   })
   await page.goto('/')
-  await page.getByRole('button', { name: 'New SSH connection' }).click()
   // The group header's "+" only materialises on hover; it opens the editor with
   // the group preselected.
   await page.locator('.conn-group-header', { hasText: 'Network' }).hover()

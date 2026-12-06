@@ -547,8 +547,6 @@ struct OpenAiStreamChoice {
 #[derive(Deserialize, Clone)]
 struct OpenAiStreamDelta {
   #[serde(default)]
-  role: Option<String>,
-  #[serde(default)]
   content: Option<String>,
   #[serde(default)]
   tool_calls: Option<Vec<OpenAiStreamToolCallDelta>>,
@@ -560,9 +558,6 @@ struct OpenAiStreamToolCallDelta {
   index: usize,
   #[serde(default)]
   id: Option<String>,
-  #[serde(default)]
-  #[serde(rename = "type")]
-  tool_type: Option<String>,
   #[serde(default)]
   function: Option<OpenAiStreamFunctionDelta>,
   // Flat format: `name`/`arguments` at the top level instead of nested in
@@ -591,21 +586,6 @@ pub struct OpenAiToolCall {
   pub name: String,
   #[serde(default)]
   pub arguments: String,
-}
-
-// Non-streaming tool call (from tool_calls field on a message)
-#[derive(Deserialize, Clone)]
-struct OpenAiResponseToolCall {
-  id: String,
-  #[serde(rename = "type")]
-  _type: Option<String>,
-  function: OpenAiResponseFunction,
-}
-
-#[derive(Deserialize, Clone)]
-struct OpenAiResponseFunction {
-  name: String,
-  arguments: String,
 }
 
 // ---- Tool calling ----

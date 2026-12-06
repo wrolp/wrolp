@@ -1,5 +1,5 @@
 import { test, expect, type Page } from './helpers/fixtures'
-import { installTauriMock } from './helpers/tauriMock'
+import { installTauriMock, invokedCalls } from './helpers/tauriMock'
 
 // The New / Edit Connection dialog is a draggable floating window: no scrim,
 // portaled to <body>, and above the floating command list.
@@ -19,13 +19,24 @@ async function boot(page: Page) {
   await page.goto('/')
 }
 
-/** `fromWelcome` opens the hosts rail first; after connecting it is already up. */
+/** `fromWelcome` opens the editor straight from Home's own CTA. */
 async function openEditor(page: Page, fromWelcome = false) {
-  if (fromWelcome) await page.getByRole('button', { name: 'New SSH connection' }).click()
-  await page.locator('.conn-group-header', { hasText: 'Network' }).hover()
-  await page.locator('.conn-group-add[title="Add connection to Network"]').click()
+  if (fromWelcome) {
+    await page.getByRole('button', { name: 'New SSH connection' }).click()
+  } else {
+    await page.locator('.conn-group-header', { hasText: 'Network' }).hover()
+    await page.locator('.conn-group-add[title="Add connection to Network"]').click()
+  }
   await expect(page.locator('.conn-editor-modal')).toBeVisible()
 }
+
+test('the Home CTA opens the editor directly', async ({ page }) => {
+  await boot(page)
+  // The default layout already shows the hosts panel, so the button used to
+  // look dead; it must open the form, not merely park the rail.
+  await page.getByRole('button', { name: 'New SSH connection' }).click()
+  await expect(page.locator('.conn-editor-modal')).toBeVisible()
+})
 
 test('the connection editor floats above the command list with no scrim', async ({ page }) => {
   await boot(page)
@@ -56,6 +67,129 @@ test('the connection editor floats above the command list with no scrim', async 
   expect(layers.background).toBe('rgba(0, 0, 0, 0)')
   expect(layers.pointerEvents).toBe('none')
   expect(layers.modalPointerEvents).toBe('auto')
+})
+
+test('a VNC connection can be saved to run through an SSH tunnel', async ({ page }) => {
+  await installTauriMock(page, {
+    connections: [
+      DEMO_CONN,
+      {
+        id: 'b2',
+        name: 'Bastion',
+        host: 'bastion.local',
+        port: 22,
+        username: 'root',
+        group: 'Jump',
+      },
+      // Same host as the VNC target below: pinned to the top of the picker.
+      {
+        id: 'b3',
+        name: 'Same Box',
+        host: 'vnc.local',
+        port: 22,
+        username: 'root',
+        group: 'Vault',
+      },
+    ],
+    commandSnippets: [],
+  })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/')
+
+  await page.getByRole('button', { name: 'New SSH connection' }).click()
+  await page.locator('.auth-type-toggle label', { hasText: 'VNC' }).click()
+  await page.locator('.conn-editor-modal input[placeholder="192.168.1.100"]').fill('vnc.local')
+
+  // The tunnel picker is a searchable combobox over saved SSH connections,
+  // grouped by the connection's group (named groups first, ungrouped last).
+  const viaInput = page.locator('.conn-editor-modal .vnc-via-input')
+  await viaInput.click()
+  const suggestions = page.locator('.vnc-via-suggestions')
+  await expect(suggestions).toBeVisible()
+  // The field sits near the modal's bottom edge: the list must open upward
+  // (drop-up) instead of being clipped by it.
+  const ulBox = (await suggestions.boundingBox())!
+  const modalBox = (await page.locator('.conn-editor-modal').boundingBox())!
+  expect(ulBox.y).toBeGreaterThanOrEqual(modalBox.y)
+  expect(ulBox.y + ulBox.height).toBeLessThanOrEqual(modalBox.y + modalBox.height + 1)
+  const groupNames = suggestions.locator('.vnc-via-group-name')
+  // The same-host SSH connection is pinned in its own top section instead of
+  // being buried in its group (Vault has no other members, so it disappears).
+  await expect(groupNames).toHaveText(['Same host (vnc.local)', 'Jump', 'Network'])
+  await expect(suggestions.locator('li', { hasText: 'Same Box' })).toBeVisible()
+  // Sticky total: every SSH connection is accounted for (this list scrolls).
+  await expect(suggestions.locator('.vnc-via-total')).toContainText('3 SSH connections')
+
+  // Group headers collapse and expand their section.
+  const jumpHeader = suggestions.locator('.vnc-via-group', { hasText: 'Jump' })
+  await jumpHeader.click()
+  await expect(suggestions.locator('li', { hasText: 'Bastion' })).toHaveCount(0)
+  await expect(jumpHeader).toHaveClass(/collapsed/)
+  await jumpHeader.click()
+  await expect(suggestions.locator('li', { hasText: 'Bastion' })).toBeVisible()
+
+  // Typing narrows the list; the group header follows its matches.
+  await viaInput.fill('bast')
+  await expect(suggestions.locator('li', { hasText: 'Bastion' })).toBeVisible()
+  await expect(suggestions.locator('li', { hasText: 'Demo' })).toHaveCount(0)
+  await expect(groupNames).toHaveText(['Jump'])
+  await expect(suggestions.locator('.vnc-via-total')).toContainText('1 SSH connections')
+
+  await suggestions.locator('li', { hasText: 'Bastion' }).click()
+  await expect(suggestions).toBeHidden()
+  await expect(viaInput).toHaveValue('Bastion (root@bastion.local)')
+
+  // Choosing a jump host reveals the "as seen from the tunnel" address.
+  const remoteHost = page.locator(
+    '.conn-editor-modal .form-group:has(label:text("Remote host (inside the tunnel)")) input',
+  )
+  await expect(remoteHost).toHaveValue('127.0.0.1')
+
+  await page.getByRole('button', { name: 'Create' }).click()
+  const saved = (await invokedCalls(page)).filter((c) => c.cmd === 'save_connection').at(-1)?.args
+    .config as Record<string, unknown>
+  expect(saved.kind).toBe('vnc')
+  expect(saved.vncViaConnectionId).toBe('b2')
+  expect(saved.vncViaRemoteHost).toBe('127.0.0.1')
+})
+
+test('duplicating an SSH connection keeps it available as a tunnel host', async ({ page }) => {
+  await installTauriMock(page, {
+    connections: [
+      { id: 's1', name: 'Source', host: '10.0.0.9', port: 22, username: 'root', group: 'Lab' },
+    ],
+    commandSnippets: [],
+  })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/')
+
+  // Duplicate the SSH entry…
+  await page.locator('.connection-item', { hasText: 'Source' }).click({ button: 'right' })
+  await page.locator('.context-menu-item', { hasText: 'Duplicate Connection' }).click()
+  await expect(page.locator('.conn-editor-modal')).toBeVisible()
+
+  // …turn the copy into a VNC connection on the same host…
+  await page.locator('.auth-type-toggle label', { hasText: 'VNC' }).click()
+
+  // …and the template record must still be offered as the jump host (the
+  // copy is saved under a new id, so excluding the template by id was wrong).
+  const viaInput = page.locator('.conn-editor-modal .vnc-via-input')
+  await viaInput.click()
+  const suggestions = page.locator('.vnc-via-suggestions')
+  await expect(suggestions).toBeVisible()
+  await expect(suggestions.locator('.vnc-via-group-name').first()).toHaveText(
+    'Same host (10.0.0.9)',
+  )
+  await suggestions.locator('li', { hasText: 'Source' }).click()
+  await expect(viaInput).toHaveValue('Source (root@10.0.0.9)')
+
+  await page.getByRole('button', { name: 'Create' }).click()
+  const saved = (await invokedCalls(page)).filter((c) => c.cmd === 'save_connection').at(-1)?.args
+    .config as Record<string, unknown>
+  expect(saved.kind).toBe('vnc')
+  expect(saved.vncViaConnectionId).toBe('s1')
+  // The duplicate itself gets a fresh id.
+  expect(saved.id).not.toBe('s1')
 })
 
 test('the connection editor can be dragged by its header', async ({ page }) => {

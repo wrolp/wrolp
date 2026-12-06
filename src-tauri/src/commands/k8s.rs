@@ -7,8 +7,8 @@
 use super::*;
 use crate::k8s_host::{
   exec_kubectl, kubectl_argv, parse_contexts, parse_namespaces, parse_resources, parse_version,
-  spawn_logs_stream, K8sContext, K8sHostRef, K8sLogPoll, K8sNamespace, K8sResource,
-  K8sVersionInfo, RESOURCE_KINDS,
+  spawn_logs_stream, K8sContext, K8sHostRef, K8sLogPoll, K8sNamespace, K8sResource, K8sVersionInfo,
+  RESOURCE_KINDS,
 };
 use serde_json::Value;
 
