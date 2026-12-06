@@ -1,0 +1,1030 @@
+import { useEffect, useRef, useState, useCallback } from 'react'
+import { base64 } from 'rfc4648'
+import {
+  closeSpice,
+  closeVnc,
+  connectSpice,
+  connectVnc,
+  pollSpiceFrame,
+  pollVideo,
+  readClipboardText,
+  spiceDiagLines,
+  spiceInput,
+  spicePasteText,
+  vncSendKey,
+  vncSendPointer,
+} from '../commands'
+import { useI18n } from '../i18n'
+import { codeToScancode } from '../lib/spiceScancodes'
+import type { ConnectionConfig, SpiceInputEvent, VncFrame } from '../types'
+
+interface Props {
+  tabId: number
+  /** Which remote-display protocol the tab speaks. Both stream frames into the
+   *  same `video_frames` ring: VNC polls it with `pollVideo`, SPICE with the
+   *  binary `pollSpiceFrame` (frame + pointer in one response). */
+  kind?: 'vnc' | 'spice'
+  /** The saved connection this tab renders. The session is opened here on
+   *  mount so a tab restored into another pane reconnects on its own. */
+  config: ConnectionConfig | null
+  /** Bumped by the shell's reconnect action (Enter on a dead tab). */
+  reconnectTrigger?: number
+  onStatusChange?: (status: 'connected' | 'error', errorMessage?: string) => void
+  /** When true, the native tab bar / sidebar is hidden and the canvas
+   *  renders edge-to-edge inside the workspace pane. */
+  fullscreen?: boolean
+}
+
+/**
+ * Remote desktop canvas for VNC (RFB) and SPICE sessions.
+ *
+ * Lifecycle: the matching `connect*` command runs on mount here — the backend
+ *  handshake either
+ *  succeeds (frames start arriving in the shared `video_frames` ring) or
+ *  fails, in which case we report it through `onStatusChange`; the shell's
+ *  tab placeholder then shows the message and the Retry button. Unmount
+ *  closes the session.
+ *  The backend's `video_frames` ring buffer is shared per tab so reconnects
+ *  just work without any UI-side re-binding.
+ *
+ * 1. requestAnimationFrame drives `pollVideo` (VNC) / `pollSpiceFrame` (SPICE)
+ *     at up to ~60 Hz. We call the backend with the last frame seq we rendered
+ *     so old frames are dropped before the wire round-trip — this keeps
+ *     latency capped even when the frontend can't keep up with the server.
+ * 2. Pixels are uploaded straight into a WebGL2 texture from the ArrayBuffer
+ *     the backend returned (no `ImageData` copy, no 2D-canvas re-upload); the
+ *     canvas keeps the server's native resolution and CSS does the scaling.
+ * 3. Keyboard/mouse events are translated into the protocol's input events
+ *     (RFB keysyms / SPICE scancodes; RFB pointer mask / absolute SPICE
+ *     position). SPICE batches everything produced within one animation frame
+ *     into a single `spiceInput` call; VNC keeps its per-event commands.
+ */
+/** Draws RGBA rectangles into the remote-display canvas. */
+interface FrameRenderer {
+  /**
+   * Upload one rectangle and redraw. `frameW/frameH` is the whole framebuffer,
+   * `x/y/w/h` the changed rectangle inside it.
+   */
+  paint(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    frameW: number,
+    frameH: number,
+    pixels: Uint8ClampedArray,
+  ): void
+}
+
+const GL_VERTEX = `#version 300 es
+in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+  v_uv = a_pos;
+  gl_Position = vec4(a_pos.x * 2.0 - 1.0, 1.0 - a_pos.y * 2.0, 0.0, 1.0);
+}`
+
+const GL_FRAGMENT = `#version 300 es
+precision mediump float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+out vec4 out_color;
+void main() {
+  out_color = texture(u_tex, v_uv);
+}`
+
+/**
+ * WebGL2 renderer when available, plain 2D otherwise.
+ *
+ * `texSubImage2D` consumes the `Uint8ClampedArray` view over the IPC
+ * ArrayBuffer directly: the pixels go from the WebView's buffer into a GPU
+ * texture without the extra `ImageData` copy (and 2D-canvas rasterisation)
+ * that `putImageData` costs on every frame.
+ *
+ * Only SPICE asks for it: that path is binary and delta-based, so the upload is
+ * the last per-frame cost left. VNC still ships base64 whole frames (the base64
+ * decode dominates), and keeping it on the 2D context preserves the exact
+ * pixel semantics its tests assert.
+ */
+function createFrameRenderer(cv: HTMLCanvasElement, allowGl: boolean): FrameRenderer | null {
+  const gl = allowGl
+    ? cv.getContext('webgl2', {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        premultipliedAlpha: false,
+      })
+    : null
+  if (gl) {
+    const compile = (type: number, source: string) => {
+      const shader = gl.createShader(type)
+      if (!shader) return null
+      gl.shaderSource(shader, source)
+      gl.compileShader(shader)
+      return gl.getShaderParameter(shader, gl.COMPILE_STATUS) ? shader : null
+    }
+    const vs = compile(gl.VERTEX_SHADER, GL_VERTEX)
+    const fs = compile(gl.FRAGMENT_SHADER, GL_FRAGMENT)
+    const program = gl.createProgram()
+    if (vs && fs && program) {
+      gl.attachShader(program, vs)
+      gl.attachShader(program, fs)
+      gl.linkProgram(program)
+    }
+    const tex = gl.createTexture()
+    if (program && tex && gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      gl.useProgram(program)
+      // One quad covering the viewport. `a_pos` is (0, 0) at the top-left,
+      // which is also where texture row 0 lands — no extra Y flip on upload.
+      const buffer = gl.createBuffer()
+      if (!buffer) return null
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
+      gl.bufferData(
+        gl.ARRAY_BUFFER,
+        new Float32Array([0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1]),
+        gl.STATIC_DRAW,
+      )
+      const pos = gl.getAttribLocation(program, 'a_pos')
+      gl.enableVertexAttribArray(pos)
+      gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 0, 0)
+      gl.uniform1i(gl.getUniformLocation(program, 'u_tex'), 0)
+      gl.bindTexture(gl.TEXTURE_2D, tex)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
+      let sized = { w: 0, h: 0 }
+      return {
+        paint(x, y, w, h, frameW, frameH, pixels) {
+          if (sized.w !== frameW || sized.h !== frameH) {
+            cv.width = frameW
+            cv.height = frameH
+            gl.bindTexture(gl.TEXTURE_2D, tex)
+            gl.texImage2D(
+              gl.TEXTURE_2D,
+              0,
+              gl.RGBA8,
+              frameW,
+              frameH,
+              0,
+              gl.RGBA,
+              gl.UNSIGNED_BYTE,
+              null,
+            )
+            gl.viewport(0, 0, frameW, frameH)
+            sized = { w: frameW, h: frameH }
+          }
+          gl.bindTexture(gl.TEXTURE_2D, tex)
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+          gl.drawArrays(gl.TRIANGLES, 0, 6)
+        },
+      }
+    }
+  }
+  const ctx = cv.getContext('2d', { alpha: false })
+  if (!ctx) return null
+  return {
+    paint(x, y, w, h, frameW, frameH, pixels) {
+      if (cv.width !== frameW || cv.height !== frameH) {
+        cv.width = frameW
+        cv.height = frameH
+      }
+      ctx.putImageData(new ImageData(pixels, w, h), x, y)
+    },
+  }
+}
+
+export function VncCanvas({
+  tabId,
+  kind = 'vnc',
+  config,
+  reconnectTrigger = 0,
+  onStatusChange,
+}: Props) {
+  const { t } = useI18n()
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const containerRef = useRef<HTMLDivElement>(null)
+  // Gates the "connecting" hint only; the error itself is rendered by the
+  // shell's tab placeholder (single source, next to its Retry button).
+  const [failed, setFailed] = useState(false)
+  // Backend connection diagnostics, shown under the hint while no frame has
+  // arrived: a screenshot then carries what actually failed.
+  const [diagLines, setDiagLines] = useState<string[]>([])
+
+  // Current frame metadata — set once from the first decoded frame so we know
+  // how to map CSS coordinates back to the server's native pixel space.
+  const [frameMeta, setFrameMeta] = useState<{ w: number; h: number } | null>(null)
+  const lastSeqRef = useRef(0)
+  // The canvas size currently installed. A ref, not local state of the render
+  // loop: a reconnect resets it to 0×0 (below), so the first frame after the
+  // reconnect re-runs the resize path — which is also what re-arms
+  // `frameMeta`. As a loop-local variable it survived the reconnect, the
+  // size comparison then skipped that path, and the "connecting" overlay
+  // stayed up forever while frames kept painting underneath.
+  const installedRef = useRef({ w: 0, h: 0 })
+
+  // SPICE pointer overlay: the guest pointer is drawn by us, from the same
+  // response that carries the frame, so frame updates carry screen content
+  // only. While a remote pointer is drawn the local arrow is hidden — two
+  // cursors on screen at once is the obvious symptom of forgetting that.
+  const cursorCanvasRef = useRef<HTMLCanvasElement>(null)
+  const cursorShapeRef = useRef<{ data: ImageData } | null>(null)
+  const cursorPosRef = useRef<{ x: number; y: number; hotX: number; hotY: number } | null>(null)
+  const cursorShapeSeqRef = useRef(0)
+  const cursorPosSeqRef = useRef(0)
+  // Last local mouse position in framebuffer coordinates, and whether the
+  // overlay needs a repaint. The pointer is drawn from these so it follows the
+  // mouse within a frame instead of waiting for the guest to report back.
+  const localPosRef = useRef<{ x: number; y: number } | null>(null)
+  const overlayDirtyRef = useRef(false)
+  const [remotePointer, setRemotePointer] = useState(false)
+  const remotePointerRef = useRef(false)
+  // Whether the guest has a VDagent, i.e. whether its own Ctrl+V can paste the
+  // host clipboard. Reported in every frame header; `null` until a frame has
+  // arrived (the paste button only appears once this is known to be false).
+  const [clipboardAgent, setClipboardAgent] = useState<boolean | null>(null)
+  // `null` until a frame reports it, so the first "no agent" frame really does
+  // flip the state (a `false` initial value would compare equal and leave the
+  // paste button hidden forever).
+  const clipboardAgentRef = useRef<boolean | null>(null)
+
+  // The connect effect must not re-run because the parent handed us a fresh
+  // object literal; read the latest config/status callback through refs.
+  const configRef = useRef(config)
+  configRef.current = config
+  const onStatusChangeRef = useRef(onStatusChange)
+  onStatusChangeRef.current = onStatusChange
+
+  // --- connection lifecycle ---
+
+  useEffect(() => {
+    const cfg = configRef.current
+    if (!cfg) return
+    let cancelled = false
+
+    // Fresh session on this tab: drop seq + dimensions so the next frame
+    // resizes the canvas instead of being skipped as "already rendered".
+    setFailed(false)
+    setFrameMeta(null)
+    installedRef.current = { w: 0, h: 0 }
+    cursorShapeRef.current = null
+    cursorPosRef.current = null
+    cursorShapeSeqRef.current = 0
+    cursorPosSeqRef.current = 0
+    remotePointerRef.current = false
+    setRemotePointer(false)
+    localPosRef.current = null
+    overlayDirtyRef.current = false
+    setDiagLines([])
+    lastSeqRef.current = 0
+
+    const connect =
+      kind === 'spice'
+        ? connectSpice(
+            {
+              id: cfg.id,
+              name: cfg.name,
+              host: cfg.host,
+              port: cfg.port || 5900,
+              password: cfg.password,
+              group: cfg.group,
+              workspaceId: cfg.workspaceId,
+              viaConnectionId: cfg.vncViaConnectionId,
+              viaRemoteHost: cfg.vncViaRemoteHost,
+            },
+            tabId,
+          )
+        : connectVnc(
+            {
+              id: cfg.id,
+              name: cfg.name,
+              host: cfg.host,
+              port: cfg.port || 5900,
+              authType: (cfg.vncAuthType as 'none' | 'vnc' | 'vencrypt' | undefined) ?? 'vnc',
+              password: cfg.password,
+              group: cfg.group,
+              workspaceId: cfg.workspaceId,
+              viaConnectionId: cfg.vncViaConnectionId,
+              viaRemoteHost: cfg.vncViaRemoteHost,
+            },
+            tabId,
+          )
+    connect
+      .then(() => {
+        if (!cancelled) onStatusChangeRef.current?.('connected')
+      })
+      .catch((e: unknown) => {
+        if (cancelled) return
+        setFailed(true)
+        onStatusChangeRef.current?.('error', String(e))
+      })
+
+    return () => {
+      cancelled = true
+      if (kind === 'spice') {
+        closeSpice(tabId)
+      } else {
+        closeVnc(tabId)
+      }
+    }
+  }, [tabId, kind, config?.id, reconnectTrigger])
+
+  // --- render loop ---
+
+  // While a SPICE console has not produced a frame yet, poll the backend's
+  // connection diagnostics so the hint can show where it is stuck.
+  useEffect(() => {
+    if (kind !== 'spice' || frameMeta || failed) return
+    let cancelled = false
+    const tick = async () => {
+      try {
+        const lines = await spiceDiagLines(tabId)
+        // The e2e mock resolves unknown commands with nothing at all.
+        if (!cancelled) setDiagLines(Array.isArray(lines) ? lines : [])
+      } catch {
+        // Diagnostics are best-effort only.
+      }
+    }
+    void tick()
+    const timer = window.setInterval(tick, 500)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [kind, tabId, frameMeta, failed, reconnectTrigger])
+
+  // --- SPICE input batching ------------------------------------------------
+  // One IPC per animation frame instead of one per pointer move: the queue
+  // holds everything produced since the last flush, and consecutive moves
+  // collapse to the newest position (only that one is meaningful). Keys and
+  // buttons flush immediately — their order relative to the motion matters.
+  const inputQueueRef = useRef<SpiceInputEvent[]>([])
+  const inputRafRef = useRef(0)
+  const flushInput = useCallback(() => {
+    if (inputRafRef.current) {
+      cancelAnimationFrame(inputRafRef.current)
+      inputRafRef.current = 0
+    }
+    const batch = inputQueueRef.current
+    if (batch.length === 0) return
+    inputQueueRef.current = []
+    void spiceInput(tabId, batch)
+  }, [tabId])
+  const sendInput = useCallback(
+    (events: SpiceInputEvent[]) => {
+      const queue = inputQueueRef.current
+      for (const event of events) {
+        const last = queue[queue.length - 1]
+        if (event.kind === 'move' && last?.kind === 'move') queue[queue.length - 1] = event
+        else queue.push(event)
+      }
+      if (events.some((event) => event.kind !== 'move')) flushInput()
+      else if (!inputRafRef.current) inputRafRef.current = requestAnimationFrame(flushInput)
+    },
+    [flushInput],
+  )
+  useEffect(
+    () => () => {
+      if (inputRafRef.current) cancelAnimationFrame(inputRafRef.current)
+    },
+    [],
+  )
+
+  useEffect(() => {
+    let rafId = 0
+    let stopped = false
+    const canvas = canvasRef.current
+    const renderer = canvas ? createFrameRenderer(canvas, kind === 'spice') : null
+    if (!renderer) return
+    // One-shot: make the canvas the keyboard target as soon as the session
+    // proves alive, but never steal focus from another control.
+    let autoFocused = false
+    // SPICE pointer overlay: the shape comes from the guest, the *position*
+    // from the local mouse. In client (absolute) mouse mode the guest usually
+    // sends one shape and then keeps its own cursor hidden, precisely so the
+    // client can draw it without a round trip — drawing at the guest-reported
+    // position instead left a stale arrow under a hidden local pointer, which
+    // reads as "the mouse stopped moving". The guest position is only a
+    // fallback for when the mouse is outside the canvas.
+    const drawCursor = () => {
+      const ov = cursorCanvasRef.current
+      const dims = installedRef.current
+      if (!ov || !dims.w || !dims.h) return
+      if (ov.width !== dims.w || ov.height !== dims.h) {
+        ov.width = dims.w
+        ov.height = dims.h
+      }
+      const ctx = ov.getContext('2d')
+      if (!ctx) return
+      ctx.clearRect(0, 0, ov.width, ov.height)
+      const shape = cursorShapeRef.current
+      const guest = cursorPosRef.current
+      const pos = localPosRef.current ?? guest
+      if (shape && pos) {
+        ctx.putImageData(shape.data, pos.x - (guest?.hotX ?? 0), pos.y - (guest?.hotY ?? 0))
+      }
+    }
+
+    /** Make the canvas the keyboard target once, without stealing focus. */
+    const focusOnce = () => {
+      if (autoFocused) return
+      autoFocused = true
+      const cv = canvasRef.current
+      if (
+        cv &&
+        (document.activeElement === document.body ||
+          document.activeElement === document.documentElement)
+      ) {
+        cv.focus()
+      }
+    }
+
+    /**
+     * Track the framebuffer size. The renderer resizes the canvas itself;
+     * re-assigning `cv.width` clears the surface, so this only fires when the
+     * size actually changed (a reconnect resets the ref first).
+     */
+    const ensureSize = (frameWidth: number, frameHeight: number) => {
+      const installed = installedRef.current
+      if (installed.w === frameWidth && installed.h === frameHeight) return
+      installedRef.current = { w: frameWidth, h: frameHeight }
+      setFrameMeta(installedRef.current)
+      overlayDirtyRef.current = true // the overlay resized with it
+    }
+
+    // SPICE responses are a binary blob: a 92-byte header, then the frame's
+    // pixels, then the pointer shape's pixels. The layout is documented next to
+    // `poll_spice_frame` in `commands/spice.rs`.
+    const SPICE_HEADER = 92
+    const SPICE_MAGIC = 0x46505357 // "WSPF"
+    const SPICE_FLAG_FRAME = 1 << 0
+    const SPICE_FLAG_CURSOR = 1 << 1
+    const SPICE_FLAG_CURSOR_SHAPE = 1 << 2
+    const SPICE_FLAG_CLIPBOARD_AGENT = 1 << 3
+
+    /** Paint one `poll_spice_frame` response (frame and/or pointer). */
+    const paintSpiceBlob = (buf: ArrayBuffer) => {
+      if (buf.byteLength < SPICE_HEADER) return
+      const view = new DataView(buf)
+      if (view.getUint32(0, true) !== SPICE_MAGIC) return
+      const flags = view.getUint32(44, true)
+      const frameLen = view.getUint32(40, true)
+      const agentConnected = (flags & SPICE_FLAG_CLIPBOARD_AGENT) !== 0
+      if (agentConnected !== clipboardAgentRef.current) {
+        clipboardAgentRef.current = agentConnected
+        setClipboardAgent(agentConnected)
+      }
+
+      if (flags & SPICE_FLAG_FRAME) {
+        const seq = Number(view.getBigUint64(8, true))
+        const x = view.getUint32(16, true)
+        const y = view.getUint32(20, true)
+        const w = view.getUint32(24, true)
+        const h = view.getUint32(28, true)
+        // Validate before touching the canvas: `new ImageData` throws on a
+        // payload that doesn't match the announced size, and by then the
+        // canvas would already have been resized (and thus cleared).
+        if (w > 0 && h > 0 && frameLen === w * h * 4 && SPICE_HEADER + frameLen <= buf.byteLength) {
+          lastSeqRef.current = seq
+          const frameW = view.getUint32(32, true)
+          const frameH = view.getUint32(36, true)
+          ensureSize(frameW, frameH)
+          // SPICE sends only the changed rectangle; painting at the offset is
+          // what turns a keystroke into a few hundred pixels instead of a
+          // full-frame upload.
+          const pixels = new Uint8ClampedArray(buf, SPICE_HEADER, frameLen)
+          renderer.paint(x, y, w, h, frameW, frameH, pixels)
+          focusOnce()
+        }
+      }
+
+      const cursorLen = view.getUint32(88, true)
+      if (flags & SPICE_FLAG_CURSOR) {
+        if (!remotePointerRef.current) {
+          remotePointerRef.current = true
+          setRemotePointer(true) // hide the local arrow: the guest's is drawn
+        }
+        cursorPosSeqRef.current = Number(view.getBigUint64(56, true))
+        cursorPosRef.current = {
+          x: view.getInt32(64, true),
+          y: view.getInt32(68, true),
+          hotX: view.getInt32(80, true),
+          hotY: view.getInt32(84, true),
+        }
+        overlayDirtyRef.current = true
+        const cw = view.getUint32(72, true)
+        const ch = view.getUint32(76, true)
+        if (
+          flags & SPICE_FLAG_CURSOR_SHAPE &&
+          cw > 0 &&
+          ch > 0 &&
+          cursorLen === cw * ch * 4 &&
+          SPICE_HEADER + frameLen + cursorLen <= buf.byteLength
+        ) {
+          const shape = new Uint8ClampedArray(buf, SPICE_HEADER + frameLen, cursorLen)
+          cursorShapeRef.current = { data: new ImageData(shape, cw, ch) }
+          cursorShapeSeqRef.current = Number(view.getBigUint64(48, true))
+        }
+      }
+
+      if (overlayDirtyRef.current) {
+        overlayDirtyRef.current = false
+        drawCursor()
+      }
+    }
+
+    /** Paint one VNC frame (whole surface, base64 RGBA). */
+    const paintVncFrame = (frame: VncFrame) => {
+      if (frame.seq === lastSeqRef.current) return
+      const raw = base64.parse(frame.pixelsBase64)
+      if (frame.width <= 0 || frame.height <= 0) return
+      if (raw.length !== frame.width * frame.height * 4) return
+      lastSeqRef.current = frame.seq
+      ensureSize(frame.frameWidth, frame.frameHeight)
+      renderer.paint(
+        frame.x,
+        frame.y,
+        frame.width,
+        frame.height,
+        frame.frameWidth,
+        frame.frameHeight,
+        new Uint8ClampedArray(raw),
+      )
+      focusOnce()
+    }
+
+    async function loop() {
+      if (stopped) return
+      // The pointer is drawn from the local mouse position, so it is repainted
+      // before (and independently of) the frame round trip below.
+      if (kind === 'spice' && overlayDirtyRef.current) {
+        overlayDirtyRef.current = false
+        drawCursor()
+      }
+      try {
+        if (kind === 'spice') {
+          // One round trip per frame carries both the pixels and the pointer.
+          const buf = await pollSpiceFrame(
+            tabId,
+            lastSeqRef.current,
+            cursorShapeSeqRef.current,
+            cursorPosSeqRef.current,
+          )
+          if (buf && !stopped) paintSpiceBlob(buf)
+        } else {
+          const frame = await pollVideo(tabId, lastSeqRef.current)
+          if (frame && !stopped) paintVncFrame(frame)
+        }
+      } catch {
+        // Transport errors surface through the backend's `connection-closed`
+        // event (tab status), so there is nothing to report here.
+      }
+      if (!stopped) rafId = requestAnimationFrame(loop)
+    }
+    rafId = requestAnimationFrame(loop)
+    return () => {
+      stopped = true
+      cancelAnimationFrame(rafId)
+    }
+  }, [tabId, kind])
+
+  // --- keyboard handlers ---
+
+  const keyToKeysym = useCallback((e: KeyboardEvent): number => {
+    const code = e.code
+    // Modifier keys first — they have their own keysym and the RFB server
+    // tracks them by receiving KeyEvent(down=1) then KeyEvent(down=0).
+    switch (code) {
+      case 'ControlLeft':
+      case 'ControlRight':
+        return 0xffe3 // Control_L
+      case 'ShiftLeft':
+      case 'ShiftRight':
+        return 0xffe1 // Shift_L
+      case 'AltLeft':
+      case 'AltRight':
+        return 0xffe9 // Alt_L
+      case 'MetaLeft':
+      case 'MetaRight':
+        return 0xffeb // Super_L
+      case 'Escape':
+        return 0xff1b
+      case 'Enter':
+        return 0xff0d
+      case 'Tab':
+        return 0xff09
+      case 'Backspace':
+        return 0xff08
+      case 'Delete':
+        return 0xffff
+      case 'Insert':
+        return 0xff63
+      case 'Home':
+        return 0xff50
+      case 'End':
+        return 0xff57
+      case 'PageUp':
+        return 0xff55
+      case 'PageDown':
+        return 0xff56
+      case 'ArrowUp':
+        return 0xff52
+      case 'ArrowDown':
+        return 0xff54
+      case 'ArrowLeft':
+        return 0xff51
+      case 'ArrowRight':
+        return 0xff53
+      case 'F1':
+        return 0xffbe
+      case 'F2':
+        return 0xffbf
+      case 'F3':
+        return 0xffc0
+      case 'F4':
+        return 0xffc1
+      case 'F5':
+        return 0xffc2
+      case 'F6':
+        return 0xffc3
+      case 'F7':
+        return 0xffc4
+      case 'F8':
+        return 0xffc5
+      case 'F9':
+        return 0xffc6
+      case 'F10':
+        return 0xffc7
+      case 'F11':
+        return 0xffc8
+      case 'F12':
+        return 0xffc9
+      case 'NumpadEnter':
+        return 0xff0d
+      default:
+        break
+    }
+    // Printable characters: `key` already reflects the active layout, shift
+    // and caps-lock, so it is the authoritative glyph. Latin-1 maps 1:1 onto
+    // RFB keysyms; anything above uses the Unicode keysym range
+    // (0x01000000 | codepoint).
+    const k = e.key
+    if (k.length === 1) {
+      const cp = k.codePointAt(0) ?? 0
+      if (cp >= 0x20 && cp <= 0x7e) return cp
+      if (cp > 0x7e) return 0x01000000 | cp
+    }
+    // Named keys we didn't map (dead keys, IME composition) — skip.
+    return 0
+  }, [])
+
+  // Protocol key translation: SPICE uses PC scancodes (physical keys), RFB
+  // uses keysyms (glyphs). Both ignore unknown keys.
+  const eventToKeyCode = useCallback(
+    (e: KeyboardEvent): number => (kind === 'spice' ? codeToScancode(e.code) : keyToKeysym(e)),
+    [kind, keyToKeysym],
+  )
+
+  // Host clipboard into a SPICE tab: push the text to the guest. The backend
+  // decides the path — VDagent clipboard when the guest has the agent, simulated
+  // typing otherwise. Used by both the shortcut and the canvas button.
+  const pasteHostClipboard = useCallback(() => {
+    if (kind !== 'spice') return
+    // Rust reads the clipboard first: `navigator.clipboard.readText()` is
+    // permission gated, and WebView2 can deny it without any prompt — the Ctrl+V
+    // scancode still reached the guest, so the only visible symptom was that the
+    // remote paste found nothing. The WebView API stays as the fallback (other
+    // platforms, or a Rust read that fails).
+    readClipboardText()
+      .catch(() => navigator.clipboard.readText())
+      .then((text) => {
+        if (!text) {
+          console.warn('[spice] paste: the host clipboard holds no text')
+          return
+        }
+        return spicePasteText(tabId, text).then((sent) => {
+          if (!sent) console.warn('[spice] paste: this tab has no live SPICE session')
+        })
+      })
+      .catch((err) => console.warn('[spice] paste: cannot read the host clipboard', err))
+  }, [kind, tabId])
+
+  useEffect(() => {
+    const cv = canvasRef.current
+    if (!cv) return
+
+    const send = (code: number, down: boolean) => {
+      if (kind === 'spice') sendInput([{ kind: 'key', code, down }])
+      else vncSendKey(tabId, code, down)
+    }
+    // Which modifier keys the user currently holds, tracked by ourselves because
+    // a keyup event still reports the released key in `ctrlKey`/`shiftKey`.
+    const heldModifiers = new Set<string>()
+    const isModifierCode = (code: string) =>
+      code === 'ControlLeft' ||
+      code === 'ControlRight' ||
+      code === 'ShiftLeft' ||
+      code === 'ShiftRight' ||
+      code === 'AltLeft' ||
+      code === 'AltRight' ||
+      code === 'MetaLeft' ||
+      code === 'MetaRight'
+    // Set while the V of the host-paste shortcut was swallowed, so its keyup is
+    // too: the guest never saw the down.
+    let swallowVUp = false
+    // Set while a host paste is waiting for every modifier to be released.
+    let pendingPaste = false
+    const down = (e: KeyboardEvent) => {
+      if (e.repeat) return // OS auto-repeat — let the remote handle its own
+      if (isModifierCode(e.code)) heldModifiers.add(e.code)
+      // Ctrl/Cmd+Shift+V is the host paste. Plain Ctrl+V stays the guest's own
+      // paste — swallowing it broke copy/paste *inside* the VM, which is the
+      // guest's clipboard, not ours. With a VDagent installed the guest's own
+      // Ctrl+V already pastes the host clipboard (the session keeps it synced),
+      // so nothing is lost there either.
+      if (
+        kind === 'spice' &&
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        !e.altKey &&
+        e.code === 'KeyV'
+      ) {
+        e.preventDefault()
+        swallowVUp = true
+        // The text is typed, so it must not start while a modifier is held —
+        // that is what turned "ls -al" into "-al" and then "s -al". Wait for the
+        // real keyups instead of synthesising releases.
+        pendingPaste = true
+        return
+      }
+      const sym = eventToKeyCode(e)
+      if (sym === 0) return
+      e.preventDefault()
+      send(sym, true)
+    }
+    const up = (e: KeyboardEvent) => {
+      if (e.repeat) return
+      if (isModifierCode(e.code)) heldModifiers.delete(e.code)
+      if (swallowVUp && e.code === 'KeyV') {
+        swallowVUp = false
+        e.preventDefault()
+        return
+      }
+      const sym = eventToKeyCode(e)
+      if (sym !== 0) {
+        e.preventDefault()
+        send(sym, false)
+      }
+      if (pendingPaste && heldModifiers.size === 0) {
+        pendingPaste = false
+        // Every keyup above is already queued for the guest, so the text that
+        // follows arrives with no modifier held.
+        pasteHostClipboard()
+      }
+    }
+    cv.addEventListener('keydown', down)
+    cv.addEventListener('keyup', up)
+    return () => {
+      cv.removeEventListener('keydown', down)
+      cv.removeEventListener('keyup', up)
+    }
+  }, [tabId, kind, eventToKeyCode, sendInput, pasteHostClipboard])
+
+  // --- pointer handlers ---
+
+  const canvasCoords = useCallback(
+    (clientX: number, clientY: number) => {
+      const cv = canvasRef.current
+      if (!cv) return { x: 0, y: 0 }
+      const rect = cv.getBoundingClientRect()
+      const { w: vw, h: vh } = frameMeta ?? { w: cv.width, h: cv.height }
+      if (!vw || !vh || !cv.clientWidth || !cv.clientHeight) return { x: 0, y: 0 }
+      // The bitmap is drawn with `object-fit: contain`, so it is letterboxed
+      // inside the element whenever the pane aspect differs from the server's.
+      // Mapping over the raw element box would skew the pointer.
+      const scale = Math.min(cv.clientWidth / vw, cv.clientHeight / vh)
+      const offX = (cv.clientWidth - vw * scale) / 2
+      const offY = (cv.clientHeight - vh * scale) / 2
+      const x = Math.max(0, Math.min(vw - 1, Math.round((clientX - rect.left - offX) / scale)))
+      const y = Math.max(0, Math.min(vh - 1, Math.round((clientY - rect.top - offY) / scale)))
+      return { x, y }
+    },
+    [frameMeta],
+  )
+
+  const buttonMask = useCallback((buttons: number) => {
+    let mask = 0
+    if (buttons & 1) mask |= 1 // left
+    if (buttons & 2) mask |= 2 // middle
+    if (buttons & 4) mask |= 4 // right
+    return mask
+  }, [])
+
+  useEffect(() => {
+    const cv = canvasRef.current
+    if (!cv) return
+    // VNC sends a button-mask bitfield with every pointer packet; SPICE sends
+    // absolute positions plus separate press/release events (buttons 0..4,
+    // where 3/4 are the wheel). SPICE motion goes through the per-frame input
+    // batch, so hundreds of mousemove events still cost one IPC per frame.
+    const move = (e: MouseEvent) => {
+      const { x, y } = canvasCoords(e.clientX, e.clientY)
+      // The guest pointer is drawn here, not at the position the guest reports
+      // back: that round trip is what made it look stuck.
+      localPosRef.current = { x, y }
+      overlayDirtyRef.current = true
+      if (kind === 'spice') sendInput([{ kind: 'move', x, y }])
+      else vncSendPointer(tabId, x, y, buttonMask(e.buttons))
+    }
+    const down = (e: MouseEvent) => {
+      e.preventDefault() // prevent text selection while clicking on canvas
+      // preventDefault also suppresses the browser's focus-on-click, so grab
+      // keyboard focus ourselves — otherwise keydown never fires and the
+      // remote never sees a keystroke.
+      cv.focus()
+      const { x, y } = canvasCoords(e.clientX, e.clientY)
+      if (kind === 'spice') {
+        // Position and press travel together, in this order: the guest applies
+        // the click at the position it was told about.
+        sendInput([
+          { kind: 'move', x, y },
+          { kind: 'button', button: Math.min(e.button, 2), down: true },
+        ])
+      } else {
+        vncSendPointer(tabId, x, y, buttonMask(e.buttons) | (1 << e.button))
+      }
+    }
+    const up = (e: MouseEvent) => {
+      e.preventDefault()
+      const { x, y } = canvasCoords(e.clientX, e.clientY)
+      if (kind === 'spice') {
+        sendInput([
+          { kind: 'move', x, y },
+          { kind: 'button', button: Math.min(e.button, 2), down: false },
+        ])
+      } else {
+        vncSendPointer(tabId, x, y, buttonMask(e.buttons)) // released bit gone
+      }
+    }
+    const wheel = (e: WheelEvent) => {
+      e.preventDefault()
+      const { x, y } = canvasCoords(e.clientX, e.clientY)
+      if (kind === 'spice') {
+        const button = e.deltaY < 0 ? 3 : 4
+        sendInput([
+          { kind: 'move', x, y },
+          { kind: 'button', button, down: true },
+          { kind: 'button', button, down: false },
+        ])
+      } else if (e.deltaY < 0) {
+        vncSendPointer(tabId, x, y, 8)
+        vncSendPointer(tabId, x, y, 0) // wheel up
+      } else if (e.deltaY > 0) {
+        vncSendPointer(tabId, x, y, 16)
+        vncSendPointer(tabId, x, y, 0) // wheel down
+      }
+    }
+    const leave = () => {
+      // Outside the canvas there is no local position; fall back to the one the
+      // guest last reported instead of leaving the arrow where it was.
+      localPosRef.current = null
+      overlayDirtyRef.current = true
+    }
+    cv.addEventListener('mousemove', move)
+    cv.addEventListener('mouseleave', leave)
+    cv.addEventListener('mousedown', down)
+    cv.addEventListener('mouseup', up)
+    cv.addEventListener('wheel', wheel, { passive: false })
+    // Prevent context menu on right-click — that's the remote right-click.
+    cv.addEventListener('contextmenu', (e) => e.preventDefault())
+    return () => {
+      cv.removeEventListener('mousemove', move)
+      cv.removeEventListener('mouseleave', leave)
+      cv.removeEventListener('mousedown', down)
+      cv.removeEventListener('mouseup', up)
+      cv.removeEventListener('wheel', wheel)
+    }
+  }, [tabId, kind, canvasCoords, buttonMask, sendInput])
+
+  return (
+    <div
+      ref={containerRef}
+      className="vnc-container"
+      style={{
+        position: 'relative',
+        width: '100%',
+        height: '100%',
+        background: '#111',
+        overflow: 'hidden',
+      }}
+    >
+      <canvas
+        ref={canvasRef}
+        className="vnc-canvas"
+        tabIndex={0}
+        style={{
+          display: 'block',
+          width: '100%',
+          height: '100%',
+          objectFit: 'contain',
+          imageRendering: 'pixelated',
+          outline: 'none',
+          cursor: kind === 'spice' && remotePointer ? 'none' : 'default',
+        }}
+      />
+      {kind === 'spice' && (
+        // Pointer layer: framebuffer-sized like the main canvas, scaled by the
+        // same `object-fit: contain`, and never a pointer-event target.
+        <canvas
+          ref={cursorCanvasRef}
+          className="vnc-cursor"
+          style={{
+            position: 'absolute',
+            inset: 0,
+            width: '100%',
+            height: '100%',
+            objectFit: 'contain',
+            imageRendering: 'pixelated',
+            pointerEvents: 'none',
+          }}
+        />
+      )}
+      {kind === 'spice' && frameMeta && clipboardAgent === false && (
+        // No guest agent: its own Ctrl+V can only reach the guest's clipboard,
+        // so the host clipboard gets an explicit button (the shortcut would
+        // otherwise be the only way in, and it is easy to forget).
+        <button
+          type="button"
+          className="vnc-paste-host"
+          title={t('spicePasteHostHint')}
+          // Keep the keyboard on the canvas: without this the click blurs it and
+          // the next keystroke goes nowhere.
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => {
+            e.stopPropagation()
+            canvasRef.current?.focus()
+            pasteHostClipboard()
+          }}
+          style={{
+            position: 'absolute',
+            top: 8,
+            right: 8,
+            padding: '3px 10px',
+            fontSize: 12,
+            lineHeight: 1.6,
+            color: '#ddd',
+            background: 'rgba(32,32,32,0.78)',
+            border: '1px solid rgba(255,255,255,0.18)',
+            borderRadius: 4,
+            cursor: 'pointer',
+          }}
+        >
+          {t('paste')}
+        </button>
+      )}
+      {!frameMeta && !failed && (
+        <>
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              color: '#aaa',
+              fontSize: 14,
+              // Informational only: clicks must reach the canvas underneath so
+              // the pane can take keyboard focus even before the first frame.
+              pointerEvents: 'none',
+            }}
+          >
+            … connecting …
+          </div>
+          {kind === 'spice' && diagLines.length > 0 && (
+            <pre
+              style={{
+                position: 'absolute',
+                left: 12,
+                right: 12,
+                bottom: 12,
+                margin: 0,
+                maxHeight: 180,
+                overflow: 'hidden',
+                color: '#8b8b8b',
+                fontSize: 11,
+                lineHeight: 1.5,
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-all',
+                pointerEvents: 'none',
+              }}
+            >
+              {diagLines.join('\n')}
+            </pre>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
