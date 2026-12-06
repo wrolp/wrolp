@@ -511,7 +511,9 @@
       align-items: center;
       gap: 6px;
       padding: 6px 12px 2px;
-      font-size: var(--fs-sm);
+      // Same size as the entries below it: the header is set apart by weight and
+      // colour, not by shrinking text the user has to read to find a group.
+      font-size: var(--fs-lg);
       font-weight: 600;
       color: $text-secondary;
       cursor: pointer;
@@ -535,6 +537,12 @@
         font-weight: 400;
         opacity: 0.8;
       }
+    }
+
+    // Expanded entries sit under their section header: pad past where the
+    // caret and gap put the group name so the hierarchy reads as a tree.
+    li.vnc-via-item {
+      padding-left: 28px;
     }
 
     li.vnc-via-empty {

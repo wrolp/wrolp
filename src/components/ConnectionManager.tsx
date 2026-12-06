@@ -2074,6 +2074,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       ...conns.map((c) => (
         <li
           key={c.id}
+          className="vnc-via-item"
           onMouseDown={(e) => {
             e.preventDefault()
             setVncViaConnectionId(c.id)
