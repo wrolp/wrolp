@@ -4310,17 +4310,35 @@ export default function App() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Enter') return
-      // Ignore if focus is in an input/button/textarea/select
-      const tag = (e.target as HTMLElement)?.tagName
-      if (tag === 'INPUT' || tag === 'BUTTON' || tag === 'TEXTAREA' || tag === 'SELECT') return
-      if (activeTabId == null) return
-      const tab = tabs.find((t) => t.tabId === activeTabId)
+      // Only retry while a terminal workspace is on screen — otherwise Enter in
+      // Settings / a file editor could reach a disconnected pane behind it.
+      const active = activeTabId == null ? undefined : tabs.find((t) => t.tabId === activeTabId)
+      if (!active || !isWorkspaceTab(active)) return
+      // xterm keeps focus on a hidden TEXTAREA and stops the key from bubbling,
+      // so this listener runs in the capture phase and must allow that one
+      // textarea through. Every other editable control still owns its Enter.
+      const target = e.target as HTMLElement | null
+      const tag = target?.tagName
+      const isTerminalInput = target?.classList.contains('xterm-helper-textarea') ?? false
+      if (
+        !isTerminalInput &&
+        (tag === 'INPUT' || tag === 'BUTTON' || tag === 'TEXTAREA' || tag === 'SELECT')
+      ) {
+        return
+      }
+      // In a split workspace the top-level tab is the workspace, while the
+      // disconnected session lives in the focused leaf pane.
+      const tabId = focusedLeafTabId ?? activeTabId
+      if (tabId == null) return
+      const tab = tabs.find((t) => t.tabId === tabId)
       if (!tab || (tab.status !== 'disconnected' && tab.status !== 'error')) return
-      handleReconnectRef.current?.(activeTabId)
+      e.preventDefault()
+      e.stopPropagation() // don't also feed Enter into the dead session
+      handleReconnectRef.current?.(tabId)
     }
-    document.addEventListener('keydown', handleKeyDown)
-    return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [activeTabId, tabs])
+    document.addEventListener('keydown', handleKeyDown, true)
+    return () => document.removeEventListener('keydown', handleKeyDown, true)
+  }, [activeTabId, focusedLeafTabId, tabs])
 
   // The combos these three effects used to spell out — Ctrl+Shift+P, Ctrl+Shift+H,
   // Ctrl+K — are now read from the shortcut table in one listener next to
@@ -8704,6 +8722,9 @@ export default function App() {
               flexDirection: 'column',
               alignItems: 'center',
               justifyContent: 'center',
+              // The WebGL renderer can put its canvas above the terminal's DOM;
+              // keep the retry affordance clickable in real windows too.
+              zIndex: 20,
             }}
           >
             <div className="icon">🔌</div>
@@ -8749,6 +8770,7 @@ export default function App() {
               flexDirection: 'column',
               alignItems: 'center',
               justifyContent: 'center',
+              zIndex: 20,
             }}
           >
             <div style={{ color: '#f44747' }}>
@@ -9835,9 +9857,9 @@ export default function App() {
           <div className="collapsible-section" style={{ flex: 1, overflow: 'hidden' }}>
             <ConnectionManager
               connections={connections}
-              openConnectionIds={new Set(
-                tabs.map((t) => t.connectionId).filter((id): id is string => id != null),
-              )}
+              openConnectionIds={
+                new Set(tabs.map((t) => t.connectionId).filter((id): id is string => id != null))
+              }
               onConnect={(_config, _tabId) => {
                 // Not used
               }}

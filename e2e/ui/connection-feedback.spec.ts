@@ -136,6 +136,71 @@ test('connection-closed rolls the tab back and Reconnect starts a fresh session'
   await expect.poll(() => countInvoked(page, 'connect')).toBeGreaterThan(before)
 })
 
+test('the in-overlay Reconnect button retries a dropped session', async ({ page }) => {
+  await installTauriMock(page, { connections: [SSH_CONN] })
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+  await expect.poll(() => countInvoked(page, 'connect')).toBeGreaterThan(0)
+  const tabId = (await invokedCalls(page)).filter((c) => c.cmd === 'connect').at(-1)?.args
+    .tabId as number
+
+  await emitTauriEvent(page, 'connection-closed', { tabId })
+  const placeholder = page.locator('.terminal-placeholder')
+  await expect(placeholder).toBeVisible()
+
+  const before = await countInvoked(page, 'connect')
+  await placeholder.locator('.terminal-placeholder-reconnect').click()
+  await expect(placeholder).toHaveCount(0)
+  await expect.poll(() => countInvoked(page, 'connect')).toBeGreaterThan(before)
+})
+
+test('Enter retries the focused pane even when the workspace tab is active', async ({ page }) => {
+  await installTauriMock(page, { connections: [SSH_CONN] })
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+  await expect.poll(() => countInvoked(page, 'connect')).toBeGreaterThan(0)
+  const tabId = (await invokedCalls(page)).filter((c) => c.cmd === 'connect').at(-1)?.args
+    .tabId as number
+
+  await emitTauriEvent(page, 'connection-closed', { tabId })
+  const placeholder = page.locator('.terminal-placeholder')
+  await expect(placeholder).toBeVisible()
+
+  const before = await countInvoked(page, 'connect')
+  // Focus is still on xterm's hidden textarea, which stops the key from
+  // bubbling — the retry listener has to see it in the capture phase.
+  await page.keyboard.press('Enter')
+  await expect(placeholder).toHaveCount(0)
+  await expect.poll(() => countInvoked(page, 'connect')).toBeGreaterThan(before)
+})
+
+test('Enter retries the focused split pane after a drop', async ({ page }) => {
+  await installTauriMock(page, { connections: [SSH_CONN] })
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+  await expect.poll(() => countInvoked(page, 'connect')).toBeGreaterThan(0)
+
+  // Ctrl+\ duplicates the session into a second pane; the new pane is focused.
+  await page.locator('.term-pane-title').click()
+  await page.keyboard.press('Control+\\')
+  await expect.poll(() => page.locator('.term-pane').count()).toBe(2)
+  const paneTabId = (await invokedCalls(page)).filter((c) => c.cmd === 'connect').at(-1)?.args
+    .tabId as number
+  expect(typeof paneTabId).toBe('number')
+
+  await emitTauriEvent(page, 'connection-closed', { tabId: paneTabId })
+  const placeholder = page.locator('.terminal-placeholder')
+  await expect(placeholder).toBeVisible()
+  // Focus the pane that actually dropped — in a split, Enter must retry the
+  // focused leaf rather than whichever session owns the top-level tab.
+  await page.locator('.term-pane').filter({ has: placeholder }).locator('.term-pane-title').click()
+
+  const before = await countInvoked(page, 'connect')
+  await page.keyboard.press('Enter')
+  await expect(placeholder).toHaveCount(0)
+  await expect.poll(() => countInvoked(page, 'connect')).toBeGreaterThan(before)
+})
+
 const VNC_CONN: MockConnection = {
   id: 'v1',
   name: 'VNC Box',
@@ -152,6 +217,82 @@ const SPICE_CONN: MockConnection = {
   port: 5900,
   username: '',
   kind: 'spice',
+}
+
+for (const remote of [
+  { label: 'VNC', connection: VNC_CONN, inputCommand: 'vnc_send_pointer' },
+  { label: 'SPICE', connection: SPICE_CONN, inputCommand: 'spice_input' },
+]) {
+  test(`${remote.label} fits the canvas and leaves its side bars to the application`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 720 })
+    await installTauriMock(page, {
+      connections: [remote.connection],
+      pollVideo: { width: 400, height: 300 },
+    })
+    await page.goto('/')
+    await page.locator('.connection-item').click()
+
+    const canvas = page.locator('.vnc-canvas')
+    const container = page.locator('.vnc-container')
+    await expect(page.getByText('… connecting …')).toHaveCount(0)
+    await expect
+      .poll(async () => canvas.evaluate((cv) => [cv.width, cv.height]))
+      .toEqual([400, 300])
+
+    const initialWidth = (await canvas.boundingBox())?.width
+    await page.setViewportSize({ width: 1100, height: 520 })
+    await expect.poll(async () => (await canvas.boundingBox())?.width).not.toBe(initialWidth)
+
+    const canvasBox = await canvas.boundingBox()
+    const containerBox = await container.boundingBox()
+    if (!canvasBox || !containerBox) throw new Error('remote display has no layout box')
+    expect(canvasBox.width / canvasBox.height).toBeCloseTo(4 / 3, 2)
+    expect(canvasBox.width).toBeLessThan(containerBox.width)
+    expect(canvasBox.height).toBeCloseTo(containerBox.height, 0)
+    expect(canvasBox.x).toBeGreaterThan(containerBox.x)
+
+    // The side bar belongs to the application, not to a transparent extension
+    // of the remote canvas, so it must not send a guest click.
+    await page.mouse.click(containerBox.x + 4, containerBox.y + containerBox.height / 2)
+    expect((await invokedCalls(page)).filter((c) => c.cmd === remote.inputCommand)).toHaveLength(0)
+
+    await canvas.click()
+    await expect
+      .poll(
+        async () => (await invokedCalls(page)).filter((c) => c.cmd === remote.inputCommand).length,
+      )
+      .toBeGreaterThan(0)
+
+    // Press inside the remote picture, then release over the application side
+    // bar. The guest must still receive the release or its button stays stuck.
+    await page.mouse.move(canvasBox.x + canvasBox.width / 2, canvasBox.y + canvasBox.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(containerBox.x + 4, containerBox.y + containerBox.height / 2)
+    const beforeRelease = (await invokedCalls(page)).filter(
+      (c) => c.cmd === remote.inputCommand,
+    ).length
+    await page.mouse.up()
+    await expect
+      .poll(
+        async () => (await invokedCalls(page)).filter((c) => c.cmd === remote.inputCommand).length,
+      )
+      .toBeGreaterThan(beforeRelease)
+    const releaseCalls = (await invokedCalls(page))
+      .filter((c) => c.cmd === remote.inputCommand)
+      .slice(beforeRelease)
+    if (remote.label === 'VNC') {
+      expect(releaseCalls.at(-1)?.args.buttonMask).toBe(0)
+    } else {
+      const events = releaseCalls.flatMap(
+        (c) => (c.args.events ?? []) as Array<{ kind: string; button: number; down: boolean }>,
+      )
+      expect(events).toContainEqual(
+        expect.objectContaining({ kind: 'button', button: 0, down: false }),
+      )
+    }
+  })
 }
 
 test('the SPICE pointer is drawn as its own overlay layer', async ({ page }) => {
