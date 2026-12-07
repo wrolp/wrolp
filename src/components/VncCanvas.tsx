@@ -216,6 +216,40 @@ export function VncCanvas({
   // Current frame metadata — set once from the first decoded frame so we know
   // how to map CSS coordinates back to the server's native pixel space.
   const [frameMeta, setFrameMeta] = useState<{ w: number; h: number } | null>(null)
+  // Keep the last known aspect ratio during an in-place reconnect. The old
+  // bitmap remains visible under the connecting hint and must not be stretched
+  // across the whole pane while `frameMeta` is temporarily cleared.
+  const lastFrameMetaRef = useRef<{ w: number; h: number } | null>(null)
+  const [containerSize, setContainerSize] = useState({ width: 0, height: 0 })
+
+  // Fit the canvas element itself, not only its bitmap. `object-fit: contain`
+  // leaves the element covering the letterbox bars, so clicks there still reach
+  // the guest; the bars must instead remain ordinary application space.
+  useEffect(() => {
+    const container = containerRef.current
+    if (!container) return
+    const measure = () => {
+      const { width, height } = container.getBoundingClientRect()
+      setContainerSize((current) =>
+        current.width === width && current.height === height ? current : { width, height },
+      )
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(container)
+    return () => observer.disconnect()
+  }, [])
+
+  const layoutFrame = frameMeta ?? lastFrameMetaRef.current
+  const scale =
+    layoutFrame && containerSize.width > 0 && containerSize.height > 0
+      ? Math.min(containerSize.width / layoutFrame.w, containerSize.height / layoutFrame.h)
+      : null
+  const displaySize =
+    layoutFrame && scale !== null
+      ? { width: layoutFrame.w * scale, height: layoutFrame.h * scale }
+      : { width: '100%', height: '100%' }
+
   const lastSeqRef = useRef(0)
   // The canvas size currently installed. A ref, not local state of the render
   // loop: a reconnect resets it to 0×0 (below), so the first frame after the
@@ -484,6 +518,7 @@ export function VncCanvas({
       const installed = installedRef.current
       if (installed.w === frameWidth && installed.h === frameHeight) return
       installedRef.current = { w: frameWidth, h: frameHeight }
+      lastFrameMetaRef.current = installedRef.current
       setFrameMeta(installedRef.current)
       overlayDirtyRef.current = true // the overlay resized with it
     }
@@ -840,15 +875,11 @@ export function VncCanvas({
       if (!cv) return { x: 0, y: 0 }
       const rect = cv.getBoundingClientRect()
       const { w: vw, h: vh } = frameMeta ?? { w: cv.width, h: cv.height }
-      if (!vw || !vh || !cv.clientWidth || !cv.clientHeight) return { x: 0, y: 0 }
-      // The bitmap is drawn with `object-fit: contain`, so it is letterboxed
-      // inside the element whenever the pane aspect differs from the server's.
-      // Mapping over the raw element box would skew the pointer.
-      const scale = Math.min(cv.clientWidth / vw, cv.clientHeight / vh)
-      const offX = (cv.clientWidth - vw * scale) / 2
-      const offY = (cv.clientHeight - vh * scale) / 2
-      const x = Math.max(0, Math.min(vw - 1, Math.round((clientX - rect.left - offX) / scale)))
-      const y = Math.max(0, Math.min(vh - 1, Math.round((clientY - rect.top - offY) / scale)))
+      if (!vw || !vh || !rect.width || !rect.height) return { x: 0, y: 0 }
+      // The element has already been fitted to the framebuffer's aspect ratio,
+      // so every point inside its border box belongs to the remote display.
+      const x = Math.max(0, Math.min(vw - 1, Math.round(((clientX - rect.left) * vw) / rect.width)))
+      const y = Math.max(0, Math.min(vh - 1, Math.round(((clientY - rect.top) * vh) / rect.height)))
       return { x, y }
     },
     [frameMeta],
@@ -878,8 +909,10 @@ export function VncCanvas({
       if (kind === 'spice') sendInput([{ kind: 'move', x, y }])
       else vncSendPointer(tabId, x, y, buttonMask(e.buttons))
     }
+    const pressedButtons = new Set<number>()
     const down = (e: MouseEvent) => {
       e.preventDefault() // prevent text selection while clicking on canvas
+      pressedButtons.add(e.button)
       // preventDefault also suppresses the browser's focus-on-click, so grab
       // keyboard focus ourselves — otherwise keydown never fires and the
       // remote never sees a keystroke.
@@ -897,6 +930,9 @@ export function VncCanvas({
       }
     }
     const up = (e: MouseEvent) => {
+      // Listen at window level so dragging from the picture into an application
+      // side bar still releases the guest button. Ignore unrelated app clicks.
+      if (!pressedButtons.delete(e.button)) return
       e.preventDefault()
       const { x, y } = canvasCoords(e.clientX, e.clientY)
       if (kind === 'spice') {
@@ -935,7 +971,7 @@ export function VncCanvas({
     cv.addEventListener('mousemove', move)
     cv.addEventListener('mouseleave', leave)
     cv.addEventListener('mousedown', down)
-    cv.addEventListener('mouseup', up)
+    window.addEventListener('mouseup', up)
     cv.addEventListener('wheel', wheel, { passive: false })
     // Prevent context menu on right-click — that's the remote right-click.
     cv.addEventListener('contextmenu', (e) => e.preventDefault())
@@ -943,7 +979,7 @@ export function VncCanvas({
       cv.removeEventListener('mousemove', move)
       cv.removeEventListener('mouseleave', leave)
       cv.removeEventListener('mousedown', down)
-      cv.removeEventListener('mouseup', up)
+      window.removeEventListener('mouseup', up)
       cv.removeEventListener('wheel', wheel)
     }
   }, [tabId, kind, canvasCoords, buttonMask, sendInput])
@@ -958,6 +994,9 @@ export function VncCanvas({
         height: '100%',
         background: '#111',
         overflow: 'hidden',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
       }}
     >
       <canvas
@@ -966,26 +1005,27 @@ export function VncCanvas({
         tabIndex={0}
         style={{
           display: 'block',
-          width: '100%',
-          height: '100%',
-          objectFit: 'contain',
+          flex: 'none',
+          width: displaySize.width,
+          height: displaySize.height,
           imageRendering: 'pixelated',
           outline: 'none',
           cursor: kind === 'spice' && remotePointer ? 'none' : 'default',
         }}
       />
       {kind === 'spice' && (
-        // Pointer layer: framebuffer-sized like the main canvas, scaled by the
-        // same `object-fit: contain`, and never a pointer-event target.
+        // The pointer layer covers exactly the main canvas's fitted CSS box;
+        // the surrounding letterbox bars remain ordinary application space.
         <canvas
           ref={cursorCanvasRef}
           className="vnc-cursor"
           style={{
             position: 'absolute',
-            inset: 0,
-            width: '100%',
-            height: '100%',
-            objectFit: 'contain',
+            left: '50%',
+            top: '50%',
+            transform: 'translate(-50%, -50%)',
+            width: displaySize.width,
+            height: displaySize.height,
             imageRendering: 'pixelated',
             pointerEvents: 'none',
           }}
