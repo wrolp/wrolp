@@ -2,17 +2,50 @@
   "version": "0.2.0",
   "configurations": [
     {
+      // F5 starts a full development instance: the preLaunchTask brings up Vite,
+      // then the Rust backend is launched under the debugger and the frontend
+      // keeps its normal hot reload.
+      //
+      // `filter` is required: this package has three binaries (wrolp-terminal,
+      // ssh_test, ipmi_sim), and without it CodeLLDB cannot tell which one to
+      // debug and fails with "multiple binaries".
       "type": "lldb",
       "request": "launch",
       "name": "Debug Tauri (dev)",
       "cargo": {
-        "args": ["build", "--manifest-path", "src-tauri/Cargo.toml"]
+        "args": [
+          "build",
+          "--bin",
+          "wrolp-terminal",
+          "--manifest-path",
+          "src-tauri/Cargo.toml"
+        ],
+        "filter": {
+          "name": "wrolp-terminal",
+          "kind": "bin"
+        },
+        "problemMatcher": ["$rustc"]
       },
+      // Relative paths (window.json, saved connections) resolve from src-tauri,
+      // matching what `yarn tauri dev` does.
+      "cwd": "${workspaceFolder}/src-tauri",
       "env": {
         "RUST_BACKTRACE": "1",
         "RUST_LOG": "debug"
       },
-      "args": []
+      "sourceLanguages": ["rust"],
+      "preLaunchTask": "vite: dev"
+    },
+    {
+      // For a session already started with `yarn tauri dev` when the frontend
+      // must not be restarted. Pick wrolp-terminal.exe in the process list, not
+      // node.
+      "type": "lldb",
+      "request": "attach",
+      "name": "Attach to wrolp-terminal",
+      "program": "${workspaceFolder}/src-tauri/target/debug/wrolp-terminal.exe",
+      "pid": "${command:pickProcess}",
+      "sourceLanguages": ["rust"]
     }
   ]
 }

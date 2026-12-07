@@ -1,0 +1,60 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      // preLaunchTask of launch.json. Tauri decides dev mode from the `dev` cfg,
+      // which comes from not enabling the custom-protocol feature — so a plain
+      // `cargo build` produces a binary that loads http://localhost:1420, and
+      // that server has to be running first.
+      "label": "vite: dev",
+      "type": "shell",
+      "command": "npm run dev",
+      "options": {
+        "cwd": "${workspaceFolder}",
+        // Vite 6 colours its output; disabling that keeps the patterns below
+        // from having to span escape sequences.
+        "env": {
+          "NO_COLOR": "1",
+          "FORCE_COLOR": "0"
+        }
+      },
+      "isBackground": true,
+      "presentation": {
+        "reveal": "silent",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "problemMatcher": {
+        "owner": "vite",
+        "pattern": [
+          {
+            "regexp": "^(.*)$",
+            "message": 1
+          }
+        ],
+        "background": {
+          "activeOnStart": true,
+          // Neither pattern anchors on the full text ("VITE v6", "Local:
+          // http://..."): VS Code may recolour the terminal output even with
+          // NO_COLOR set, and both still match then.
+          "beginsPattern": "VITE",
+          "endsPattern": "Local.*1420"
+        }
+      }
+    },
+    {
+      // Run without a debugger; same as `yarn tauri dev` on the command line.
+      "label": "tauri: dev (CLI)",
+      "type": "shell",
+      "command": "npm run tauri dev",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "problemMatcher": []
+    }
+  ]
+}
