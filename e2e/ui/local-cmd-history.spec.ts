@@ -323,6 +323,50 @@ test('the command typed after the shell has moved on is still recorded whole', a
   await expect.poll(() => recorded(page)).toContain('yarn dev|localShell|localhost')
 })
 
+test('keys echoed onto a stale row do not turn it into a longer command', async ({ page }) => {
+  // The reported "netstat -tnlp recorded as netstat -tnlpnet": the first keys of
+  // the next command echo onto the row the shell has not left yet, and a late
+  // repaint re-serializes that merged row on a different line, so the row guard
+  // cannot see it. The keys are in `typedSinceSubmit`, but the line read back is
+  // an older command plus those keys — it was never typed as one command.
+  await bootLocalShell(page)
+  await installManualOutput(page)
+
+  await page.keyboard.type('netstat -tunlp', { delay: 20 })
+  await page.evaluate(() => window.__queueOutput('netstat -tunlp'))
+  await page.waitForTimeout(150)
+  await page.keyboard.press('Enter')
+  await expect.poll(() => recorded(page)).toContain('netstat -tunlp|localShell|localhost')
+
+  await page.keyboard.type('net', { delay: 20 })
+  await page.evaluate(() => window.__queueOutput('net'))
+  await page.waitForTimeout(150)
+
+  await page.evaluate((p) => window.__queueOutput('\n\n' + p + 'netstat -tunlpnet'), PROMPT)
+  await page.waitForTimeout(150)
+  await page.keyboard.press('Enter')
+  await page.waitForTimeout(300)
+
+  expect(await recorded(page)).toEqual(['netstat -tunlp|localShell|localhost'])
+})
+
+test('a command that legitimately extends an earlier one is still recorded', async ({ page }) => {
+  // The guard above must not swallow a real command just because its text begins
+  // with a command this pane ran before.
+  await bootLocalShell(page)
+  await installManualOutput(page)
+
+  await page.keyboard.type('cd /opt', { delay: 20 })
+  await page.keyboard.press('Enter')
+  await expect.poll(() => recorded(page)).toContain('cd /opt|localShell|localhost')
+  await page.evaluate((p) => window.__queueOutput('cd /opt\r\n' + p), PROMPT)
+  await page.waitForTimeout(150)
+
+  await page.keyboard.type('cd /opt/app', { delay: 20 })
+  await page.keyboard.press('Enter')
+  await expect.poll(() => recorded(page)).toContain('cd /opt/app|localShell|localhost')
+})
+
 test('a stale command repainted on another row cannot absorb the next command', async ({
   page,
 }) => {

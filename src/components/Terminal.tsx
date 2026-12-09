@@ -1460,6 +1460,15 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   // command on a DIFFERENT row, where the pending tail of the next command would
   // otherwise be appended to it.
   const lastSubmitCommandRef = useRef('')
+  // Commands this pane has recorded, newest first (bounded). A stale row can carry a
+  // much OLDER command as its prefix — the user may have run or recalled it minutes
+  // ago — so the guards below cannot compare against the last submit alone.
+  const recentSubmitCommandsRef = useRef<string[]>([])
+  // Printable keys typed since the last submit, or `null` once an in-place edit or a
+  // programmatic send makes them unknowable. A late shell repaint can weld the next
+  // command's first keys onto a command already on screen; this is the evidence that
+  // tells such a welded line apart from one the user actually composed.
+  const typedSinceSubmitRef = useRef<string | null>('')
   // True from submitting a command until the shell moves past its input line.
   // ConPTY re-serializes the *screen*, so the echo of that line arrives wrapped
   // in absolute cursor moves (`ESC[4;20Hdir ESC[4;23H`) — indistinguishable from
@@ -2752,6 +2761,14 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
       typedLagRef.current = proj.lag
       typedLineRef.current =
         liveCmd === null || proj.line === null ? '' : liveCmd + unechoedTail(liveCmd, lag)
+      // Keys typed since the last submit — the evidence used below to recognise a
+      // stale row with the next command's first keys welded onto it. Anything that
+      // edits in place or is injected (arrows, ^A, Tab completion, paste) makes the
+      // typed text unknowable: drop the guard for that line rather than guess.
+      if (!data.includes('\r') && !data.includes('\n')) {
+        if (/[\x00-\x1f\x7f]/.test(data)) typedSinceSubmitRef.current = null
+        else if (typedSinceSubmitRef.current !== null) typedSinceSubmitRef.current += data
+      }
       // `cd` directory dropdown: judge the line BEFORE this keystroke's echo is
       // written back (it lags by one keystroke — plan §4.1). Must run before any
       // early return below, or a keystroke could go unjudged.
@@ -2799,8 +2816,23 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
           submitEchoed === lastSubmitCommandRef.current &&
           submitTyped.length > submitEchoed.length &&
           submitTyped.startsWith(submitEchoed)
+        // The next command's first keys can be echoed onto a row the shell has not
+        // left yet, and a late repaint re-serializes that merged row on a DIFFERENT
+        // line — out of reach of the row guard and invisible to `staleExtension`
+        // (the read line no longer equals the previous command). The text itself
+        // betrays it: a recorded command with exactly the keys typed since that
+        // submit welded to its end (`netstat -tnlp` → `netstat -tnlpnet`) was never
+        // composed as one command. `null` typed-since (an in-place edit, a paste)
+        // disables the test rather than risk rejecting a real command.
+        const typedSince = typedSinceSubmitRef.current
+        const welded = (line: string) =>
+          typedSince !== null &&
+          typedSince.length > 0 &&
+          line.length > typedSince.length &&
+          recentSubmitCommandsRef.current.some((prev) => line === prev + typedSince)
+        const staleWelded = isLoneEnter && (welded(submitTyped) || welded(submitEchoed))
         const staleSubmit =
-          isLoneEnter && (lastSubmitRowRef.current === submitRow || staleExtension)
+          isLoneEnter && (lastSubmitRowRef.current === submitRow || staleExtension || staleWelded)
         // Arm on EVERY submitted Enter, whatever the row happens to read. A blank
         // read (right after `clear`, before the repainted prompt) and a paste — whose
         // newlines ride inside one `onData` block, so `isLoneEnter` is false — both
@@ -2808,6 +2840,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
         // Enter read the late echo of the line already recorded and saved it again
         // with one character glued on the end.
         lastSubmitRowRef.current = submitRow
+        typedSinceSubmitRef.current = ''
         if (shellReadyRef.current && !appScreen && !staleSubmit) {
           commitSubmittedCommands(term, data, currentTabId)
         }
@@ -2861,7 +2894,14 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
               // stepped on with Enter (`28Z WARN bevy_ecs::...`, `Delete? [Y/n] y`)
               // became a saved command.
               if (prompt && !staleSubmit && !isInteractiveQuestion(prompt + command)) {
-                lastSubmitCommandRef.current = command.trim()
+                const submitted = command.trim()
+                lastSubmitCommandRef.current = submitted
+                // Newest first, de-duplicated, bounded: only the recent few can be
+                // the prefix a late repaint welds the next keys onto.
+                recentSubmitCommandsRef.current = [
+                  submitted,
+                  ...recentSubmitCommandsRef.current.filter((c) => c !== submitted),
+                ].slice(0, 10)
                 onCommandSubmittedRef.current?.(command)
               }
               // Session-boundary commands switch the shell context: entering a
@@ -4077,6 +4117,9 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   const writePaste = useCallback((text: string) => {
     const term = termRef.current
     if (!term) return
+    // Pasted text bypasses `onData`, so what was typed by hand no longer describes
+    // the line — retire the welded-row guard rather than judge against a lie.
+    typedSinceSubmitRef.current = null
     term.focus()
     term.paste(text)
   }, [])
@@ -4473,6 +4516,9 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   /** Send bytes the shell will echo back, without going through `onData`. */
   const injectToInputLine = (bytes: string) => {
     if (!bytes) return
+    // Injected bytes never pass through `onData`, so the hand-typed text no longer
+    // describes the line — retire the welded-row guard for this line.
+    typedSinceSubmitRef.current = null
     sendRawToSession(bytes)
     // Bypassing `onData` means the "awaiting echo" gate was never raised; do it
     // explicitly or the stream highlighter holds the echo's tail back (issue #26).
