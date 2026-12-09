@@ -81,7 +81,7 @@
 - **连接健康状态**：SSH 层保活（间隔与最大重试次数，可在设置中配置）驱动标签状态点 —— 探测失败转黄（`connection-suspect`），重试耗尽转红（`connection-closed`）。通过 **重连** 按钮复用同一标签实例；通过过期的任务守卫（`session_id` 单调递增计数器）防止被取代的后台任务破坏状态。
 - **工作目录同步**：SFTP 操作与在 Shell 中输入的 `cd` 保持同步（`poll_working_dir` 会在一次性 exec 通道上执行 `pwd`）。
 - **`cd` 目录建议**：输入行呈 `cd <部分路径>` 时，光标下方弹出该目录的真实子目录列表（经会话自身读取 —— SFTP / 本地 FS / docker exec / WSL），↑↓ 选择、Tab 下钻、Enter 只补全不执行（再次回车才真正 `cd`）、Esc 关闭。本地 Windows 下键入 `cd C:` 时列出盘符。开关位于「设置 → 终端」或终端右键菜单，无文件系统的会话（Telnet / 串口）不生效。
-- **网络扫描**：扫描网段内开放 SSH 或 Telnet 端口的主机，并直接从结果创建连接（`network_scan.rs`）。
+- **网络扫描**：扫描网段内开放 SSH、Telnet、VNC 或 SPICE 端口的主机，并直接从结果创建连接 —— SSH/Telnet/VNC 靠 banner 自动识别，每行结果的保存协议可单独切换（`network_scan.rs`）。同一面板还提供 ICMP 存活探测，列出响应 echo 请求的主机与往返时延（`icmp_scan.rs`；Windows 走 IP Helper 的 ping API，无需管理员权限）；以及 UDP 扫描，对常见服务端口（DNS / NTP / SNMP / TFTP / mDNS / SSDP）发协议探针，只列出实际应答的端口（`udp_scan.rs`）。TCP 默认端口（22、23、5900、5930）覆盖这几种协议。目标框是可拖动高度的文本域，每行一个或逗号分隔多个目标（`192.168.1.0/24`、`10.0.0.5`、`192.168.1.1-254`）。
 
 ### SSH 隧道
 
