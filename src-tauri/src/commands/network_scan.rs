@@ -146,7 +146,6 @@ fn parse_range(a: &str, b: &str) -> Result<Vec<IpAddr>, String> {
   let start: Ipv4Addr = a
     .parse()
     .map_err(|_| format!("invalid range start: {}", a))?;
-  let end: Ipv4Addr = b.parse().map_err(|_| format!("invalid range end: {}", b))?;
   let oa = start.octets();
   let ob = match b.parse::<u8>() {
     // Shorthand: the end names only the last octet (`192.168.1.10-20`).
