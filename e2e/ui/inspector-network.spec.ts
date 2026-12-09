@@ -157,3 +157,78 @@ test('Add All is dead until the scan found something', async ({ page }) => {
   await expect(panel(page).locator('#netscan-target')).toHaveValue('')
   await expect(page.locator('.scan-error')).toHaveText('Please enter a target to scan')
 })
+
+test('ICMP sweep lists live hosts and drops silent ones', async ({ page }) => {
+  const ALIVE_A = { ip: '10.0.0.31', alive: true, latencyMs: 3 }
+  const ALIVE_B = { ip: '10.0.0.32', alive: true, latencyMs: 98 }
+  const DEAD = { ip: '10.0.0.33', alive: false, latencyMs: null }
+  await boot(page, {
+    icmpScanResults: [ALIVE_A, DEAD, ALIVE_B],
+    icmpScanHold: true,
+  })
+  await scanBtn(page).click()
+  await panel(page).locator('#netscan-target').fill('10.0.0.0/24')
+  await panel(page).locator('#netscan-method').selectOption('icmp')
+
+  // TCP-only controls leave the form rather than sit there doing nothing.
+  await expect(panel(page).locator('#netscan-ports')).toHaveCount(0)
+  await expect(panel(page).locator('#netscan-group')).toHaveCount(0)
+  await expect(panel(page).getByRole('button', { name: 'Add All' })).toHaveCount(0)
+  await expect(page.locator('.scan-empty')).toHaveText(
+    'No live hosts answered. Firewalls may be dropping ICMP.',
+  )
+
+  await panel(page).getByRole('button', { name: 'Start Scan' }).click()
+  // The counter counts probes (silent hosts included); only the list filters.
+  await expect(page.locator('.scan-progress')).toContainText('3/3 probed')
+  await expect(page.locator('.scan-results-title')).toContainText('Live hosts')
+  await expect(page.locator('.scan-item')).toHaveCount(2)
+  await expect(page.locator('.scan-item-addr')).toHaveText(['10.0.0.31', '10.0.0.32'])
+  await expect(page.locator('.scan-results-count')).toHaveText('2')
+  // Live-host rows carry no port, so there is nothing to add as a connection.
+  await expect(page.locator('.scan-add-btn')).toHaveCount(0)
+
+  const calls = (await invokedCalls(page)).filter((c) => c.cmd === 'icmp_scan')
+  expect(calls).toHaveLength(1)
+  expect(calls[0].args.request).toMatchObject({ target: '10.0.0.0/24' })
+
+  await resolvePendingCall(page)
+  await expect(page.locator('.scan-progress')).toHaveCount(0)
+})
+
+test('UDP scan lists the answering ports with their services', async ({ page }) => {
+  const DNS_ROW = { ip: '10.0.0.31', port: 53, open: true, service: 'dns', latencyMs: 4 }
+  const SNMP_ROW = { ip: '10.0.0.31', port: 161, open: true, service: 'snmp', latencyMs: 8 }
+  const SILENT_ROW = { ip: '10.0.0.32', port: 53, open: false, service: 'unknown' }
+  await boot(page, { udpScanResults: [DNS_ROW, SILENT_ROW, SNMP_ROW], udpScanHold: true })
+  await scanBtn(page).click()
+  await panel(page).locator('#netscan-target').fill('10.0.0.31')
+  await panel(page).locator('#netscan-method').selectOption('udp')
+
+  // The ports field switches to the probeable UDP service defaults; the
+  // TCP-only controls (group, Add All) leave the form.
+  await expect(panel(page).locator('#netscan-ports')).toHaveValue('53,123,161,69')
+  await expect(panel(page).locator('#netscan-group')).toHaveCount(0)
+  await expect(panel(page).getByRole('button', { name: 'Add All' })).toHaveCount(0)
+
+  await panel(page).getByRole('button', { name: 'Start Scan' }).click()
+  await expect(page.locator('.scan-progress')).toContainText('3/3 probed')
+  await expect(page.locator('.scan-item')).toHaveCount(2)
+  await expect(page.locator('.scan-item-addr')).toHaveText(['10.0.0.31:53', '10.0.0.31:161'])
+  await expect(page.locator('.scan-service')).toHaveText(['DNS', 'SNMP'])
+  await expect(page.locator('.scan-results-count')).toHaveText('2')
+  // UDP rows are read-only: there is no connection port to save.
+  await expect(page.locator('.scan-add-btn')).toHaveCount(0)
+  await expect(page.locator('.scan-protocol-select')).toHaveCount(0)
+
+  const calls = (await invokedCalls(page)).filter((c) => c.cmd === 'udp_scan')
+  expect(calls).toHaveLength(1)
+  expect(calls[0].args.request).toMatchObject({
+    target: '10.0.0.31',
+    // parsePorts dedupes and sorts before the call goes out.
+    ports: [53, 69, 123, 161],
+  })
+
+  await resolvePendingCall(page)
+  await expect(page.locator('.scan-progress')).toHaveCount(0)
+})

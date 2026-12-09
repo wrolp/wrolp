@@ -50,6 +50,7 @@ walkdir = "2"
 # the graph and the WebView2 event handlers stop satisfying either.
 windows = { version = "0.62", features = [
   "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
   "Win32_System_DataExchange",
   "Win32_System_Memory",
   "Win32_System_Ole",

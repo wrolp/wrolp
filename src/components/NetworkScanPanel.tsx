@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { v4 as uuidv4 } from 'uuid'
-import type { ConnectionConfig, ScanResult } from '../types'
-import { scanNetwork, saveConnection } from '../commands'
+import type { ConnectionConfig, IcmpScanResult, ScanResult } from '../types'
+import { icmpScan, scanNetwork, saveConnection, udpScan } from '../commands'
 import { useI18n } from '../i18n'
 import { Icon } from './Icon'
 
@@ -13,6 +13,7 @@ interface NetworkScanPanelProps {
   onSaved: () => void
 }
 
+type ScanMethod = 'tcp' | 'udp' | 'icmp'
 const resultKey = (r: ScanResult) => `${r.ip}:${r.port}`
 
 /** Merge `incoming` into `prev`, replacing rows with the same `ip:port`. */
@@ -20,6 +21,14 @@ function upsertResults(prev: ScanResult[], incoming: ScanResult[]): ScanResult[]
   if (incoming.length === 0) return prev
   const map = new Map(prev.map((r) => [resultKey(r), r]))
   for (const r of incoming) map.set(resultKey(r), r)
+  return Array.from(map.values())
+}
+
+/** Merge ICMP rows, replacing rows with the same `ip`. */
+function upsertIcmpResults(prev: IcmpScanResult[], incoming: IcmpScanResult[]): IcmpScanResult[] {
+  if (incoming.length === 0) return prev
+  const map = new Map(prev.map((r) => [r.ip, r]))
+  for (const r of incoming) map.set(r.ip, r)
   return Array.from(map.values())
 }
 
@@ -34,9 +43,14 @@ function parsePorts(text: string): number[] {
 /** Subnet scan, living in the inspector's Network tab.
  *
  * It used to be a modal, which is why the whole point of this one is that the
- * terminal keeps working underneath it: `scan_network` runs for as long as the
- * CIDR does, and its progress arrives as `scan-start` / `scan-progress` events
- * the panel listens for while the user carries on with the shell. */
+ * terminal keeps working underneath it: the scan runs for as long as the CIDR
+ * does, and its progress arrives as `scan-start` / `scan-progress` events the
+ * panel listens for while the user carries on with the shell.
+ *
+ * Three methods share the panel: a TCP port scan (finds services, offers
+ * adding them as connections), a UDP port scan (finds services that answer a
+ * protocol-shaped probe; UDP offers no port to connect on, so those rows are
+ * read-only) and an ICMP ping sweep (finds live hosts, also read-only). */
 export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
   existingGroups = [],
   onSaved,
@@ -44,6 +58,9 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
   const { t } = useI18n()
   const [target, setTarget] = useState('')
   const [portsText, setPortsText] = useState('22')
+  const [method, setMethod] = useState<ScanMethod>('tcp')
+  // Kept apart from the TCP ports so switching methods does not overwrite the
+  const [udpPortsText, setUdpPortsText] = useState('53,123,161,69')
   const [group, setGroup] = useState('')
   const [groupMode, setGroupMode] = useState<'select' | 'new'>('select')
   const [timeoutMs, setTimeoutMs] = useState('600')
@@ -81,6 +98,34 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
           setDone((d) => d + batch.length)
         }),
       )
+      unlisteners.push(
+        await listen<{ total: number }>('icmp-scan-start', (e) => {
+          if (mounted && activeRef.current) setTotal(e.payload.total)
+        }),
+      )
+      unlisteners.push(
+        await listen<IcmpScanResult[]>('icmp-scan-progress', (e) => {
+          if (!mounted || !activeRef.current) return
+          const batch = e.payload
+          if (batch.length === 0) return
+          setIcmpResults((prev) => upsertIcmpResults(prev, batch))
+          setDone((d) => d + batch.length)
+        }),
+      )
+      unlisteners.push(
+        await listen<{ total: number }>('udp-scan-start', (e) => {
+          if (mounted && activeRef.current) setTotal(e.payload.total)
+        }),
+      )
+      unlisteners.push(
+        await listen<ScanResult[]>('udp-scan-progress', (e) => {
+          if (!mounted || !activeRef.current) return
+          const batch = e.payload
+          if (batch.length === 0) return
+          setUdpResults((prev) => upsertResults(prev, batch))
+          setDone((d) => d + batch.length)
+        }),
+      )
     }
     void setup()
     return () => {
@@ -90,6 +135,34 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
   }, [])
 
   const openResults = useMemo(() => results.filter((r) => r.open), [results])
+  const udpOpen = useMemo(() => udpResults.filter((r) => r.open), [udpResults])
+  const aliveHosts = useMemo(() => icmpResults.filter((r) => r.alive), [icmpResults])
+
+  /** Badge text for a result row's identified service. */
+  const serviceLabel = (service: ScanResult['service']) => {
+    switch (service) {
+      case 'ssh':
+        return t('serviceSsh')
+      case 'telnet':
+        return t('serviceTelnet')
+      case 'vnc':
+        return t('serviceVnc')
+      case 'dns':
+        return t('serviceDns')
+      case 'ntp':
+        return t('serviceNtp')
+      case 'snmp':
+        return t('serviceSnmp')
+      case 'tftp':
+        return t('serviceTftp')
+      case 'mdns':
+        return t('serviceMdns')
+      case 'ssdp':
+        return t('serviceSsdp')
+      default:
+        return t('serviceUnknown')
+    }
+  }
 
   const handleScan = async () => {
     if (scanning) return
@@ -98,8 +171,8 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
       setError(t('scanTargetRequired'))
       return
     }
-    const ports = parsePorts(portsText)
-    if (ports.length === 0) {
+    const ports = parsePorts(method === 'udp' ? udpPortsText : portsText)
+    if (method !== 'icmp' && ports.length === 0) {
       setError(t('scanPortsInvalid'))
       return
     }
@@ -111,16 +184,39 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
     activeRef.current = true
     setScanning(true)
     try {
-      const all = await scanNetwork({
-        target: trimmed,
-        ports,
-        timeoutMs: Number(timeoutMs) || 600,
-        concurrency: Number(concurrency) || 200,
-      })
-      if (!activeRef.current) return // a newer scan took over
-      setResults((prev) => upsertResults(prev, all))
-      setDone(all.length)
-      setTotal((prev) => prev || all.length)
+      if (method === 'icmp') {
+        const all = await icmpScan({
+          target: trimmed,
+          timeoutMs: Number(timeoutMs) || 600,
+          concurrency: Number(concurrency) || 200,
+        })
+        if (!activeRef.current) return // a newer scan took over
+        setIcmpResults((prev) => upsertIcmpResults(prev, all))
+        setDone(all.length)
+        setTotal((prev) => prev || all.length)
+      } else if (method === 'udp') {
+        const all = await udpScan({
+          target: trimmed,
+          ports,
+          timeoutMs: Number(timeoutMs) || 1000,
+          concurrency: Number(concurrency) || 200,
+        })
+        if (!activeRef.current) return // a newer scan took over
+        setUdpResults((prev) => upsertResults(prev, all))
+        setDone(all.length)
+        setTotal((prev) => prev || all.length)
+      } else {
+        const all = await scanNetwork({
+          target: trimmed,
+          ports,
+          timeoutMs: Number(timeoutMs) || 600,
+          concurrency: Number(concurrency) || 200,
+        })
+        if (!activeRef.current) return // a newer scan took over
+        setResults((prev) => upsertResults(prev, all))
+        setDone(all.length)
+        setTotal((prev) => prev || all.length)
+      }
     } catch (e) {
       if (activeRef.current) setError(t('scanErrorPrefix', { err: String(e) }))
     } finally {
@@ -181,6 +277,37 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
   return (
     <div className="netscan-panel">
       <div className="netscan-form">
+        <div className="netscan-form-row">
+          <div className="form-group">
+            <label htmlFor="netscan-method">{t('scanMethod')}</label>
+            <select
+              id="netscan-method"
+              value={method}
+              disabled={scanning}
+              onChange={(e) => setMethod(e.target.value as ScanMethod)}
+            >
+              <option value="tcp">{t('scanMethodTcp')}</option>
+              <option value="udp">{t('scanMethodUdp')}</option>
+              <option value="icmp">{t('scanMethodIcmp')}</option>
+            </select>
+          </div>
+          {method !== 'icmp' && (
+            <div className="form-group">
+              <label htmlFor="netscan-ports">{t('scanPorts')}</label>
+              <input
+                id="netscan-ports"
+                value={method === 'udp' ? udpPortsText : portsText}
+                onChange={(e) =>
+                  method === 'udp' ? setUdpPortsText(e.target.value) : setPortsText(e.target.value)
+                }
+                placeholder={t('scanPortsPlaceholder')}
+                spellCheck={false}
+                autoComplete="off"
+              />
+            </div>
+          )}
+        </div>
+
         <div className="form-group">
           <label htmlFor="netscan-target">{t('scanTarget')}</label>
           <input
@@ -194,48 +321,39 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
           />
         </div>
 
-        <div className="netscan-form-row">
-          <div className="form-group">
-            <label htmlFor="netscan-ports">{t('scanPorts')}</label>
-            <input
-              id="netscan-ports"
-              value={portsText}
-              onChange={(e) => setPortsText(e.target.value)}
-              placeholder={t('scanPortsPlaceholder')}
-              spellCheck={false}
-              autoComplete="off"
-            />
+        {method === 'tcp' && (
+          <div className="netscan-form-row">
+            <div className="form-group">
+              <label htmlFor="netscan-group">{t('scanGroupOptional')}</label>
+              <select
+                id="netscan-group"
+                value={groupMode === 'new' ? '__new__' : group}
+                onChange={(e) => {
+                  const v = e.target.value
+                  if (v === '__new__') {
+                    setGroupMode('new')
+                    // A new group starts empty: keeping the previously selected
+                    // name would silently re-create the group being left.
+                    setGroup('')
+                  } else {
+                    setGroupMode('select')
+                    setGroup(v)
+                  }
+                }}
+              >
+                <option value="">{t('noGroup')}</option>
+                {existingGroups.map((g) => (
+                  <option key={g} value={g}>
+                    {g}
+                  </option>
+                ))}
+                <option value="__new__">{t('newGroup')}</option>
+              </select>
+            </div>
           </div>
-          <div className="form-group">
-            <label htmlFor="netscan-group">{t('scanGroupOptional')}</label>
-            <select
-              id="netscan-group"
-              value={groupMode === 'new' ? '__new__' : group}
-              onChange={(e) => {
-                const v = e.target.value
-                if (v === '__new__') {
-                  setGroupMode('new')
-                  // A new group starts empty: keeping the previously selected
-                  // name would silently re-create the group being left.
-                  setGroup('')
-                } else {
-                  setGroupMode('select')
-                  setGroup(v)
-                }
-              }}
-            >
-              <option value="">{t('noGroup')}</option>
-              {existingGroups.map((g) => (
-                <option key={g} value={g}>
-                  {g}
-                </option>
-              ))}
-              <option value="__new__">{t('newGroup')}</option>
-            </select>
-          </div>
-        </div>
+        )}
 
-        {groupMode === 'new' && (
+        {method === 'tcp' && groupMode === 'new' && (
           <div className="form-group">
             <label htmlFor="netscan-newgroup">{t('newGroup')}</label>
             <input
@@ -280,13 +398,15 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
           <button className="btn-primary" disabled={scanning} onClick={() => void handleScan()}>
             {scanning ? t('scanning') : t('scanStart')}
           </button>
-          <button
-            className="btn-secondary"
-            disabled={scanning || openResults.length === 0}
-            onClick={() => void handleAddAll()}
-          >
-            {t('scanAddAll')}
-          </button>
+          {method === 'tcp' && (
+            <button
+              className="btn-secondary"
+              disabled={scanning || openResults.length === 0}
+              onClick={() => void handleAddAll()}
+            >
+              {t('scanAddAll')}
+            </button>
+          )}
           <button
             type="button"
             className="scan-advanced-toggle"
@@ -297,6 +417,8 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
           </button>
         </div>
         <div className="scan-hint">{t('scanHint')}</div>
+        {method === 'icmp' && <div className="scan-hint">{t('scanIcmpHint')}</div>}
+        {method === 'udp' && <div className="scan-hint">{t('scanUdpHint')}</div>}
       </div>
 
       {error && <div className="scan-error">{error}</div>}
@@ -313,12 +435,70 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
 
       <div className="scan-results">
         <div className="scan-results-title">
-          {t('scanResults')}
-          {openResults.length > 0 && (
-            <span className="scan-results-count">{openResults.length}</span>
+          {method === 'icmp' ? t('scanLiveHosts') : t('scanResults')}
+          {(method === 'icmp'
+            ? aliveHosts.length
+            : method === 'udp'
+              ? udpOpen.length
+              : openResults.length) > 0 && (
+            <span className="scan-results-count">
+              {method === 'icmp'
+                ? aliveHosts.length
+                : method === 'udp'
+                  ? udpOpen.length
+                  : openResults.length}
+            </span>
           )}
         </div>
-        {openResults.length === 0 ? (
+        {method === 'icmp' ? (
+          aliveHosts.length === 0 ? (
+            <div className="scan-empty">{t('scanEmptyIcmp')}</div>
+          ) : (
+            <ul className="scan-list">
+              {aliveHosts.map((r) => (
+                <li key={r.ip} className="scan-item">
+                  <div className="scan-item-head">
+                    <span className="scan-dot" aria-hidden="true" />
+                    <span className="scan-item-addr">{r.ip}</span>
+                    <span className="scan-item-rtt">
+                      {r.latencyMs != null ? `${r.latencyMs}ms` : '—'}
+                    </span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )
+        ) : method === 'udp' ? (
+          udpOpen.length === 0 ? (
+            <div className="scan-empty">{t('scanEmptyUdp')}</div>
+          ) : (
+            // Read-only rows, like the sweep: a UDP service has no port to
+            // save as a connection (the app connects over SSH/Telnet only).
+            <ul className="scan-list">
+              {udpOpen.map((r) => (
+                <li key={resultKey(r)} className="scan-item">
+                  <div className="scan-item-head">
+                    <span className="scan-dot" aria-hidden="true" />
+                    <span className="scan-item-addr">
+                      {r.ip}:{r.port}
+                    </span>
+                    <span className={`scan-service service-${r.service}`}>
+                      {serviceLabel(r.service)}
+                    </span>
+                    <span className="scan-item-rtt">
+                      {r.latencyMs != null ? `${r.latencyMs}ms` : '—'}
+                    </span>
+                  </div>
+                  {r.banner && (
+                    <div className="scan-banner" title={r.banner}>
+                      {r.banner}
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )
+        ) : openResults.length === 0 ? (
           <div className="scan-empty">{t('scanEmpty')}</div>
         ) : (
           // A list, not the modal's seven-column table: at the column's default
@@ -337,11 +517,7 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
                       {r.ip}:{r.port}
                     </span>
                     <span className={`scan-service service-${r.service}`}>
-                      {r.service === 'ssh'
-                        ? t('serviceSsh')
-                        : r.service === 'telnet'
-                          ? t('serviceTelnet')
-                          : t('serviceUnknown')}
+                      {serviceLabel(r.service)}
                     </span>
                     <span className="scan-item-rtt">
                       {r.latencyMs !== undefined ? `${r.latencyMs}ms` : '—'}

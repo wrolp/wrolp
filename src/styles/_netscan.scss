@@ -308,6 +308,18 @@
     background: $bg-input;
     color: $text-secondary;
   }
+
+  // UDP scan services: identified, but as a family they are neutral — the hue
+  // stays reserved for the connection-capable protocols above.
+  &.service-dns,
+  &.service-ntp,
+  &.service-snmp,
+  &.service-tftp,
+  &.service-mdns,
+  &.service-ssdp {
+    background: $bg-input;
+    color: $text-secondary;
+  }
 }
 
 .scan-add-btn {

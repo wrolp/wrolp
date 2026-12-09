@@ -60,6 +60,7 @@ import type {
   RescanResult,
   CastExportResult,
   ScanResult,
+  IcmpScanResult,
   FtpServerArgs,
   HttpServerArgs,
   HttpGenCertResult,
@@ -173,6 +174,43 @@ export async function scanNetwork(args: {
   if (args.timeoutMs !== undefined) request.timeoutMs = args.timeoutMs
   if (args.concurrency !== undefined) request.concurrency = args.concurrency
   return await invoke<ScanResult[]>('scan_network', { request })
+}
+
+/**
+ * UDP port scan: which of the target's ports answer a protocol-shaped probe
+ * (DNS / NTP / SNMP / TFTP / mDNS / SSDP, or a plain newline for echo-style
+ * services). The target takes one spec per line or comma-separated. Results
+ * are also streamed as `udp-scan-start` / batched `udp-scan-progress` Tauri
+ * events while the scan runs; this promise resolves with the full list.
+ */
+export async function udpScan(args: {
+  target: string
+  ports?: number[]
+  timeoutMs?: number
+  concurrency?: number
+}): Promise<ScanResult[]> {
+  const request: Record<string, unknown> = { target: args.target }
+  if (args.ports && args.ports.length > 0) request.ports = args.ports
+  if (args.timeoutMs !== undefined) request.timeoutMs = args.timeoutMs
+  if (args.concurrency !== undefined) request.concurrency = args.concurrency
+  return await invoke<ScanResult[]>('udp_scan', { request })
+}
+
+/**
+ * ICMP ping sweep of a target (IPv4; one spec per line or comma-separated —
+ * CIDR / single IP / last-octet range): which hosts answer an echo request.
+ * Results are also streamed as `icmp-scan-start` / batched `icmp-scan-progress`
+ * Tauri events while the sweep runs; this promise resolves with the full list.
+ */
+export async function icmpScan(args: {
+  target: string
+  timeoutMs?: number
+  concurrency?: number
+}): Promise<IcmpScanResult[]> {
+  const request: Record<string, unknown> = { target: args.target }
+  if (args.timeoutMs !== undefined) request.timeoutMs = args.timeoutMs
+  if (args.concurrency !== undefined) request.concurrency = args.concurrency
+  return await invoke<IcmpScanResult[]>('icmp_scan', { request })
 }
 
 export async function deleteConnection(id: string): Promise<boolean> {

@@ -237,6 +237,23 @@ export interface TauriMockOptions {
    */
   scanResults?: unknown[]
   /**
+   * Rows `icmp_scan` resolves with; streamed like `scanResults`, but through
+   * the sweep's own `icmp-scan-start` / `icmp-scan-progress` events.
+   */
+  icmpScanResults?: unknown[]
+  /**
+   * Keep `icmp_scan` pending until `resolvePendingCall()` is called, mirroring
+   * `scanHold` for the ping sweep.
+   */
+  icmpScanHold?: boolean
+  /**
+   * Rows `udp_scan` resolves with; streamed through `udp-scan-start` /
+   * `udp-scan-progress`.
+   */
+  udpScanResults?: unknown[]
+  /** Keep `udp_scan` pending until `resolvePendingCall()` is called. */
+  udpScanHold?: boolean
+  /**
    * Report the backend's "no echo" verdict in the SPICE frame header, so a test
    * can see the canvas badge without a guest that stops repainting.
    */
@@ -691,6 +708,24 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
             emit('scan-start', { total: rows.length })
             for (const row of rows) emit('scan-progress', [row])
             if (!opts.scanHold) return rows
+            return new Promise<Record<string, unknown>[]>((resolve) => {
+              finishPendingCall = () => resolve(rows)
+            })
+          }
+          case 'icmp_scan': {
+            const rows = (opts.icmpScanResults ?? []) as Array<Record<string, unknown>>
+            emit('icmp-scan-start', { total: rows.length })
+            for (const row of rows) emit('icmp-scan-progress', [row])
+            if (!opts.icmpScanHold) return rows
+            return new Promise<Record<string, unknown>[]>((resolve) => {
+              finishPendingCall = () => resolve(rows)
+            })
+          }
+          case 'udp_scan': {
+            const rows = (opts.udpScanResults ?? []) as Array<Record<string, unknown>>
+            emit('udp-scan-start', { total: rows.length })
+            for (const row of rows) emit('udp-scan-progress', [row])
+            if (!opts.udpScanHold) return rows
             return new Promise<Record<string, unknown>[]>((resolve) => {
               finishPendingCall = () => resolve(rows)
             })

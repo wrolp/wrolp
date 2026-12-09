@@ -171,11 +171,22 @@ export interface ScanResult {
   port: number
   /** Whether a TCP connection could be established. */
   open: boolean
-  /** Service identified from the first bytes: "ssh" | "telnet" | "unknown". */
-  service: 'ssh' | 'telnet' | 'unknown'
+  /** Service identified from the first bytes: "ssh" | "telnet" | "vnc" (TCP
+   * scan) or "dns" | "ntp" | "snmp" | "tftp" | "mdns" | "ssdp" (UDP scan),
+   * else "unknown". */
+  service: 'ssh' | 'telnet' | 'vnc' | 'dns' | 'ntp' | 'snmp' | 'tftp' | 'mdns' | 'ssdp' | 'unknown'
   /** First line of the service banner (e.g. "SSH-2.0-OpenSSH_9.6"). */
   banner?: string
   /** Time to establish the TCP connection, in milliseconds. */
+  latencyMs?: number
+}
+
+/** One probed host returned by `icmpScan`. */
+export interface IcmpScanResult {
+  ip: string
+  /** Whether an echo reply came back within the per-probe timeout. */
+  alive: boolean
+  /** Echo round-trip time in milliseconds, when the platform reported one. */
   latencyMs?: number
 }
 

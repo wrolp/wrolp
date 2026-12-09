@@ -3,7 +3,8 @@
 //!
 //! Design notes (see `task/plans/NETWORK-SCAN-PLAN.md`):
 //! - Plain TCP `connect` only — no raw sockets / ICMP / ARP, so it runs without
-//!   admin rights on Windows / Linux / macOS.
+//!   admin rights on Windows / Linux / macOS. (ICMP host discovery lives in
+//!   `icmp_scan`, which uses the Windows IP Helper ping API — also admin-free.)
 //! - Explicitly triggered by the user; never scans automatically.
 //! - Read-only: only captures the SSH banner / Telnet preamble, never attempts a
 //!   login or collects credentials.
@@ -51,7 +52,7 @@ pub struct ScanRequest {
 
 /// Absolute cap on probes per scan, so a typo like `0.0.0.0/0` cannot start a
 /// multi-million-connection scan.
-const MAX_PROBES: usize = 65_536;
+pub(crate) const MAX_PROBES: usize = 65_536;
 
 /// Expand a target spec into the concrete list of IPs to probe.
 ///
@@ -205,7 +206,7 @@ fn classify(bytes: &[u8]) -> (String, Option<String>) {
 }
 
 /// First line of the banner, printable chars only, capped in length.
-fn sanitize_banner(bytes: &[u8]) -> String {
+pub(crate) fn sanitize_banner(bytes: &[u8]) -> String {
   let text = String::from_utf8_lossy(bytes);
   let first_line = text.lines().next().unwrap_or("");
   let cleaned: String = first_line
@@ -217,6 +218,51 @@ fn sanitize_banner(bytes: &[u8]) -> String {
     return String::new();
   }
   trimmed.chars().take(120).collect()
+}
+
+/// Forward probe results to the WebView in batches, one `event` per ~100 ms.
+///
+/// Emitting one event per probe queued tens of thousands of `PostMessage`
+/// calls for large scans (a /24 × 20 ports is 5120 probes) and exhausted the
+/// Windows message-queue quota (0x80070718); once full, EVERY later eval fails
+/// — the whole UI stops receiving events. Batches also keep the row order
+/// irrelevant: callers merge by key rather than appending positionally.
+pub(crate) fn spawn_batch_pump<T>(
+  app: tauri::AppHandle,
+  event: &'static str,
+  mut rx: tokio::sync::mpsc::UnboundedReceiver<T>,
+) -> tokio::task::JoinHandle<()>
+where
+  T: serde::Serialize + Clone + Send + 'static,
+{
+  tokio::spawn(async move {
+    let mut batch: Vec<T> = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+      tokio::select! {
+        item = rx.recv() => match item {
+          Some(r) => {
+            batch.push(r);
+            if batch.len() >= 200 {
+              let _ = app.emit(event, std::mem::take(&mut batch));
+            }
+          }
+          None => {
+            if !batch.is_empty() {
+              let _ = app.emit(event, std::mem::take(&mut batch));
+            }
+            break;
+          }
+        },
+        _ = tick.tick() => {
+          if !batch.is_empty() {
+            let _ = app.emit(event, std::mem::take(&mut batch));
+          }
+        }
+      }
+    }
+  })
 }
 
 /// Probe the target's ports for open services.
@@ -250,41 +296,10 @@ pub async fn scan_network(
 
   let _ = app.emit("scan-start", serde_json::json!({ "total": total }));
 
-  // Results go through a channel and are flushed to the WebView in batches.
-  // Emitting one `scan-progress` per probe queued tens of thousands of
-  // `PostMessage` calls for large scans (a /24 × 20 ports is 5120 probes) and
-  // exhausted the Windows message-queue quota (0x80070718); once full, EVERY
-  // later eval fails — the whole UI stops receiving events.
-  let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel::<ScanResult>();
-  let pump_app = app.clone();
-  let pump = tokio::spawn(async move {
-    let mut batch: Vec<ScanResult> = Vec::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-      tokio::select! {
-        item = result_rx.recv() => match item {
-          Some(r) => {
-            batch.push(r);
-            if batch.len() >= 200 {
-              let _ = pump_app.emit("scan-progress", std::mem::take(&mut batch));
-            }
-          }
-          None => {
-            if !batch.is_empty() {
-              let _ = pump_app.emit("scan-progress", std::mem::take(&mut batch));
-            }
-            break;
-          }
-        },
-        _ = tick.tick() => {
-          if !batch.is_empty() {
-            let _ = pump_app.emit("scan-progress", std::mem::take(&mut batch));
-          }
-        }
-      }
-    }
-  });
+  // Results go through a channel and are flushed to the WebView in batches;
+  // see `spawn_batch_pump` for why not one event per probe.
+  let (result_tx, result_rx) = tokio::sync::mpsc::unbounded_channel::<ScanResult>();
+  let pump = spawn_batch_pump(app.clone(), "scan-progress", result_rx);
 
   let sem = Arc::new(Semaphore::new(concurrency));
   let mut tasks = Vec::with_capacity(total);
