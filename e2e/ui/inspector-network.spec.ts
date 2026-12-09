@@ -146,6 +146,65 @@ test('adding a result saves a connection that matches the probe', async ({ page 
   expect(telnet).toMatchObject({ host: '10.0.0.22', port: 23, username: '', kind: 'telnet' })
 })
 
+test('the saved protocol can be corrected per row before adding', async ({ page }) => {
+  const UNKNOWN_ROW = { ip: '10.0.0.24', port: 830, open: true, service: 'unknown', latencyMs: 5 }
+  const VNC_ROW = {
+    ip: '10.0.0.25',
+    port: 5900,
+    open: true,
+    service: 'vnc',
+    banner: 'RFB 003.008',
+    latencyMs: 3,
+  }
+  await boot(page, { scanResults: [UNKNOWN_ROW, TELNET_ROW, VNC_ROW] })
+  await scanBtn(page).click()
+  await panel(page).locator('#netscan-target').fill('10.0.0.24')
+  await panel(page).getByRole('button', { name: 'Start Scan' }).click()
+
+  // Unknown banners preselect SSH (the historical default), an RFB banner
+  // preselects VNC, and detected telnet rows keep their own protocol. The
+  // select covers every connection kind the app can save.
+  const unknownRow = page.locator('.scan-item').first()
+  await expect(unknownRow.locator('.scan-protocol-select')).toHaveValue('ssh')
+  await expect(page.locator('.scan-item').nth(1).locator('.scan-protocol-select')).toHaveValue(
+    'telnet',
+  )
+  await expect(page.locator('.scan-item').nth(2).locator('.scan-protocol-select')).toHaveValue(
+    'vnc',
+  )
+  await expect(page.locator('.scan-service')).toHaveText(['Unknown', 'Telnet', 'VNC'])
+  await unknownRow.locator('.scan-protocol-select').selectOption('spice')
+
+  await panel(page).getByRole('button', { name: 'Add All' }).click()
+  const saved = (await invokedCalls(page))
+    .filter((c) => c.cmd === 'save_connection')
+    .map((c) => c.args.config as Record<string, unknown>)
+  expect(saved).toHaveLength(3)
+  expect(saved[0]).toMatchObject({ host: '10.0.0.24', port: 830, kind: 'spice', username: '' })
+  expect(saved[1]).toMatchObject({ host: '10.0.0.22', port: 23, kind: 'telnet', username: '' })
+  expect(saved[2]).toMatchObject({ host: '10.0.0.25', port: 5900, kind: 'vnc', username: '' })
+})
+
+test('the target field is a textarea that takes one target per line', async ({ page }) => {
+  await boot(page, { scanResults: [] })
+  await scanBtn(page).click()
+  const target = panel(page).locator('textarea#netscan-target')
+  await expect(target).toHaveCount(1)
+  // The default port list covers the protocols a result can be saved as.
+  await expect(panel(page).locator('#netscan-ports')).toHaveValue('22,23,5900,5930')
+
+  await target.fill('10.0.0.0/30\n192.168.1.1-254')
+  await panel(page).getByRole('button', { name: 'Start Scan' }).click()
+
+  // The raw multi-line spec goes to the backend, which expands and dedupes it.
+  const calls = (await invokedCalls(page)).filter((c) => c.cmd === 'scan_network')
+  expect(calls).toHaveLength(1)
+  expect(calls[0].args.request).toMatchObject({
+    target: '10.0.0.0/30\n192.168.1.1-254',
+    ports: [22, 23, 5900, 5930],
+  })
+})
+
 test('Add All is dead until the scan found something', async ({ page }) => {
   await boot(page, { scanResults: [] })
   await scanBtn(page).click()

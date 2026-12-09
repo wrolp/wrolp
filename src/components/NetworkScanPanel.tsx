@@ -329,14 +329,16 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
 
         <div className="form-group">
           <label htmlFor="netscan-target">{t('scanTarget')}</label>
-          <input
+          {/* A textarea, not an input: one target per line, and the drag
+              handle lets a multi-line list grow without pushing the form. */}
+          <textarea
             id="netscan-target"
             value={target}
             onChange={(e) => setTarget(e.target.value)}
             placeholder={t('scanTargetPlaceholder')}
             spellCheck={false}
             autoComplete="off"
-            onKeyDown={(e) => e.key === 'Enter' && void handleScan()}
+            rows={2}
           />
         </div>
 

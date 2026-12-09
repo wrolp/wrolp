@@ -30,6 +30,13 @@
     flex: 1 1 120px;
   }
 
+  // ...but the 120px basis is a *row* item's width. On the column's direct
+  // children it became a height, leaving a dead gap under the target field —
+  // stacked fields size to their content instead.
+  > .form-group {
+    flex: 0 0 auto;
+  }
+
   .form-group label {
     font-size: var(--fs-xs);
     margin-bottom: 2px;
@@ -38,9 +45,18 @@
   // `.form-group input` is sized for a dialog; the column wants the same
   // controls, smaller. The select keeps room on the right for the chevron drawn
   // by the global `select` rule.
-  .form-group input {
+  .form-group input,
+  .form-group textarea {
     padding: 4px 6px;
     font-size: var(--fs-sm);
+  }
+
+  // Target list: one spec per line. Vertical resize only — a horizontal drag
+  // would just desync it from the fields below.
+  .form-group textarea {
+    min-height: 52px;
+    max-height: 200px;
+    line-height: 1.45;
   }
 
   .form-group select {
