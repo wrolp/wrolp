@@ -264,7 +264,25 @@
 
 .scan-item-foot {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
+  gap: var(--sp-1);
+}
+
+// The protocol the Add button will save (`ConnectionConfig.kind`). Compact so
+// the footer keeps one line inside the inspector column; the global `select`
+// rule's chevron needs the right padding left in place.
+.scan-protocol-select {
+  padding: 1px 22px 1px 8px;
+  background-color: $bg-input;
+  border-radius: var(--r-1);
+  font-size: var(--fs-xs);
+  color: $text-primary;
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
 }
 
 .scan-dot {
@@ -295,6 +313,12 @@
   font-weight: 600;
 
   &.service-ssh {
+    background: rgba($accent, 0.18);
+    color: var(--accent-soft-40);
+  }
+
+  // VNC is connection-capable like SSH, so it shares the accent tint.
+  &.service-vnc {
     background: rgba($accent, 0.18);
     color: var(--accent-soft-40);
   }

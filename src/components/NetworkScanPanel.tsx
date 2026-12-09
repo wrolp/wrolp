@@ -14,6 +14,9 @@ interface NetworkScanPanelProps {
 }
 
 type ScanMethod = 'tcp' | 'udp' | 'icmp'
+/** Protocol saved with an added connection (`ConnectionConfig.kind`). */
+type ScanProtocol = 'ssh' | 'telnet' | 'vnc' | 'spice'
+
 const resultKey = (r: ScanResult) => `${r.ip}:${r.port}`
 
 /** Merge `incoming` into `prev`, replacing rows with the same `ip:port`. */
@@ -60,6 +63,7 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
   const [portsText, setPortsText] = useState('22')
   const [method, setMethod] = useState<ScanMethod>('tcp')
   // Kept apart from the TCP ports so switching methods does not overwrite the
+  // user's list; the defaults target the probeable UDP services.
   const [udpPortsText, setUdpPortsText] = useState('53,123,161,69')
   const [group, setGroup] = useState('')
   const [groupMode, setGroupMode] = useState<'select' | 'new'>('select')
@@ -70,9 +74,15 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
   const [scanning, setScanning] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [results, setResults] = useState<ScanResult[]>([])
+  const [udpResults, setUdpResults] = useState<ScanResult[]>([])
+  const [icmpResults, setIcmpResults] = useState<IcmpScanResult[]>([])
   const [total, setTotal] = useState(0)
   const [done, setDone] = useState(0)
   const [added, setAdded] = useState<Set<string>>(new Set())
+  // Per-row protocol overrides for the add action, keyed by `ip:port`. A row
+  // starts on the protocol its banner implied — SSH for unknown services, as
+  // before — and the value picked here is what gets saved as `kind`.
+  const [protocols, setProtocols] = useState<Record<string, ScanProtocol>>({})
 
   // Lets the event listeners know whether a scan is active (events arriving
   // after a scan was closed/reset are ignored).
@@ -178,7 +188,10 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
     }
     setError(null)
     setResults([])
+    setUdpResults([])
+    setIcmpResults([])
     setAdded(new Set())
+    setProtocols({})
     setTotal(0)
     setDone(0)
     activeRef.current = true
@@ -225,25 +238,29 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
     }
   }
 
+  /** Protocol the Add action will save for this row: the user's pick, or the
+   * banner-implied default. */
+  const protocolOf = (r: ScanResult): ScanProtocol =>
+    protocols[resultKey(r)] ??
+    (r.service === 'telnet' ? 'telnet' : r.service === 'vnc' ? 'vnc' : 'ssh')
+
   const buildConfig = useCallback(
-    (r: ScanResult): ConnectionConfig => {
-      const isTelnet = r.service === 'telnet'
-      return {
-        id: uuidv4(),
-        name: `${r.ip}:${r.port}`,
-        host: r.ip,
-        port: r.port,
-        username: isTelnet ? '' : 'root',
-        kind: isTelnet ? 'telnet' : 'ssh',
-        group: group.trim() || undefined,
-      }
-    },
+    (r: ScanResult, kind: ScanProtocol): ConnectionConfig => ({
+      id: uuidv4(),
+      name: `${r.ip}:${r.port}`,
+      host: r.ip,
+      port: r.port,
+      // Only SSH has a sensible default login to guess.
+      username: kind === 'ssh' ? 'root' : '',
+      kind,
+      group: group.trim() || undefined,
+    }),
     [group],
   )
 
   const handleAdd = async (r: ScanResult) => {
     try {
-      await saveConnection(buildConfig(r))
+      await saveConnection(buildConfig(r, protocolOf(r)))
       setAdded((prev) => new Set(prev).add(resultKey(r)))
       onSaved()
     } catch (e) {
@@ -257,7 +274,7 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
     let failed = false
     for (const r of targets) {
       try {
-        await saveConnection(buildConfig(r))
+        await saveConnection(buildConfig(r, protocolOf(r)))
       } catch (e) {
         console.error('Failed to save connection:', e)
         failed = true
@@ -529,6 +546,24 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
                     </div>
                   )}
                   <div className="scan-item-foot">
+                    <select
+                      className="scan-protocol-select"
+                      aria-label={t('scanSaveProtocol')}
+                      title={t('scanSaveProtocol')}
+                      value={protocolOf(r)}
+                      disabled={isAdded}
+                      onChange={(e) =>
+                        setProtocols((prev) => ({
+                          ...prev,
+                          [key]: e.target.value as ScanProtocol,
+                        }))
+                      }
+                    >
+                      <option value="ssh">SSH</option>
+                      <option value="telnet">Telnet</option>
+                      <option value="vnc">VNC</option>
+                      <option value="spice">SPICE</option>
+                    </select>
                     {isAdded ? (
                       <span className="scan-added">
                         <Icon name="check" size={11} /> {t('scanAdded')}

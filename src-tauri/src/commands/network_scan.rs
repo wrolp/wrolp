@@ -25,7 +25,8 @@ pub struct ScanResult {
   pub port: u16,
   /// Whether a TCP connection could be established.
   pub open: bool,
-  /// Service identified from the first bytes: "ssh", "telnet" or "unknown".
+  /// Service identified from the first bytes: "ssh", "telnet", "vnc" or
+  /// "unknown".
   pub service: String,
   /// First line of the service banner (e.g. "SSH-2.0-OpenSSH_9.6").
   pub banner: Option<String>,
@@ -178,6 +179,10 @@ fn classify(bytes: &[u8]) -> (String, Option<String>) {
   // SSH: the RFC 4253 protocol identification line starts with "SSH-".
   if bytes.starts_with(b"SSH-") {
     return ("ssh".to_string(), Some(sanitize_banner(bytes)));
+  }
+  // VNC: the RFB server opens with its protocol version line ("RFB 003.008").
+  if bytes.starts_with(b"RFB ") {
+    return ("vnc".to_string(), Some(sanitize_banner(bytes)));
   }
   // Telnet: RFC 854 servers begin with an IAC (0xFF) negotiation preamble, and
   // the login prompt text that follows is another common tell.
@@ -389,6 +394,13 @@ mod tests {
   #[test]
   fn cidr_too_large_is_rejected() {
     assert!(parse_target("0.0.0.0/0").is_err());
+  }
+
+  #[test]
+  fn classify_detects_vnc_rfb_banner() {
+    let (service, banner) = classify(b"RFB 003.008\n");
+    assert_eq!(service, "vnc");
+    assert_eq!(banner.as_deref(), Some("RFB 003.008"));
   }
 
   #[tokio::test]
