@@ -289,13 +289,14 @@ const en = {
   // Network scan
   scanNetwork: 'Scan Network',
   scanTarget: 'Target',
-  scanTargetPlaceholder: 'e.g. 192.168.1.0/24, 10.0.0.5, 192.168.1.10-192.168.1.20',
+  scanTargetPlaceholder:
+    'e.g. 192.168.1.0/24, 10.0.0.5, 192.168.1.1-254 — per line or comma-separated',
   scanMethod: 'Method',
   scanMethodTcp: 'TCP port scan',
   scanMethodUdp: 'UDP port scan',
   scanMethodIcmp: 'ICMP ping sweep',
   scanPorts: 'Ports',
-  scanPortsPlaceholder: 'e.g. 22,2222',
+  scanPortsPlaceholder: 'e.g. 22,23,5900,5930',
   scanGroupOptional: 'Group (optional)',
   scanTimeout: 'Timeout (ms)',
   scanConcurrency: 'Concurrency',

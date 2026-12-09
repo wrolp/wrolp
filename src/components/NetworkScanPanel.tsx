@@ -60,8 +60,10 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
 }) => {
   const { t } = useI18n()
   const [target, setTarget] = useState('')
-  const [portsText, setPortsText] = useState('22')
   const [method, setMethod] = useState<ScanMethod>('tcp')
+  // Defaults cover the protocols a result can be saved as: SSH / Telnet /
+  // VNC / SPICE.
+  const [portsText, setPortsText] = useState('22,23,5900,5930')
   // Kept apart from the TCP ports so switching methods does not overwrite the
   // user's list; the defaults target the probeable UDP services.
   const [udpPortsText, setUdpPortsText] = useState('53,123,161,69')

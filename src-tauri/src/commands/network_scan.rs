@@ -12,6 +12,7 @@
 //!   exhaust file descriptors, and each probe respects a per-attempt timeout.
 
 use super::*;
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
@@ -38,9 +39,10 @@ pub struct ScanResult {
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanRequest {
-  /// "192.168.1.0/24" | "10.0.0.5" | "192.168.1.10-192.168.1.20"
+  /// One spec per line or comma-separated: "192.168.1.0/24" | "10.0.0.5" | "192.168.1.1-254"
   pub target: String,
-  /// Ports to probe; defaults to `[22]`.
+  /// Ports to probe; defaults to `[22, 23, 5900, 5930]` (SSH / Telnet / VNC /
+  /// SPICE).
   #[serde(default)]
   pub ports: Option<Vec<u16>>,
   /// Per-attempt connect timeout in ms; defaults to 600.
@@ -57,15 +59,44 @@ pub(crate) const MAX_PROBES: usize = 65_536;
 
 /// Expand a target spec into the concrete list of IPs to probe.
 ///
-/// Supported forms:
+/// One or more specs may be given, separated by lines or commas; blank entries
+/// are ignored and duplicates are dropped. Each spec supports:
 /// - single IP:        `10.0.0.5` (IPv4 or IPv6)
 /// - CIDR:             `192.168.1.0/24` (IPv4)
-/// - last-octet range: `192.168.1.10-192.168.1.20` (IPv4)
+/// - last-octet range: `192.168.1.10-192.168.1.20` or the shorthand
+///   `192.168.1.10-20` (IPv4)
 pub fn parse_target(target: &str) -> Result<Vec<IpAddr>, String> {
-  let t = target.trim();
-  if t.is_empty() {
+  let mut out: Vec<IpAddr> = Vec::new();
+  let mut seen: HashSet<IpAddr> = HashSet::new();
+  for line in target.lines() {
+    for part in line.split(',') {
+      let t = part.trim();
+      if t.is_empty() {
+        continue;
+      }
+      for ip in parse_spec(t)? {
+        if seen.insert(ip) {
+          out.push(ip);
+        }
+      }
+    }
+  }
+  if out.is_empty() {
     return Err("empty target".to_string());
   }
+  // Several entries may multiply out past what a single spec could: the cap
+  // has to hold for the combined list too.
+  if out.len() > MAX_PROBES {
+    return Err(format!(
+      "target expands to {} addresses (max {})",
+      out.len(),
+      MAX_PROBES
+    ));
+  }
+  Ok(out)
+}
+
+fn parse_spec(t: &str) -> Result<Vec<IpAddr>, String> {
   if let Some((ip, mask)) = t.split_once('/') {
     return parse_cidr(ip.trim(), mask.trim());
   }
@@ -117,7 +148,14 @@ fn parse_range(a: &str, b: &str) -> Result<Vec<IpAddr>, String> {
     .map_err(|_| format!("invalid range start: {}", a))?;
   let end: Ipv4Addr = b.parse().map_err(|_| format!("invalid range end: {}", b))?;
   let oa = start.octets();
-  let ob = end.octets();
+  let ob = match b.parse::<u8>() {
+    // Shorthand: the end names only the last octet (`192.168.1.10-20`).
+    Ok(last) => [oa[0], oa[1], oa[2], last],
+    Err(_) => {
+      let end: Ipv4Addr = b.parse().map_err(|_| format!("invalid range end: {}", b))?;
+      end.octets()
+    }
+  };
   if oa[0] != ob[0] || oa[1] != ob[1] || oa[2] != ob[2] {
     return Err("IP range must stay within one subnet (first three octets equal)".to_string());
   }
@@ -283,7 +321,8 @@ pub async fn scan_network(
   let ips = parse_target(&request.target)?;
   let ports = match request.ports {
     Some(ref p) if !p.is_empty() => p.clone(),
-    _ => vec![22u16],
+    // The default set covers the protocols a result can be saved as.
+    _ => vec![22u16, 23, 5900, 5930],
   };
   let timeout_ms = request.timeout_ms.unwrap_or(600).clamp(50, 10_000);
   let concurrency = request.concurrency.unwrap_or(200).clamp(1, 1_000);
@@ -380,6 +419,82 @@ mod tests {
     let out = parse_target("192.168.1.20-192.168.1.10").unwrap();
     assert_eq!(out.len(), 11);
     assert_eq!(out[0], "192.168.1.10".parse::<IpAddr>().unwrap());
+  }
+
+  #[test]
+  fn parse_shorthand_range() {
+    let out = parse_target("192.168.1.1-254").unwrap();
+    assert_eq!(out.len(), 254);
+    assert_eq!(out[0], "192.168.1.1".parse::<IpAddr>().unwrap());
+    assert_eq!(out[253], "192.168.1.254".parse::<IpAddr>().unwrap());
+
+    // The shorthand is normalized like the full form.
+    let out = parse_target("192.168.1.254-1").unwrap();
+    assert_eq!(out.len(), 254);
+    assert_eq!(out[0], "192.168.1.1".parse::<IpAddr>().unwrap());
+    assert_eq!(out[253], "192.168.1.254".parse::<IpAddr>().unwrap());
+
+    let out = parse_target("10.0.0.10-20").unwrap();
+    assert_eq!(out.len(), 11);
+    assert_eq!(out[0], "10.0.0.10".parse::<IpAddr>().unwrap());
+  }
+
+  #[test]
+  fn parse_shorthand_range_errors() {
+    // 256 is not an octet; the fallback full-IP parse rejects it too.
+    assert!(parse_target("192.168.1.1-256").is_err());
+    assert!(parse_target("192.168.1.1-").is_err());
+    // A truncated start is not an IP, even with a valid shorthand end.
+    assert!(parse_target("192.168.1-254").is_err());
+  }
+
+  #[test]
+  fn parse_multi_line_targets() {
+    let out = parse_target("192.168.1.2-3\n\n  10.0.0.5  \n192.168.1.0/30\n").unwrap();
+    assert_eq!(
+      out,
+      ips(&[
+        "192.168.1.2",
+        "192.168.1.3",
+        "10.0.0.5",
+        "192.168.1.0",
+        "192.168.1.1"
+      ])
+    );
+  }
+
+  #[test]
+  fn parse_multi_line_dedupes() {
+    let out = parse_target("10.0.0.1\n10.0.0.1-2\n10.0.0.2").unwrap();
+    assert_eq!(out, ips(&["10.0.0.1", "10.0.0.2"]));
+  }
+
+  #[test]
+  fn parse_multi_line_errors() {
+    assert!(parse_target("  \n\t\n").is_err()); // nothing but blank lines
+    assert!(parse_target("10.0.0.1\nnot-an-ip").is_err());
+  }
+
+  #[test]
+  fn parse_comma_separated_targets() {
+    let out = parse_target("10.0.0.1, 10.0.0.2-3 ,192.168.1.0/31").unwrap();
+    assert_eq!(
+      out,
+      ips(&[
+        "10.0.0.1",
+        "10.0.0.2",
+        "10.0.0.3",
+        "192.168.1.0",
+        "192.168.1.1"
+      ])
+    );
+
+    // Both separators mix; empty entries (trailing or doubled commas) vanish.
+    let out = parse_target("10.0.0.1,\n, 10.0.0.1,10.0.0.2-2,\n").unwrap();
+    assert_eq!(out, ips(&["10.0.0.1", "10.0.0.2"]));
+
+    assert!(parse_target("10.0.0.1, bad").is_err());
+    assert!(parse_target(",").is_err());
   }
 
   #[test]
