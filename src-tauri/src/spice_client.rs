@@ -56,6 +56,11 @@ pub const CHANNEL_PLAYBACK: u8 = 5;
 pub const CHANNEL_PORT: u8 = 10;
 pub const CHANNEL_WEBDAV: u8 = 11;
 pub const CHANNEL_USBREDIR: u8 = 8;
+pub const CHANNEL_SMARTCARD: u8 = 9;
+
+/// Smartcard channel data message (server → client and client → server).
+pub(crate) const MSG_SMARTCARD_DATA: u16 = 101;
+pub(crate) const MSGC_SMARTCARD_DATA: u16 = 101;
 
 // Playback channel (server → client). The server sends raw PCM because our
 // link message advertises no channel caps (no OPUS / CELT support).
@@ -807,6 +812,8 @@ pub struct SpiceClient {
   webdav_channel: Option<Channel>,
   /// `None` after `take_usbredir_channel()` — the USB redirection stream.
   usbredir_channel: Option<Channel>,
+  /// `None` after `take_smartcard_channel()` — the VSC smartcard stream.
+  smartcard_channel: Option<Channel>,
   cursor: Arc<StdMutex<CursorState>>,
   /// Signalled whenever the pointer moved or changed shape, so the display
   /// loop can republish a frame even when no draw message arrived.
@@ -1076,12 +1083,26 @@ impl SpiceClient {
     // connection to the SPICE port) must not take the whole console down with
     // it, so they are opened concurrently and under one deadline instead of
     // gating the session one after the other.
-    let (cursor_channel, port_channel, playback_channel, webdav_channel, usbredir_channel) = tokio::join!(
+    let (
+      cursor_channel,
+      port_channel,
+      playback_channel,
+      webdav_channel,
+      usbredir_channel,
+      smartcard_channel,
+    ) = tokio::join!(
       open_optional(&transport, CHANNEL_CURSOR, session_id, ticket, "cursor"),
       open_optional(&transport, CHANNEL_PORT, session_id, ticket, "port"),
       open_optional(&transport, CHANNEL_PLAYBACK, session_id, ticket, "playback"),
       open_optional(&transport, CHANNEL_WEBDAV, session_id, ticket, "webdav"),
       open_optional(&transport, CHANNEL_USBREDIR, session_id, ticket, "usbredir"),
+      open_optional(
+        &transport,
+        CHANNEL_SMARTCARD,
+        session_id,
+        ticket,
+        "smartcard"
+      ),
     );
     // DISPLAY_INIT is what makes the server start streaming, and nothing reads
     // the display socket until the session task starts. Sent before the
@@ -1115,6 +1136,7 @@ impl SpiceClient {
       playback_channel,
       webdav_channel,
       usbredir_channel,
+      smartcard_channel,
       cursor: Arc::new(StdMutex::new(CursorState::default())),
       cursor_notify: Arc::new(Notify::new()),
       pixmap_cache: HashMap::new(),
@@ -1262,6 +1284,11 @@ impl SpiceClient {
   /// Hand the usbredir channel (USB redirection) to its own task.
   pub(crate) fn take_usbredir_channel(&mut self) -> Option<Channel> {
     self.usbredir_channel.take()
+  }
+
+  /// Hand the smartcard channel (VSC redirection) to its own task.
+  pub(crate) fn take_smartcard_channel(&mut self) -> Option<Channel> {
+    self.smartcard_channel.take()
   }
 
   /// The head layout changed since the caller's last check. The session loop

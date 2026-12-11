@@ -49,6 +49,9 @@ pub struct SpiceConfig {
   /// "balanced" (lossless LZ) or "low" (lossy QUIC). Absent = server default.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub compression: Option<String>,
+  /// Share the host's PC/SC smartcard readers with the guest.
+  #[serde(default)]
+  pub smartcard: bool,
 }
 
 fn default_spice_port() -> u16 {
@@ -320,6 +323,7 @@ pub async fn connect_spice(
   let tab_id_u32 = tab_id;
   let session_id_task = session_id;
   let shared_folder = cfg.shared_folder.clone();
+  let smartcard = cfg.smartcard;
   // Signalled when the session loop ends so the usb task releases its channel
   // (a direct TCP usbredir socket would otherwise outlive the console).
   let (usb_stop_tx, usb_stop_rx) = tokio::sync::watch::channel(false);
@@ -645,6 +649,186 @@ pub async fn connect_spice(
           *st = crate::spice_usb::UsbRedirectState::default();
         }
         let _ = worker.cmd.send(crate::spice_usb::UsbCommand::Shutdown);
+      });
+    }
+
+    // Smartcard redirection: the client is the VSC "Client" (card owner) —
+    // announce the host's PC/SC readers, send ATRs and answer APDUs. Off
+    // unless the connection enables it, matching spice-gtk's session option.
+    let smartcard_channel = reader.take_smartcard_channel();
+    if !smartcard {
+      // Sharing is off: drop the channel's socket instead of keeping an idle
+      // connection to the VM alive for the whole session.
+      drop(smartcard_channel);
+    } else if let Some(mut sc_channel) = smartcard_channel {
+      let app_sc = app.clone();
+      tauri::async_runtime::spawn(async move {
+        use crate::spice_smartcard::{
+          parse_vsc, vsc_packet, ScCommand, ScEvent, POLL_INTERVAL, READER_NO_CARD,
+          UNDEFINED_READER_ID, VSC_APDU, VSC_ATR, VSC_CARD_REMOVE, VSC_ERROR, VSC_FLUSH,
+          VSC_FLUSH_COMPLETE, VSC_INIT, VSC_READER_ADD, VSC_READER_REMOVE,
+        };
+        use std::collections::{HashMap, VecDeque};
+        let worker = crate::spice_smartcard::spawn_worker();
+        let (list_tx, list_rx) = tokio::sync::oneshot::channel();
+        if worker.cmd.send(ScCommand::List(list_tx)).is_err() {
+          return;
+        }
+        let readers = list_rx.await.unwrap_or_default();
+        if readers.is_empty() {
+          spice_diag(
+            &app_sc,
+            tab_id_u32,
+            "smartcard: no host readers found".to_string(),
+          );
+          let _ = worker.cmd.send(ScCommand::Shutdown);
+          return;
+        }
+        spice_diag(
+          &app_sc,
+          tab_id_u32,
+          format!("smartcard: sharing {} reader(s)", readers.len()),
+        );
+        let mut pending: VecDeque<String> = readers.into_iter().collect();
+        let mut add_reader: Option<String> = None;
+        let mut ids: HashMap<u32, String> = HashMap::new();
+        let mut reader_ids: HashMap<String, u32> = HashMap::new();
+        let mut atrs: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut poll = tokio::time::interval(POLL_INTERVAL);
+        loop {
+          if add_reader.is_none() {
+            if let Some(reader) = pending.pop_front() {
+              let packet = vsc_packet(VSC_READER_ADD, UNDEFINED_READER_ID, reader.as_bytes());
+              if sc_channel
+                .write_msg(crate::spice_client::MSGC_SMARTCARD_DATA, &packet)
+                .await
+                .is_err()
+              {
+                break;
+              }
+              add_reader = Some(reader);
+            }
+          }
+          tokio::select! {
+            msg = sc_channel.read_msg() => {
+              let (msg_type, payload) = match msg {
+                Ok(msg) => msg,
+                Err(e) => {
+                  eprintln!("[spice] tab {tab_id_u32} smartcard channel: {e}");
+                  break;
+                }
+              };
+              if msg_type != crate::spice_client::MSG_SMARTCARD_DATA {
+                continue;
+              }
+              let Some((vsc_type, reader_id, data)) = parse_vsc(&payload) else {
+                continue;
+              };
+              match vsc_type {
+                VSC_ERROR => {
+                  // Ack of the in-flight ReaderAdd: the guest allocates the id.
+                  let Some(reader) = add_reader.take() else { continue };
+                  let code = data
+                    .get(0..4)
+                    .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                    .unwrap_or(0);
+                  if code == 0 && reader_id != UNDEFINED_READER_ID {
+                    ids.insert(reader_id, reader.clone());
+                    reader_ids.insert(reader.clone(), reader_id);
+                    if let Some(atr) = atrs.get(&reader) {
+                      let packet = vsc_packet(VSC_ATR, reader_id, atr);
+                      let _ = sc_channel
+                        .write_msg(crate::spice_client::MSGC_SMARTCARD_DATA, &packet)
+                        .await;
+                    }
+                  } else {
+                    spice_diag(
+                      &app_sc,
+                      tab_id_u32,
+                      format!("smartcard: reader '{reader}' refused (code {code})"),
+                    );
+                  }
+                }
+                VSC_APDU | VSC_INIT => {
+                  let Some(reader) = ids.get(&reader_id).cloned() else {
+                    continue;
+                  };
+                  let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                  if worker
+                    .cmd
+                    .send(ScCommand::Transmit {
+                      reader,
+                      apdu: data.to_vec(),
+                      reply: reply_tx,
+                    })
+                    .is_err()
+                  {
+                    break;
+                  }
+                  let answer = reply_rx.await.unwrap_or(Err(READER_NO_CARD));
+                  let packet = match answer {
+                    Ok(response) => vsc_packet(VSC_APDU, reader_id, &response),
+                    Err(code) => vsc_packet(VSC_ERROR, reader_id, &code.to_le_bytes()),
+                  };
+                  if sc_channel
+                    .write_msg(crate::spice_client::MSGC_SMARTCARD_DATA, &packet)
+                    .await
+                    .is_err()
+                  {
+                    break;
+                  }
+                }
+                VSC_FLUSH => {
+                  let packet = vsc_packet(VSC_FLUSH_COMPLETE, reader_id, &[]);
+                  let _ = sc_channel
+                    .write_msg(crate::spice_client::MSGC_SMARTCARD_DATA, &packet)
+                    .await;
+                }
+                _ => {}
+              }
+            }
+            _ = poll.tick() => {
+              let (tx, rx) = tokio::sync::oneshot::channel();
+              if worker.cmd.send(ScCommand::Poll(tx)).is_err() {
+                break;
+              }
+              for event in rx.await.unwrap_or_default() {
+                match event {
+                  ScEvent::ReaderAdded { reader } => pending.push_back(reader),
+                  ScEvent::ReaderGone { reader } => {
+                    if let Some(id) = reader_ids.remove(&reader) {
+                      ids.remove(&id);
+                      let packet = vsc_packet(VSC_READER_REMOVE, id, &[]);
+                      let _ = sc_channel
+                        .write_msg(crate::spice_client::MSGC_SMARTCARD_DATA, &packet)
+                        .await;
+                    }
+                    atrs.remove(&reader);
+                  }
+                  ScEvent::CardPresent { reader, atr } => {
+                    atrs.insert(reader.clone(), atr.clone());
+                    if let Some(id) = reader_ids.get(&reader) {
+                      let packet = vsc_packet(VSC_ATR, *id, &atr);
+                      let _ = sc_channel
+                        .write_msg(crate::spice_client::MSGC_SMARTCARD_DATA, &packet)
+                        .await;
+                    }
+                  }
+                  ScEvent::CardRemoved { reader } => {
+                    atrs.remove(&reader);
+                    if let Some(id) = reader_ids.get(&reader) {
+                      let packet = vsc_packet(VSC_CARD_REMOVE, *id, &[]);
+                      let _ = sc_channel
+                        .write_msg(crate::spice_client::MSGC_SMARTCARD_DATA, &packet)
+                        .await;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        let _ = worker.cmd.send(ScCommand::Shutdown);
       });
     }
 

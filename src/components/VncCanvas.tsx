@@ -435,6 +435,7 @@ export function VncCanvas({
               tls: cfg.spiceTls === true,
               sharedFolder: cfg.spiceSharedFolder?.trim() || undefined,
               compression: cfg.spiceCompression || undefined,
+              smartcard: cfg.spiceSmartcard === true,
             },
             tabId,
           )

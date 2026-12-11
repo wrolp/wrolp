@@ -57,6 +57,8 @@ export interface ConnectionConfig {
   /** SPICE: image quality / bandwidth trade-off ("quality" = uncompressed,
    *  "balanced" = lossless LZ, "low" = lossy QUIC). Absent = server default. */
   spiceCompression?: string
+  /** SPICE: share the host's PC/SC smartcard readers with the guest. */
+  spiceSmartcard?: boolean
 }
 
 /** SPICE connection parameters sent to `connectSpice`. */
@@ -79,6 +81,8 @@ export interface SpiceConfig {
   sharedFolder?: string
   /** Preferred image compression: "quality" | "balanced" | "low". */
   compression?: string
+  /** Share the host's PC/SC smartcard readers with the guest. */
+  smartcard?: boolean
 }
 
 /** A host USB device offered by `spice_usb_list`. */

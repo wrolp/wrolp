@@ -1825,6 +1825,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       ? connection.spiceCompression
       : 'auto',
   )
+  const [spiceSmartcard, setSpiceSmartcard] = useState(connection?.spiceSmartcard === true)
   const [vncViaRemoteHost, setVncViaRemoteHost] = useState(
     connection?.vncViaRemoteHost || '127.0.0.1',
   )
@@ -2091,6 +2092,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       spiceTls: isSpice && spiceTls ? true : undefined,
       spiceSharedFolder: isSpice && spiceSharedFolder.trim() ? spiceSharedFolder.trim() : undefined,
       spiceCompression: isSpice && spiceCompression !== 'auto' ? spiceCompression : undefined,
+      spiceSmartcard: isSpice && spiceSmartcard ? true : undefined,
       vncViaRemoteHost:
         isDisplay && vncViaConnectionId ? vncViaRemoteHost.trim() || '127.0.0.1' : undefined,
     }
@@ -2704,6 +2706,23 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                   </label>
                   <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
                     {t('spiceTlsHelp')}
+                  </div>
+                </div>
+              )}
+              {kind === 'spice' && (
+                <div className="form-group">
+                  <label
+                    style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 'normal' }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={spiceSmartcard}
+                      onChange={(e) => setSpiceSmartcard(e.target.checked)}
+                    />
+                    {t('spiceSmartcard')}
+                  </label>
+                  <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
+                    {t('spiceSmartcardHelp')}
                   </div>
                 </div>
               )}

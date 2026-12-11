@@ -127,6 +127,9 @@ pub struct ConnectionConfig {
   /// "low"). Absent keeps the server default.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub spice_compression: Option<String>,
+  /// SPICE only: share the host's PC/SC smartcard readers with the guest.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub spice_smartcard: Option<bool>,
 }
 
 /// A saved SSH local-port-forwarding tunnel definition attached to a
@@ -233,6 +236,9 @@ pub struct PersistedConnection {
   /// SPICE only: image quality preference (see `ConnectionConfig`).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub spice_compression: Option<String>,
+  /// SPICE only: smartcard redirection (see `ConnectionConfig`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub spice_smartcard: Option<bool>,
 }
 
 /// Envelope written to `connections.json`. Version history:
@@ -299,6 +305,7 @@ impl PersistedConnection {
       spice_tls: c.spice_tls,
       spice_shared_folder: c.spice_shared_folder.clone(),
       spice_compression: c.spice_compression.clone(),
+      spice_smartcard: c.spice_smartcard,
     })
   }
 }
@@ -345,6 +352,7 @@ impl ConnectionConfig {
       spice_tls: p.spice_tls,
       spice_shared_folder: p.spice_shared_folder.clone(),
       spice_compression: p.spice_compression.clone(),
+      spice_smartcard: p.spice_smartcard,
     })
   }
 }
@@ -1673,6 +1681,7 @@ mod kind_inference_tests {
       spice_tls: None,
       spice_shared_folder: None,
       spice_compression: None,
+      spice_smartcard: None,
     }
   }
 

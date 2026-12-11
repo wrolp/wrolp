@@ -8,6 +8,7 @@ mod cmd_fs;
 mod spice_audio;
 pub mod spice_client;
 pub mod spice_quic;
+mod spice_smartcard;
 mod spice_usb;
 mod spice_webdav;
 pub mod vnc_rfb;

@@ -279,6 +279,9 @@ const en = {
   spiceCompressionQuality: 'Best quality — no compression',
   spiceCompressionBalanced: 'Balanced — lossless LZ',
   spiceCompressionLow: 'Low bandwidth — QUIC (lossy)',
+  spiceSmartcard: 'Share smartcard readers',
+  spiceSmartcardHelp:
+    'Expose this machine’s PC/SC smartcard readers to the guest. The VM must have a SPICE smartcard device; card insertions and APDUs are forwarded.',
   spiceUsb: 'USB',
   spiceUsbHint: 'Redirect host USB devices into this VM',
   spiceUsbTitle: 'USB devices',

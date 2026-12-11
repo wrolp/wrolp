@@ -277,6 +277,9 @@ const zh: Partial<Record<TranslationKey, string>> = {
   spiceCompressionQuality: '最高画质 — 不压缩',
   spiceCompressionBalanced: '均衡 — 无损 LZ',
   spiceCompressionLow: '低带宽 — QUIC（有损）',
+  spiceSmartcard: '共享智能卡读卡器',
+  spiceSmartcardHelp:
+    '把本机 PC/SC 智能卡读卡器提供给客户机。虚拟机需配置 SPICE 智能卡设备；插卡与 APDU 会转发到本机读卡器。',
   spiceUsb: 'USB',
   spiceUsbHint: '把本机 USB 设备重定向到该虚拟机',
   spiceUsbTitle: 'USB 设备',
