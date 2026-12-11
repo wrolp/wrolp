@@ -387,8 +387,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> RfbStream for T {}
 
 /// Placeholder stream held only while the socket is being wrapped in TLS
 /// (`std::mem::replace` cannot leave a hole).
-struct NullIo;
-
+pub(crate) struct NullIo;
 impl AsyncRead for NullIo {
   fn poll_read(
     self: std::pin::Pin<&mut Self>,
@@ -425,7 +424,7 @@ impl AsyncWrite for NullIo {
 /// almost always use self-signed certificates and a saved-connection trust
 /// store does not exist yet; this guards against passive sniffing only.
 #[derive(Debug)]
-struct AcceptAnyCert;
+pub(crate) struct AcceptAnyCert;
 
 impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
   fn verify_server_cert(
@@ -476,6 +475,32 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
       .signature_verification_algorithms
       .supported_schemes()
   }
+}
+
+/// Wrap an established stream in TLS, accepting any certificate and logging
+/// its SHA-256 fingerprint. Shared by VeNCrypt's X509 sub-types and the SPICE
+/// TLS option (both target self-signed servers and have no trust store yet).
+pub(crate) async fn wrap_stream_tls(
+  stream: Box<dyn RfbStream>,
+  server_name: &str,
+  what: &str,
+) -> Result<Box<dyn RfbStream>, String> {
+  let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+  let mut config = rustls::ClientConfig::builder_with_provider(provider)
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("{what} TLS config failed: {e}"))?
+    .dangerous()
+    .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAnyCert))
+    .with_no_client_auth();
+  config.enable_sni = false;
+  let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+  let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
+    .map_err(|e| format!("{what} TLS server name failed: {e}"))?;
+  connector
+    .connect(name, stream)
+    .await
+    .map(|tls| Box::new(tls) as Box<dyn RfbStream>)
+    .map_err(|e| format!("{what} TLS handshake failed: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1364,30 +1389,13 @@ impl RfbClient {
       return Err("VeNCrypt server failed to initialise TLS".to_string());
     }
 
-    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-      .with_safe_default_protocol_versions()
-      .map_err(|e| format!("VeNCrypt TLS config failed: {e}"))?
-      .dangerous()
-      .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAnyCert))
-      .with_no_client_auth();
-    config.enable_sni = false;
-    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
-    let domain = rustls::pki_types::ServerName::try_from("vnc")
-      .map_err(|e| format!("VeNCrypt TLS server name failed: {e}"))?;
-
     let raw = std::mem::replace(&mut self.stream, Box::new(NullIo));
-    let tls = connector
-      .connect(domain, raw)
-      .await
-      .map_err(|e| format!("VeNCrypt TLS handshake failed: {e}"))?;
-    self.stream = Box::new(tls);
+    self.stream = wrap_stream_tls(raw, "vnc", "VeNCrypt").await?;
     Ok(())
   }
 
   /// UltraVNC RA2 / RA2_256 / RA2ne / RA2ne_256 — the RSA-AES exchange from
-  /// TigerVNC's `CSecurityRSAAES`:
-  ///
+  /// TigerVNC's `CSecurityRSAAES`:  ///
   /// 1. server RSA public key (u32 bits, then N and E as big-endian blocks),
   /// 2. client RSA key pair of the same size (sent as N || E),
   /// 3. client random * key_size, RSA-encrypted (PKCS#1 v1.5),

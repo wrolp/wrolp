@@ -266,6 +266,9 @@ const en = {
   vncContinuousUpdates: 'Continuous updates (experimental)',
   vncContinuousUpdatesHelp:
     'Ask the server to push changes immediately instead of answering frame requests (RFB -313). Leave off for older servers that do not know the fence message.',
+  spiceTls: 'TLS encryption',
+  spiceTlsHelp:
+    'Wrap every SPICE channel in TLS — set the port to the server’s TLS port. Self-signed certificates are accepted and their fingerprint is logged.',
   vncViaNone: 'No tunnel — direct connection',
   vncViaHint:
     'Runs the VNC stream inside this SSH connection’s direct-tcpip channel. Useful when the VNC server only listens on the jump host’s loopback (e.g. TigerVNC -localhost=1).',

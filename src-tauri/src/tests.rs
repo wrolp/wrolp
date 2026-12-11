@@ -74,6 +74,7 @@ fn conn(id: &str, name: &str) -> ConnectionConfig {
     vnc_view_only: None,
     vnc_color_depth: None,
     vnc_continuous_updates: None,
+    spice_tls: None,
   }
 }
 

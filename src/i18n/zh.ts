@@ -264,6 +264,9 @@ const zh: Partial<Record<TranslationKey, string>> = {
   vncContinuousUpdates: '持续推送更新（实验）',
   vncContinuousUpdatesHelp:
     '让服务端在画面变化时立即推送，而不是逐帧应答请求（RFB -313）。不支持 fence 消息的旧服务端请保持关闭。',
+  spiceTls: 'TLS 加密通道',
+  spiceTlsHelp:
+    '所有 SPICE 通道走 TLS——端口填服务端的 TLS 端口。自签名证书会被接受，并在日志中打印其指纹。',
   vncViaNone: '不使用隧道 — 直连',
   vncViaHint:
     'VNC 数据经该 SSH 连接的 direct-tcpip 通道传输。适用于 VNC 服务只监听跳板机回环地址的情况（如 TigerVNC -localhost=1），无需另开本地端口。',

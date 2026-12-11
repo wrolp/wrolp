@@ -219,6 +219,8 @@ pub enum SpiceTransport {
   Direct {
     host: String,
     port: u16,
+    /// Wrap each channel socket in TLS before the link handshake.
+    tls: bool,
   },
   /// Channels ride `direct-tcpip` channels over one authenticated SSH session
   /// (the same mechanism the VNC "via tunnel" feature uses).
@@ -226,13 +228,15 @@ pub enum SpiceTransport {
     handle: Arc<russh::client::Handle<SshHandler>>,
     host: String,
     port: u16,
+    /// The endpoint inside the tunnel speaks TLS.
+    tls: bool,
   },
 }
 
 impl SpiceTransport {
   async fn open(&self) -> Result<Box<dyn RfbStream>, String> {
-    match self {
-      SpiceTransport::Direct { host, port } => {
+    let (tls, stream): (bool, Box<dyn RfbStream>) = match self {
+      SpiceTransport::Direct { host, port, tls } => {
         let addr = format!("{host}:{port}");
         let stream = match tokio::time::timeout(
           std::time::Duration::from_secs(10),
@@ -249,9 +253,14 @@ impl SpiceTransport {
         if let Err(e) = stream.set_nodelay(true) {
           eprintln!("[spice] set_nodelay on {addr} failed: {e} (typing may lag)");
         }
-        Ok(Box::new(stream))
+        (*tls, Box::new(stream))
       }
-      SpiceTransport::Ssh { handle, host, port } => {
+      SpiceTransport::Ssh {
+        handle,
+        host,
+        port,
+        tls,
+      } => {
         // Bounded: the confirmation only arrives once the jump host's own TCP
         // connect to host:port succeeds. Without this the await can hang
         // forever (see CHANNEL_OPEN_TIMEOUT).
@@ -268,8 +277,13 @@ impl SpiceTransport {
           )
         })?
         .map_err(|e| format!("SPICE tunnel channel to {host}:{port} failed: {e}"))?;
-        Ok(Box::new(channel.into_stream()))
+        (*tls, Box::new(channel.into_stream()))
       }
+    };
+    if tls {
+      crate::vnc_rfb::wrap_stream_tls(stream, "spice", "SPICE").await
+    } else {
+      Ok(stream)
     }
   }
 }

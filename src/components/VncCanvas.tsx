@@ -430,6 +430,7 @@ export function VncCanvas({
               workspaceId: cfg.workspaceId,
               viaConnectionId: cfg.vncViaConnectionId,
               viaRemoteHost: cfg.vncViaRemoteHost,
+              tls: cfg.spiceTls === true,
             },
             tabId,
           )

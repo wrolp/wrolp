@@ -115,6 +115,10 @@ pub struct ConnectionConfig {
   /// VNC only: ask for Continuous Updates (RFB -313). Opt-in.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub vnc_continuous_updates: Option<bool>,
+  /// SPICE only: wrap every channel socket in TLS (point the port at the
+  /// server's TLS port).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub spice_tls: Option<bool>,
 }
 
 /// A saved SSH local-port-forwarding tunnel definition attached to a
@@ -212,6 +216,9 @@ pub struct PersistedConnection {
   /// VNC only: Continuous Updates opt-in (see `ConnectionConfig`).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub vnc_continuous_updates: Option<bool>,
+  /// SPICE only: TLS channels (see `ConnectionConfig`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub spice_tls: Option<bool>,
 }
 
 /// Envelope written to `connections.json`. Version history:
@@ -275,6 +282,7 @@ impl PersistedConnection {
       vnc_view_only: c.vnc_view_only,
       vnc_color_depth: c.vnc_color_depth,
       vnc_continuous_updates: c.vnc_continuous_updates,
+      spice_tls: c.spice_tls,
     })
   }
 }
@@ -318,6 +326,7 @@ impl ConnectionConfig {
       vnc_view_only: p.vnc_view_only,
       vnc_color_depth: p.vnc_color_depth,
       vnc_continuous_updates: p.vnc_continuous_updates,
+      spice_tls: p.spice_tls,
     })
   }
 }
@@ -1633,6 +1642,7 @@ mod kind_inference_tests {
       vnc_view_only: None,
       vnc_color_depth: None,
       vnc_continuous_updates: None,
+      spice_tls: None,
     }
   }
 

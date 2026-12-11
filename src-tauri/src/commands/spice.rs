@@ -37,6 +37,10 @@ pub struct SpiceConfig {
   /// Endpoint to reach from inside the tunnel (default 127.0.0.1).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub via_remote_host: Option<String>,
+  /// Wrap every channel socket in TLS before the link handshake. Point `port`
+  /// at the server's TLS port when this is on.
+  #[serde(default)]
+  pub tls: bool,
 }
 
 fn default_spice_port() -> u16 {
@@ -154,11 +158,13 @@ pub async fn connect_spice(
         .clone()
         .unwrap_or_else(|| "127.0.0.1".to_string()),
       port,
+      tls: cfg.tls,
     }
   } else {
     SpiceTransport::Direct {
       host: host.clone(),
       port,
+      tls: cfg.tls,
     }
   };
 

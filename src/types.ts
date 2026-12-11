@@ -48,6 +48,9 @@ export interface ConnectionConfig {
   /** VNC: ask the server for Continuous Updates (RFB -313). Opt-in because
    *  servers that predate the fence message may drop the connection. */
   vncContinuousUpdates?: boolean
+  /** SPICE: wrap every channel socket in TLS (point the port at the server's
+   *  TLS port). */
+  spiceTls?: boolean
 }
 
 /** SPICE connection parameters sent to `connectSpice`. */
@@ -63,6 +66,8 @@ export interface SpiceConfig {
   viaConnectionId?: string
   /** Endpoint as seen from the tunnel's SSH connection (default 127.0.0.1). */
   viaRemoteHost?: string
+  /** Wrap each channel socket in TLS before the link handshake. */
+  tls?: boolean
 }
 
 /**

@@ -1816,6 +1816,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   const [vncContinuousUpdates, setVncContinuousUpdates] = useState(
     connection?.vncContinuousUpdates === true,
   )
+  const [spiceTls, setSpiceTls] = useState(connection?.spiceTls === true)
   const [vncViaRemoteHost, setVncViaRemoteHost] = useState(
     connection?.vncViaRemoteHost || '127.0.0.1',
   )
@@ -2079,6 +2080,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       vncViewOnly: isVnc && vncViewOnly ? true : undefined,
       vncColorDepth: isVnc && vncColorDepth === 16 ? 16 : undefined,
       vncContinuousUpdates: isVnc && vncContinuousUpdates ? true : undefined,
+      spiceTls: isSpice && spiceTls ? true : undefined,
       vncViaRemoteHost:
         isDisplay && vncViaConnectionId ? vncViaRemoteHost.trim() || '127.0.0.1' : undefined,
     }
@@ -2678,6 +2680,23 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
           )}
           {(kind === 'vnc' || kind === 'spice') && (
             <>
+              {kind === 'spice' && (
+                <div className="form-group">
+                  <label
+                    style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 'normal' }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={spiceTls}
+                      onChange={(e) => setSpiceTls(e.target.checked)}
+                    />
+                    {t('spiceTls')}
+                  </label>
+                  <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
+                    {t('spiceTlsHelp')}
+                  </div>
+                </div>
+              )}
               {kind === 'vnc' && (
                 <div className="form-group">
                   <label>{t('vncAuthPref')}</label>
