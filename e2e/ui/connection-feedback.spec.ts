@@ -394,6 +394,84 @@ test('the connecting overlay stays away after an in-place reconnect', async ({ p
   await expect(page.getByText('… connecting …')).toHaveCount(0)
 })
 
+test('a canvas tab that cannot connect retries without unmounting its placeholder', async ({
+  page,
+}) => {
+  const reason = 'VNC connect to 192.168.12.130:5902 failed: connection refused (os error 10061)'
+  await installTauriMock(page, {
+    connections: [VNC_CONN],
+    // A plain string fails EVERY attempt (an array only shifts one failure per
+    // call), so this models a host that stays down.
+    failCommands: { connect_vnc: reason },
+  })
+  await page.goto('/')
+
+  // Count placeholder removals for the life of the test. The old code flipped
+  // the tab status back to 'connecting' before every automatic attempt, which
+  // unmounted the placeholder and re-mounted it on failure — one full-pane
+  // flash per retry, forever.
+  await page.evaluate(() => {
+    const w = window as unknown as { __placeholderRemovals: number }
+    w.__placeholderRemovals = 0
+    new MutationObserver((records) => {
+      for (const r of records) {
+        for (const n of Array.from(r.removedNodes)) {
+          if (
+            n instanceof Element &&
+            (n.matches('.terminal-placeholder') || n.querySelector('.terminal-placeholder'))
+          ) {
+            w.__placeholderRemovals += 1
+          }
+        }
+      }
+    }).observe(document.body, { childList: true, subtree: true })
+  })
+
+  await page.locator('.connection-item').click()
+  await expect(page.locator('.terminal-placeholder')).toBeVisible()
+  await expect(page.getByText('Auto-reconnecting (attempt 1)…')).toBeVisible()
+
+  // Attempt 3 means attempts 1 and 2 already ran on the 1 s/2 s backoff.
+  await expect.poll(() => countInvoked(page, 'connect_vnc')).toBeGreaterThanOrEqual(3)
+  await expect(page.getByText('Auto-reconnecting (attempt 3)…')).toBeVisible()
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { __placeholderRemovals: number }).__placeholderRemovals,
+    ),
+  ).toBe(0)
+  await expect(page.locator('.terminal-placeholder')).toBeVisible()
+})
+
+test('a flapping canvas session backs off instead of retrying every second', async ({ page }) => {
+  await installTauriMock(page, { connections: [VNC_CONN] })
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+
+  // Every resolved handshake is followed by an immediate drop, like a console
+  // whose display channel dies the moment the session starts. The backoff must
+  // keep growing: the old code cleared the counter on each resolved handshake,
+  // so every gap stayed at the 1 s floor.
+  const times: number[] = []
+  const handled = new Set<number>()
+  const started = Date.now()
+  while (times.length < 3 && Date.now() - started < 20_000) {
+    const calls = (await invokedCalls(page)).filter((c) => c.cmd === 'connect_vnc')
+    while (handled.size < calls.length) {
+      const index = handled.size
+      handled.add(index)
+      times.push(Date.now())
+      await emitTauriEvent(page, 'connection-closed', {
+        tabId: calls[index].args.tabId,
+        reason: 'vnc-error',
+      })
+    }
+    await page.waitForTimeout(25)
+  }
+  expect(times).toHaveLength(3)
+  // 1 s, then 2 s.
+  expect(times[2] - times[1]).toBeGreaterThanOrEqual(1500)
+})
+
 test('a partial frame paints at its own offset instead of resizing the canvas', async ({
   page,
 }) => {

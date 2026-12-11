@@ -364,6 +364,12 @@ const DEFAULT_K8S_SCOPE: K8sScope = {
 // in `styles/App.scss`.
 const SPLIT_GAP = 4
 
+// How long a remote-display session must stay up before an automatic reconnect
+// counts as recovered and the backoff restarts at 1 s. Below it the session is
+// flapping (a server that accepts the handshake and drops right after), and the
+// grown backoff must survive.
+const AUTO_RETRY_STABLE_MS = 10_000
+
 /** Human-readable byte size (KB / MB / GB) for the Settings → Database row. */
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
@@ -4177,13 +4183,44 @@ export default function App() {
   // A canvas tab (VNC / SPICE) that drops or fails to open retries on its own
   // with exponential backoff: a VM that is rebooting comes back without the
   // user re-clicking the tab. A manual reconnect resets the backoff.
+  //
+  // Two rules keep a failing attempt from looking like a strobe light:
+  //  1. An automatic attempt never touches the tab status. Setting it back to
+  //     'connecting' unmounted the error placeholder between attempts, so every
+  //     retry flashed the whole pane; the placeholder now stays mounted and
+  //     names the attempt instead.
+  //  2. The backoff resets only after a *stable* session, not when `connect`
+  //     merely resolved. A server that accepts the handshake and drops right
+  //     after would otherwise clear the counter every cycle and retry at the
+  //     1 s floor forever.
   const autoRetryRef = useRef<Record<number, { attempt: number; timer: number | null }>>({})
+  // Mirrors the backoff's attempt count into render state so the placeholder
+  // can say "auto-retrying (attempt N)" without remounting.
+  const [autoRetryAttempt, setAutoRetryAttempt] = useState<Record<number, number>>({})
+  // When the canvas last reported 'connected'. Compared against the time a
+  // `connection-closed` arrives to tell flapping from a session that had been
+  // fine and only now dropped.
+  const canvasConnectedAtRef = useRef<Record<number, number>>({})
 
-  const resetAutoRetry = useCallback((tabId: number) => {
-    const pending = autoRetryRef.current[tabId]
-    if (pending?.timer != null) window.clearTimeout(pending.timer)
-    delete autoRetryRef.current[tabId]
+  const clearAutoRetryDisplay = useCallback((tabId: number) => {
+    setAutoRetryAttempt((prev) => {
+      if (!(tabId in prev)) return prev
+      const next = { ...prev }
+      delete next[tabId]
+      return next
+    })
   }, [])
+
+  const resetAutoRetry = useCallback(
+    (tabId: number) => {
+      const pending = autoRetryRef.current[tabId]
+      if (pending?.timer != null) window.clearTimeout(pending.timer)
+      delete autoRetryRef.current[tabId]
+      delete canvasConnectedAtRef.current[tabId]
+      clearAutoRetryDisplay(tabId)
+    },
+    [clearAutoRetryDisplay],
+  )
 
   const scheduleAutoRetry = useCallback((tabId: number) => {
     const pending = autoRetryRef.current[tabId]
@@ -4201,15 +4238,12 @@ export default function App() {
         return
       }
       // Same effect as a manual reconnect, minus the backoff reset (this IS the
-      // backoff) and minus the focus grab.
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.tabId === tabId ? { ...t, status: 'connecting', errorMessage: undefined } : t,
-        ),
-      )
+      // backoff), minus the focus grab, and minus the status change (rule 1
+      // above — the placeholder must stay mounted across automatic attempts).
       setReconnectKeys((prev) => ({ ...prev, [tabId]: (prev[tabId] || 0) + 1 }))
     }, delay)
     autoRetryRef.current[tabId] = { attempt, timer }
+    setAutoRetryAttempt((prev) => (prev[tabId] === attempt ? prev : { ...prev, [tabId]: attempt }))
   }, [])
 
   // Listen for unexpected SSH disconnections. `connect` resolves before the
@@ -4239,13 +4273,21 @@ export default function App() {
       // keepalive/retry path.
       const tab = tabsRef.current.find((t) => t.tabId === tid)
       if (tab && (tab.tabType === 'vnc' || tab.tabType === 'spice')) {
+        // Only a session that stayed up counts as recovered: clearing the
+        // counter here is what makes the next retry start back at 1 s. A
+        // session that dies right after connecting is flapping, and its grown
+        // backoff must survive.
+        const connectedAt = canvasConnectedAtRef.current[tid]
+        if (connectedAt != null && Date.now() - connectedAt >= AUTO_RETRY_STABLE_MS) {
+          resetAutoRetry(tid)
+        }
         scheduleAutoRetry(tid)
       }
     })
     return () => {
       unlisten.then((fn) => fn())
     }
-  }, [scheduleAutoRetry])
+  }, [scheduleAutoRetry, resetAutoRetry])
 
   // Listen for keepalive probe results: turn the status dot yellow on the first
   // failed probe (suspect), back to green when a probe succeeds again. Reaching
@@ -7375,10 +7417,15 @@ export default function App() {
                   setTabs((prev) =>
                     prev.map((t) => (t.tabId === tab.tabId ? { ...t, status, errorMessage } : t)),
                   )
-                  // Failed canvas opens retry on their own; a successful one
-                  // clears the backoff.
-                  if (status === 'connected') resetAutoRetry(tab.tabId)
-                  else scheduleAutoRetry(tab.tabId)
+                  // Failed canvas opens retry on their own. A resolved handshake
+                  // starts the stability clock instead of clearing the backoff —
+                  // see the auto-reconnect block above.
+                  if (status === 'connected') {
+                    canvasConnectedAtRef.current[tab.tabId] = Date.now()
+                    clearAutoRetryDisplay(tab.tabId)
+                  } else {
+                    scheduleAutoRetry(tab.tabId)
+                  }
                 }}
               />
             )}
@@ -8746,6 +8793,11 @@ export default function App() {
                 {tab.errorMessage}
               </div>
             )}
+            {autoRetryAttempt[tab.tabId] != null && (
+              <div style={{ fontSize: '12px', color: '#d7ba7d', marginTop: 8 }}>
+                {t('autoReconnecting', { attempt: autoRetryAttempt[tab.tabId] })}
+              </div>
+            )}
             <button
               className="terminal-placeholder-reconnect"
               onClick={(e) => {
@@ -8788,6 +8840,11 @@ export default function App() {
                 }}
               >
                 {tab.errorMessage}
+              </div>
+            )}
+            {autoRetryAttempt[tab.tabId] != null && (
+              <div style={{ fontSize: '12px', color: '#d7ba7d', marginTop: 8 }}>
+                {t('autoReconnecting', { attempt: autoRetryAttempt[tab.tabId] })}
               </div>
             )}
             <button

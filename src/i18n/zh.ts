@@ -113,6 +113,7 @@ const zh: Partial<Record<TranslationKey, string>> = {
   statusSuspect: '不稳定',
   connectionLost: '连接已断开',
   pressEnterToRetry: '按 Enter 重试',
+  autoReconnecting: '自动重连中（第 {attempt} 次）…',
   clickReconnectHint: '或点击窗格标题栏的"重新连接"按钮',
   connectionFailed: '连接失败',
 
