@@ -5,6 +5,7 @@ mod ai_session_file;
 // `pub` so the developer-only `ipmi_sim` binary can reuse the wire format.
 pub mod bmc_ipmi;
 mod cmd_fs;
+mod spice_audio;
 pub mod spice_client;
 pub mod spice_quic;
 pub mod vnc_rfb;

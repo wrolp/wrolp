@@ -364,6 +364,104 @@ pub async fn connect_spice(
         }
       });
     }
+    // Audio playback: the server streams raw PCM (our link message advertises
+    // no audio codecs), so the sink opens for the announced format and is fed
+    // the DATA payloads. The guest's volume/mute become a sample gain; STOP
+    // closes the device. Unsupported formats/codecs are reported through the
+    // tab diagnostics instead of failing the session.
+    if let Some(mut playback) = reader.take_playback_channel() {
+      let app_audio = app.clone();
+      tauri::async_runtime::spawn(async move {
+        use crate::spice_client::{
+          parse_playback_mute, parse_playback_start, parse_playback_volume, MSG_PLAYBACK_DATA,
+          MSG_PLAYBACK_MODE, MSG_PLAYBACK_MUTE, MSG_PLAYBACK_START, MSG_PLAYBACK_STOP,
+          MSG_PLAYBACK_VOLUME, PLAYBACK_FORMAT_S16,
+        };
+        let mut sink: Option<crate::spice_audio::AudioSink> = None;
+        let mut volume: u16 = 65_535;
+        let mut muted = false;
+        loop {
+          let (msg_type, payload) = match playback.read_msg().await {
+            Ok(msg) => msg,
+            Err(e) => {
+              eprintln!("[spice] tab {tab_id_u32} playback channel: {e}");
+              break;
+            }
+          };
+          match msg_type {
+            MSG_PLAYBACK_START => {
+              let Some((channels, format, rate)) = parse_playback_start(&payload) else {
+                continue;
+              };
+              sink = None;
+              if format != PLAYBACK_FORMAT_S16 {
+                spice_diag(
+                  &app_audio,
+                  tab_id_u32,
+                  format!("audio format {format} is not S16 — sound disabled"),
+                );
+                continue;
+              }
+              match crate::spice_audio::AudioSink::start(channels, rate) {
+                Ok(s) => {
+                  s.set_gain(if muted { 0 } else { volume });
+                  spice_diag(
+                    &app_audio,
+                    tab_id_u32,
+                    format!("audio playback {channels} ch @ {rate} Hz"),
+                  );
+                  sink = Some(s);
+                }
+                Err(e) => {
+                  spice_diag(&app_audio, tab_id_u32, format!("audio unavailable: {e}"));
+                }
+              }
+            }
+            MSG_PLAYBACK_DATA => {
+              // u32 multimedia time, then interleaved S16 frames.
+              if payload.len() > 4 {
+                if let Some(s) = &sink {
+                  s.push(payload[4..].to_vec());
+                }
+              }
+            }
+            MSG_PLAYBACK_VOLUME => {
+              if let Some(v) = parse_playback_volume(&payload) {
+                volume = v;
+                if let Some(s) = &sink {
+                  s.set_gain(if muted { 0 } else { volume });
+                }
+              }
+            }
+            MSG_PLAYBACK_MUTE => {
+              muted = parse_playback_mute(&payload);
+              if let Some(s) = &sink {
+                s.set_gain(if muted { 0 } else { volume });
+              }
+            }
+            MSG_PLAYBACK_STOP => sink = None,
+            MSG_PLAYBACK_MODE => {
+              // Mode 1 is raw PCM; OPUS/CELT would need a decoder we do not
+              // ship, so the sink stays silent until the next START.
+              let mode = payload
+                .get(4..8)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .unwrap_or(0);
+              if mode != 1 {
+                sink = None;
+                spice_diag(
+                  &app_audio,
+                  tab_id_u32,
+                  format!("audio codec {mode} is not supported — sound disabled"),
+                );
+              }
+            }
+            _ => {}
+          }
+        }
+      });
+    }
+
     // Recency of user input, shared between the pump and the display loop: a
     // half-open TCP link sends nothing back, so "input just went in but
     // nothing at all came out" is the only signal we have.

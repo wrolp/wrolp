@@ -52,7 +52,18 @@ pub const CHANNEL_MAIN: u8 = 1;
 pub const CHANNEL_DISPLAY: u8 = 2;
 pub const CHANNEL_INPUTS: u8 = 3;
 pub const CHANNEL_CURSOR: u8 = 4;
+pub const CHANNEL_PLAYBACK: u8 = 5;
 pub const CHANNEL_PORT: u8 = 10;
+
+// Playback channel (server → client). The server sends raw PCM because our
+// link message advertises no channel caps (no OPUS / CELT support).
+pub(crate) const MSG_PLAYBACK_DATA: u16 = 101;
+pub(crate) const MSG_PLAYBACK_MODE: u16 = 102;
+pub(crate) const MSG_PLAYBACK_START: u16 = 103;
+pub(crate) const MSG_PLAYBACK_STOP: u16 = 104;
+pub(crate) const MSG_PLAYBACK_VOLUME: u16 = 105;
+pub(crate) const MSG_PLAYBACK_MUTE: u16 = 106;
+pub(crate) const PLAYBACK_FORMAT_S16: u32 = 1;
 
 // Server → client, main channel
 const MSG_MAIN_INIT: u16 = 103;
@@ -487,7 +498,7 @@ impl Channel {
   /// Read the next channel-specific message, answering the common ones on the
   /// way. Never returns a common message: the channel handler above only knows
   /// its own opcodes.
-  async fn read_msg(&mut self) -> Result<(u16, Vec<u8>), String> {
+  pub(crate) async fn read_msg(&mut self) -> Result<(u16, Vec<u8>), String> {
     loop {
       let (msg_type, payload) = self.read_one().await?;
       self.msg_count += 1;
@@ -709,6 +720,8 @@ pub struct SpiceClient {
   cursor_channel: Option<Channel>,
   /// `None` after `take_port_channel()` — the VDagent / clipboard stream.
   port_channel: Option<Channel>,
+  /// `None` after `take_playback_channel()` — the audio stream.
+  playback_channel: Option<Channel>,
   cursor: Arc<StdMutex<CursorState>>,
   /// Signalled whenever the pointer moved or changed shape, so the display
   /// loop can republish a frame even when no draw message arrived.
@@ -743,6 +756,36 @@ pub struct SpiceClient {
 fn parse_mouse_mode(payload: &[u8]) -> (u32, u32) {
   let mut c = Cur::new(payload, 0);
   (c.u16() as u32, c.u16() as u32)
+}
+
+/// `(channels, format, frequency)` from a PLAYBACK_START payload.
+pub(crate) fn parse_playback_start(payload: &[u8]) -> Option<(u16, u32, u32)> {
+  if payload.len() < 12 {
+    return None;
+  }
+  Some((
+    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as u16,
+    u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]),
+    u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]),
+  ))
+}
+
+/// The average of the per-channel 16-bit volumes in a PLAYBACK_VOLUME payload.
+pub(crate) fn parse_playback_volume(payload: &[u8]) -> Option<u16> {
+  let count = *payload.first()? as usize;
+  if count == 0 || payload.len() < 1 + count * 2 {
+    return None;
+  }
+  let mut sum = 0u32;
+  for i in 0..count {
+    sum += u16::from_le_bytes([payload[1 + i * 2], payload[2 + i * 2]]) as u32;
+  }
+  Some((sum / count as u32) as u16)
+}
+
+/// PLAYBACK_MUTE payload: one byte, non-zero = muted.
+pub(crate) fn parse_playback_mute(payload: &[u8]) -> bool {
+  payload.first().is_some_and(|b| *b != 0)
 }
 
 impl SpiceClient {
@@ -786,14 +829,16 @@ impl SpiceClient {
 
     let mut display = Channel::open(&transport, CHANNEL_DISPLAY, session_id, ticket).await?;
     let inputs = Channel::open(&transport, CHANNEL_INPUTS, session_id, ticket).await?;
-    // The guest's pointer lives on its own channel; the VDagent clipboard on
-    // the port channel. Both are optional — a server that refuses them (or a
-    // tunnel that cannot open another connection to the SPICE port) must not
-    // take the whole console down with it, so they are opened concurrently and
-    // under one deadline instead of gating the session one after the other.
-    let (cursor_channel, port_channel) = tokio::join!(
+    // The guest's pointer lives on its own channel, the VDagent clipboard on
+    // the port channel and the sound on the playback channel. All are optional
+    // — a server that refuses them (or a tunnel that cannot open another
+    // connection to the SPICE port) must not take the whole console down with
+    // it, so they are opened concurrently and under one deadline instead of
+    // gating the session one after the other.
+    let (cursor_channel, port_channel, playback_channel) = tokio::join!(
       open_optional(&transport, CHANNEL_CURSOR, session_id, ticket, "cursor"),
       open_optional(&transport, CHANNEL_PORT, session_id, ticket, "port"),
+      open_optional(&transport, CHANNEL_PLAYBACK, session_id, ticket, "playback"),
     );
     // DISPLAY_INIT is what makes the server start streaming, and nothing reads
     // the display socket until the session task starts. Sent before the
@@ -824,6 +869,7 @@ impl SpiceClient {
       inputs: Some(inputs),
       cursor_channel,
       port_channel,
+      playback_channel,
       cursor: Arc::new(StdMutex::new(CursorState::default())),
       cursor_notify: Arc::new(Notify::new()),
       pixmap_cache: HashMap::new(),
@@ -952,6 +998,11 @@ impl SpiceClient {
   /// Hand the port channel (VDagent / clipboard) to its own task.
   pub(crate) fn take_port_channel(&mut self) -> Option<Channel> {
     self.port_channel.take()
+  }
+
+  /// Hand the playback channel (audio) to its own task.
+  pub(crate) fn take_playback_channel(&mut self) -> Option<Channel> {
+    self.playback_channel.take()
   }
 
   /// Keep one image for later `FROM_CACHE` references, within the cache size we
@@ -3574,3 +3625,35 @@ pub async fn first_frame(
 }
 
 pub type SurfaceMap = HashMap<u32, ()>;
+
+#[cfg(test)]
+mod playback_parse_tests {
+  use super::{parse_playback_mute, parse_playback_start, parse_playback_volume};
+
+  #[test]
+  fn start_carries_channels_format_and_rate() {
+    let mut p = Vec::new();
+    p.extend_from_slice(&2u32.to_le_bytes());
+    p.extend_from_slice(&1u32.to_le_bytes());
+    p.extend_from_slice(&48_000u32.to_le_bytes());
+    assert_eq!(parse_playback_start(&p), Some((2, 1, 48_000)));
+    assert_eq!(parse_playback_start(&p[..8]), None);
+  }
+
+  #[test]
+  fn volume_is_averaged_across_channels() {
+    let mut p = vec![2u8];
+    p.extend_from_slice(&1_000u16.to_le_bytes());
+    p.extend_from_slice(&3_000u16.to_le_bytes());
+    assert_eq!(parse_playback_volume(&p), Some(2_000));
+    assert_eq!(parse_playback_volume(&[0u8]), None);
+    assert_eq!(parse_playback_volume(&[1u8, 0]), None);
+  }
+
+  #[test]
+  fn mute_reads_the_flag_byte() {
+    assert!(parse_playback_mute(&[1]));
+    assert!(!parse_playback_mute(&[0]));
+    assert!(!parse_playback_mute(&[]));
+  }
+}
