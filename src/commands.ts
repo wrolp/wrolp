@@ -294,6 +294,16 @@ export async function setTrayVisible(visible: boolean): Promise<void> {
   await invoke('set_tray_visible', { visible })
 }
 
+/**
+ * Turn clipboard sync for the remote consoles on or off — the
+ * `security.consoleClipboardSync` setting (default on, one switch for VNC and
+ * SPICE). Pushed on mount and on change like the tray settings above; running
+ * console sessions read the flag live, so a toggle needs no reconnect.
+ */
+export async function setConsoleClipboardSync(enabled: boolean): Promise<void> {
+  await invoke('set_console_clipboard_sync', { enabled })
+}
+
 export async function reorderConnections(
   orderedIds: string[],
   groupUpdates?: Record<string, string>,

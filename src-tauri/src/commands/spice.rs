@@ -104,6 +104,10 @@ pub async fn connect_spice(
     .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     + 1;
 
+  // Clipboard sync switch (Settings → Security), shared with VNC and read live
+  // by both the watcher and the VDagent handler.
+  let sync_flag = state.console_clipboard_sync.clone();
+
   {
     let mut rings = state.video_frames.lock().map_err(|e| e.to_string())?;
     rings.remove(&tab_id);
@@ -268,11 +272,13 @@ pub async fn connect_spice(
     // a guest without the agent refuses the port channel and this is skipped.
     if let Some(port_channel) = reader.take_port_channel() {
       let connected = agent_available.clone();
+      let agent_sync = sync_flag.clone();
       tauri::async_runtime::spawn(async move {
         let mut agent = SpiceAgent {
           port: port_channel,
           clipboard: String::new(),
           connected,
+          sync_enabled: agent_sync,
         };
         if let Err(e) = agent.handshake().await {
           eprintln!("[spice] tab {tab_id_u32} port handshake failed: {e} (clipboard disabled)");
@@ -304,6 +310,7 @@ pub async fn connect_spice(
       // so the request often read the previous (empty) clipboard and nothing
       // happened. Watching the sequence number is cheap — the text is read only
       // when it actually changed — and puts the grab ahead of the keystroke.
+      let sync_flag_watcher = sync_flag.clone();
       tauri::async_runtime::spawn(async move {
         let mut last = 0u32;
         loop {
@@ -313,6 +320,13 @@ pub async fn connect_spice(
             continue;
           }
           last = seq;
+          // Keep tracking the sequence number while sync is off but announce
+          // nothing — flipping the switch back on must not send whatever was
+          // copied in the meantime. An explicit paste (`spice_paste_text`)
+          // goes through its own Grab and still works.
+          if !sync_flag_watcher.load(Ordering::Relaxed) {
+            continue;
+          }
           // A clipboard the guest just wrote (guest → host) must not be echoed
           // straight back: the two directions would bounce the same text.
           if crate::commands::clipboard::is_suppressed(seq) {

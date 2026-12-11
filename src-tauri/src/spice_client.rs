@@ -1614,6 +1614,11 @@ pub struct SpiceAgent {
   /// True once the guest agent has the port open — the paste command reads this
   /// to decide between VDagent and typing.
   pub(crate) connected: Arc<AtomicBool>,
+  /// The app-wide clipboard sync switch (Settings → Security, shared with VNC).
+  /// Read per incoming message: while off, guest copies are not written to the
+  /// host clipboard and the guest is not answered with the host text. An
+  /// explicit paste still caches its text through `send_grab` and is answered.
+  pub(crate) sync_enabled: Arc<AtomicBool>,
 }
 
 impl SpiceAgent {
@@ -1727,6 +1732,11 @@ impl SpiceAgent {
         self.port.write_msg(MSGC_SPICEVMC_DATA, &reply).await
       }
       VD_AGENT_CLIPBOARD_GRAB => {
+        // Sync off: do not pull the guest's copy — it could not be written to
+        // the host clipboard anyway.
+        if !self.sync_enabled.load(Ordering::Relaxed) {
+          return Ok(());
+        }
         if !grab_offers_utf8(data) {
           return Ok(());
         }
@@ -1742,6 +1752,11 @@ impl SpiceAgent {
         let Some(text) = clipboard_text(data) else {
           return Ok(());
         };
+        // The GRAB above is skipped while sync is off, but a request issued
+        // just before the switch flipped can still land here.
+        if !self.sync_enabled.load(Ordering::Relaxed) {
+          return Ok(());
+        }
         // Empty, or the echo of the host clipboard we just announced (the guest
         // grabs it right back after applying our grab): writing it to the host
         // would only churn the sequence number and can bounce again.

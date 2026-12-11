@@ -783,16 +783,29 @@ pub struct BmcSession {
   pub session_id: u64,
 }
 
-/// One control message the frontend sends into a VNC session.
+/// One control message the frontend (or the clipboard watcher) sends into a
+/// VNC session.
 ///
-/// Unlike Telnet/BMC (plain byte streams), VNC has two independent event
-/// channels — keyboard (keysym + up/down) and pointer (x, y, button_mask).
-/// We combine them into a single `UnboundedSender<VncControlMsg>` so the
-/// background RFB task only needs to drive one read loop.
-#[derive(Debug, Clone, Copy)]
+/// Unlike Telnet/BMC (plain byte streams), VNC has several independent event
+/// channels — keyboard (keysym + up/down), pointer (x, y, button_mask) and
+/// clipboard (host text → ClientCutText). We combine them into a single
+/// `UnboundedSender<VncControlMsg>` so the background RFB task only needs to
+/// drive one read loop.
+#[derive(Debug, Clone)]
 pub enum VncControlMsg {
-  Key { keysym: u32, down: bool },
-  Pointer { x: u32, y: u32, button_mask: u8 },
+  Key {
+    keysym: u32,
+    down: bool,
+  },
+  Pointer {
+    x: u32,
+    y: u32,
+    button_mask: u8,
+  },
+  /// Host clipboard text to push to the server.
+  CutText {
+    text: String,
+  },
 }
 
 /// Active VNC (RFB) remote-display session.
@@ -1110,6 +1123,12 @@ pub struct AppState {
   pub bmc_sessions: StdMutex<HashMap<u32, BmcSession>>,
   /// Active VNC (RFB) remote-display sessions: tab_id → session.
   pub vnc_sessions: StdMutex<HashMap<u32, VncSession>>,
+  /// Whether remote-console clipboard sync (VNC and SPICE) is enabled.
+  /// Pushed from the frontend (Settings → Security) because the backend cannot
+  /// read localStorage. Sessions hold a clone and read it live on every push /
+  /// incoming clipboard message, so a toggle applies to already-open consoles
+  /// without reconnecting.
+  pub console_clipboard_sync: Arc<std::sync::atomic::AtomicBool>,
   /// Active SPICE remote-display sessions: tab_id → session.
   pub spice_sessions: StdMutex<HashMap<u32, SpiceSession>>,
   /// Per-tab SPICE connection diagnostics, newest last. Surfaced in the UI
@@ -1356,6 +1375,7 @@ impl AppState {
       telnet_sessions: StdMutex::new(HashMap::new()),
       bmc_sessions: StdMutex::new(HashMap::new()),
       vnc_sessions: StdMutex::new(HashMap::new()),
+      console_clipboard_sync: Arc::new(std::sync::atomic::AtomicBool::new(true)),
       spice_sessions: StdMutex::new(HashMap::new()),
       spice_diag: StdMutex::new(HashMap::new()),
       video_frames: StdMutex::new(HashMap::new()),

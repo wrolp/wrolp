@@ -655,6 +655,20 @@ const DEFS: SettingDef[] = [
     describe:
       'Refuse an SSH connection when the server presents a different host key than the one recorded for that connection. Off means a change is only reported.',
   },
+  {
+    key: 'security.consoleClipboardSync',
+    kind: 'boolean',
+    group: 'security',
+    default: true,
+    // Pushed into AppState on mount and on every change (see App.tsx) — the
+    // VNC / SPICE sessions live in Rust and cannot read localStorage.
+    // Deliberately in `security` rather than `ui`: this is the switch that
+    // keeps host clipboard text inside the machine, so the AI bridge must not
+    // flip it.
+    storage: { kind: 'localStorage', key: 'wrolp-console-clipboard-sync' },
+    describe:
+      'Sync the clipboard between this machine and the remote consoles (VNC and SPICE) in both directions: host copies are pushed to the server and server copies land on the host clipboard. Off stops all automatic clipboard traffic between this machine and both console types; explicit paste buttons keep working.',
+  },
 ]
 
 const BY_KEY = new Map(DEFS.map((d) => [d.key, d]))
@@ -846,6 +860,12 @@ export function readShowTray(): boolean {
  *  reads as the shipped default (`true`). */
 export function readAutoCheckUpdates(): boolean {
   return readSetting('ui.autoCheckUpdates')?.value !== false
+}
+
+/** Whether the remote consoles (VNC and SPICE) sync the clipboard. Unknown /
+ *  corrupt storage reads as the shipped default (`true`). */
+export function readConsoleClipboardSync(): boolean {
+  return readSetting('security.consoleClipboardSync')?.value !== false
 }
 
 /** What the window close button does. An unknown / corrupt stored value reads

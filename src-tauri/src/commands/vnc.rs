@@ -6,6 +6,10 @@
 //! `VideoRing` entries. The frontend canvas polls those frames with
 //! `poll_video` and sends back keyboard/pointer events through the single
 //! `VncControlMsg` channel per session.
+//!
+//! Clipboard sync is fully backend-driven: `ServerCutText` from the reader is
+//! written to the host clipboard, and a watcher task pushes host clipboard
+//! changes back over the same control channel as `ClientCutText`.
 
 use super::*;
 use crate::vnc_rfb::{self, AuthMode, FullFrame, VideoRing};
@@ -211,6 +215,12 @@ pub async fn connect_vnc(
 
   let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
   let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
+  // A second sender for the host → server clipboard watcher; the session map
+  // below owns the original.
+  let clipboard_tx = control_tx.clone();
+  // The app-wide clipboard sync switch; read live so a toggle applies without
+  // reconnecting.
+  let sync_flag = state.console_clipboard_sync.clone();
 
   // Register the session *before* spawning the reader task so a fast frontend
   // `vnc_send_key` can immediately deliver events to the ring.
@@ -276,6 +286,9 @@ pub async fn connect_vnc(
             Some(VncControlMsg::Pointer { x, y, button_mask }) => {
               let _ = writer.send_pointer(x, y, button_mask).await;
             }
+            Some(VncControlMsg::CutText { text }) => {
+              let _ = writer.send_client_cut_text(&text).await;
+            }
             // All senders dropped (session torn down).
             None => break,
           },
@@ -289,6 +302,55 @@ pub async fn connect_vnc(
       }
     });
 
+    // Host → server clipboard watcher. Same pattern as the SPICE session:
+    // poll the cheap Windows clipboard sequence number and read the text only
+    // when it actually changed. Pushing it as ClientCutText ahead of time is
+    // what lets the guest's own paste shortcut (Ctrl+V) see the host
+    // clipboard — the remote has no agent to pull it on demand.
+    //
+    // Clips this session wrote from ServerCutText are skipped through the
+    // shared suppression counter; otherwise the two directions would echo the
+    // same text back and forth forever.
+    let sync_flag_watcher = sync_flag.clone();
+    tauri::async_runtime::spawn(async move {
+      let mut last = 0u32;
+      loop {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        // The pump task is gone (session torn down): stop instead of queueing
+        // into a dead channel forever.
+        if clipboard_tx.is_closed() {
+          break;
+        }
+        let seq = crate::commands::clipboard::sequence_number();
+        if seq == last {
+          continue;
+        }
+        last = seq;
+        // Keep tracking the sequence number while sync is off but push
+        // nothing — flipping the switch back on must not send whatever was
+        // copied in the meantime.
+        if !sync_flag_watcher.load(std::sync::atomic::Ordering::Relaxed) {
+          continue;
+        }
+        if crate::commands::clipboard::is_suppressed(seq) {
+          continue;
+        }
+        // Clipboard reads are blocking Win32 calls with retries — keep them
+        // off the async workers.
+        let text =
+          match tokio::task::spawn_blocking(crate::commands::clipboard::read_text_blocking).await {
+            Ok(Ok(text)) => text,
+            _ => continue,
+          };
+        if text.is_empty() {
+          continue;
+        }
+        if clipboard_tx.send(VncControlMsg::CutText { text }).is_err() {
+          break;
+        }
+      }
+    });
+
     let mut last_dims = (reader.width(), reader.height());
     loop {
       tokio::select! {
@@ -298,7 +360,29 @@ pub async fn connect_vnc(
         }
         result = reader.poll(&mut full_frame) => {
           match result {
-            Ok(frame_applied) => {
+            Ok(event) => {
+              let frame_applied = match event {
+                vnc_rfb::PollEvent::Frame => true,
+                vnc_rfb::PollEvent::Idle => false,
+                vnc_rfb::PollEvent::CutText(text) => {
+                  // Server → host clipboard. Empty text is ignored: several
+                  // servers announce a copy that put nothing on the
+                  // clipboard, and wiping the user's host clipboard for that
+                  // is worse than missing it.
+                  if !text.is_empty() && sync_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    tokio::task::spawn_blocking(move || {
+                      if let Err(e) =
+                        crate::commands::clipboard::write_text_blocking(&text)
+                      {
+                        eprintln!(
+                          "[vnc] tab {tab_id_u32} host clipboard write failed: {e}"
+                        );
+                      }
+                    });
+                  }
+                  false
+                }
+              };
               let dims = (reader.width(), reader.height());
               let dims_changed = dims != last_dims;
               if frame_applied || dims_changed {

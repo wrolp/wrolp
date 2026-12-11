@@ -15,7 +15,12 @@
 //!   rewrite incoming frames into RGBA so the frontend canvas consumes a
 //!   single known layout.
 //! - **Client events**: SetPixelFormat, SetEncodings, FramebufferUpdateRequest
-//!   (incremental + full), KeyEvent, PointerEvent. ClientCutText is skipped.
+//!   (incremental + full), KeyEvent, PointerEvent, ClientCutText.
+//! - **Clipboard**: `ServerCutText` is surfaced to the caller, which writes it
+//!   to the host clipboard; `ClientCutText` pushes the host clipboard to the
+//!   server. Text is sent as UTF-8 (the spec leaves the charset open; all the
+//!   servers we target accept it) and received as UTF-8 with a Latin-1
+//!   fallback.
 //!
 //! The wire IO is any `AsyncRead + AsyncWrite` stream — a plain TCP socket,
 //! or an SSH `direct-tcpip` channel when the server sits behind a jump host.
@@ -68,6 +73,23 @@ pub const VENCRYPT_MINOR: u8 = 2;
 /// Default VNC TCP port.
 pub const DEFAULT_PORT: u16 = 5900;
 
+/// Upper bound on a single clipboard payload. A cut text is capped at this
+/// size both ways: receiving, anything larger is drained and dropped instead
+/// of trusting a bogus length; sending, the text is truncated on a char
+/// boundary.
+pub const MAX_CUT_TEXT_BYTES: u32 = 4 * 1024 * 1024;
+
+/// Outcome of one [`RfbReader::poll`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollEvent {
+  /// A `FramebufferUpdate` was fully decoded into the caller's working frame.
+  Frame,
+  /// Nothing visual arrived (Bell, colour-map entries) — continue polling.
+  Idle,
+  /// The server put text on its clipboard (`ServerCutText`).
+  CutText(String),
+}
+
 /// Wire form of a FramebufferUpdateRequest (shared by the handshake, which
 /// runs before the stream is split, and [`RfbWriter`]).
 fn framebuffer_update_request_packet(
@@ -85,6 +107,18 @@ fn framebuffer_update_request_packet(
   pkt[6..8].copy_from_slice(&(w.min(u16::MAX as u32) as u16).to_be_bytes());
   pkt[8..10].copy_from_slice(&(h.min(u16::MAX as u32) as u16).to_be_bytes());
   pkt
+}
+
+/// Decode ServerCutText bytes into a string.
+///
+/// RFB does not fix the charset: the classic servers send Latin-1, while
+/// TigerVNC / RealVNC / x11vnc send UTF-8. Strict UTF-8 first, then Latin-1 —
+/// plain ASCII decodes identically either way.
+fn decode_cut_text(bytes: &[u8]) -> String {
+  match std::str::from_utf8(bytes) {
+    Ok(text) => text.to_string(),
+    Err(_) => bytes.iter().map(|&b| b as char).collect(),
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -783,6 +817,30 @@ impl RfbWriter {
     Ok(())
   }
 
+  /// Push the host clipboard to the server (`ClientCutText`).
+  ///
+  /// Sent as UTF-8 — RFB does not pin the charset down and every server we
+  /// target (TigerVNC, RealVNC, x11vnc) accepts UTF-8, which is what makes
+  /// non-Latin-1 text survive the trip.
+  pub async fn send_client_cut_text(&mut self, text: &str) -> Result<(), String> {
+    let mut len = text.len().min(MAX_CUT_TEXT_BYTES as usize);
+    // Truncating mid-character would leave the server decoding a torn tail.
+    while len > 0 && !text.is_char_boundary(len) {
+      len -= 1;
+    }
+    let mut pkt = Vec::with_capacity(8 + len);
+    pkt.push(C_CLIENT_CUT_TEXT);
+    pkt.extend_from_slice(&[0u8; 3]);
+    pkt.extend_from_slice(&(len as u32).to_be_bytes());
+    pkt.extend_from_slice(&text.as_bytes()[..len]);
+    self
+      .stream
+      .write_all(&pkt)
+      .await
+      .map_err(|e| format!("VNC send ClientCutText failed: {e}"))?;
+    Ok(())
+  }
+
   pub async fn send_pointer(&mut self, x: u32, y: u32, button_mask: u8) -> Result<(), String> {
     let mut pkt = [0u8; 6];
     pkt[0] = C_POINTER_EVENT;
@@ -802,10 +860,10 @@ impl RfbReader {
   // --- Server → Client frame consumption ---
 
   /// Read and fully decode the next server message. Rects are applied to the
-  /// persistent full-frame buffer; we return `Some(())` if a FramebufferUpdate
-  /// was consumed (the caller snapshots the full frame), or `None` for
-  /// ServerCutText / Bell which we consume silently.
-  pub async fn poll(&mut self, full_frame: &mut FullFrame) -> Result<bool, String> {
+  /// persistent full-frame buffer. `ServerCutText` comes back as
+  /// [`PollEvent::CutText`] for the caller to put on the host clipboard;
+  /// Bell / colour-map messages are consumed silently.
+  pub async fn poll(&mut self, full_frame: &mut FullFrame) -> Result<PollEvent, String> {
     let mut msg_type = [0u8];
     // No timeout here — the server can sit idle for minutes (e.g. a display
     // with no input). The caller handles connection loss separately.
@@ -820,16 +878,13 @@ impl RfbReader {
     match msg_type[0] {
       MSG_FRAMEBUFFER_UPDATE => {
         self.consume_framebuffer_update(full_frame).await?;
-        Ok(true)
+        Ok(PollEvent::Frame)
       }
-      MSG_BELL => Ok(false),
-      MSG_SERVER_CUT_TEXT => {
-        self.consume_server_cut_text().await?;
-        Ok(false)
-      }
+      MSG_BELL => Ok(PollEvent::Idle),
+      MSG_SERVER_CUT_TEXT => Ok(PollEvent::CutText(self.consume_server_cut_text().await?)),
       MSG_SET_COLOR_MAP_ENTRIES => {
         self.consume_color_map().await?;
-        Ok(false)
+        Ok(PollEvent::Idle)
       }
       other => Err(format!("Unknown VNC server message type 0x{other:02x}")),
     }
@@ -863,19 +918,31 @@ impl RfbReader {
     Ok(())
   }
 
-  async fn consume_server_cut_text(&mut self) -> Result<(), String> {
-    let mut header = [0u8; 8];
+  /// Read a ServerCutText body and decode it. The wire layout after the type
+  /// byte is 3 bytes padding + 4 bytes length + text (RFB 3.8 §7.6.4).
+  async fn consume_server_cut_text(&mut self) -> Result<String, String> {
+    let mut header = [0u8; 7];
     read_exact(&mut self.stream, &mut header)
       .await
       .map_err(|e| format!("VNC read ServerCutText header failed: {e}"))?;
-    let len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    let len = u32::from_be_bytes([header[3], header[4], header[5], header[6]]);
+    if len > MAX_CUT_TEXT_BYTES {
+      // Drain instead of allocating: one bogus length must not exhaust memory
+      // or desync every following message.
+      eprintln!("[vnc] dropping oversized ServerCutText ({len} bytes)");
+      let mut limited = (&mut self.stream).take(len as u64);
+      tokio::io::copy(&mut limited, &mut tokio::io::sink())
+        .await
+        .map_err(|e| format!("VNC drain oversized ServerCutText failed: {e}"))?;
+      return Ok(String::new());
+    }
     let mut buf = vec![0u8; len as usize];
     if len > 0 {
       read_exact(&mut self.stream, &mut buf)
         .await
         .map_err(|e| format!("VNC read ServerCutText body failed: {e}"))?;
     }
-    Ok(())
+    Ok(decode_cut_text(&buf))
   }
 
   async fn consume_color_map(&mut self) -> Result<(), String> {
@@ -1800,5 +1867,81 @@ mod des_known_answer_tests {
       hex(&des_vnc_response("ubuntu", &challenge)),
       "915c219135ca68fb88f7a7e08e197cc6"
     );
+  }
+}
+
+#[cfg(test)]
+mod cut_text_tests {
+  use super::*;
+
+  fn reader_on(
+    stream: Box<dyn RfbStream>,
+  ) -> (RfbReader, tokio::io::WriteHalf<Box<dyn RfbStream>>) {
+    let (read, write) = tokio::io::split(stream);
+    (
+      RfbReader {
+        stream: read,
+        width: 8,
+        height: 8,
+      },
+      write,
+    )
+  }
+
+  // The header after the type byte is 3 bytes padding + 4 bytes length; an
+  // off-by-one here desyncs the whole RFB stream on the first server copy.
+  #[tokio::test]
+  async fn server_cut_text_is_decoded_and_stream_stays_in_sync() {
+    let (client, mut server) = tokio::io::duplex(1024);
+    let (mut reader, _write) = reader_on(Box::new(client));
+    let text = "剪贴板 ✓";
+    let mut pkt = vec![MSG_SERVER_CUT_TEXT, 0, 0, 0];
+    pkt.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    pkt.extend_from_slice(text.as_bytes());
+    server.write_all(&pkt).await.unwrap();
+
+    let mut frame = FullFrame::blank(8, 8);
+    assert_eq!(
+      reader.poll(&mut frame).await.unwrap(),
+      PollEvent::CutText(text.to_string())
+    );
+
+    // A Bell right after must parse cleanly — proving no bytes were eaten.
+    server.write_all(&[MSG_BELL]).await.unwrap();
+    assert_eq!(reader.poll(&mut frame).await.unwrap(), PollEvent::Idle);
+  }
+
+  #[tokio::test]
+  async fn server_cut_text_falls_back_to_latin1() {
+    let (client, mut server) = tokio::io::duplex(1024);
+    let (mut reader, _write) = reader_on(Box::new(client));
+    // "é test" in Latin-1 — not valid UTF-8.
+    let body = [0xe9u8, b' ', b't', b'e', b's', b't'];
+    let mut pkt = vec![MSG_SERVER_CUT_TEXT, 0, 0, 0];
+    pkt.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    pkt.extend_from_slice(&body);
+    server.write_all(&pkt).await.unwrap();
+
+    let mut frame = FullFrame::blank(8, 8);
+    assert_eq!(
+      reader.poll(&mut frame).await.unwrap(),
+      PollEvent::CutText("é test".to_string())
+    );
+  }
+
+  #[tokio::test]
+  async fn client_cut_text_uses_the_wire_layout() {
+    let (client, mut server) = tokio::io::duplex(1024);
+    let (_read, write) = tokio::io::split(Box::new(client) as Box<dyn RfbStream>);
+    let mut writer = RfbWriter { stream: write };
+
+    writer.send_client_cut_text("hi").await.unwrap();
+
+    let mut buf = [0u8; 10];
+    server.read_exact(&mut buf).await.unwrap();
+    assert_eq!(buf[0], C_CLIENT_CUT_TEXT);
+    assert_eq!(&buf[1..4], &[0, 0, 0]);
+    assert_eq!(&buf[4..8], &2u32.to_be_bytes());
+    assert_eq!(&buf[8..10], b"hi");
   }
 }

@@ -286,6 +286,7 @@ pub fn run() {
       commands::connect_vnc,
       commands::vnc_send_key,
       commands::vnc_send_pointer,
+      commands::set_console_clipboard_sync,
       commands::poll_video,
       commands::close_vnc,
       commands::connect_spice,

@@ -13,6 +13,24 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+/// Settings → Security: turn clipboard sync for the remote consoles (VNC and
+/// SPICE) on or off.
+///
+/// Sessions hold a clone of the `AtomicBool` and read it live on every push /
+/// incoming clipboard message, so the switch applies to already-open consoles
+/// without reconnecting. Explicit paste actions (`spice_paste_text`, the
+/// canvas paste button) are user intent and stay available either way.
+#[tauri::command]
+pub fn set_console_clipboard_sync(
+  state: tauri::State<'_, crate::ssh_session::AppState>,
+  enabled: bool,
+) -> Result<(), String> {
+  state
+    .console_clipboard_sync
+    .store(enabled, Ordering::Relaxed);
+  Ok(())
+}
+
 /// Sequence number of a clipboard this crate wrote itself (guest → host).
 ///
 /// The host → guest watcher must not announce it back: the text would bounce

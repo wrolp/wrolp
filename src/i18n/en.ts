@@ -659,6 +659,9 @@ const en = {
   strictHostKeyLabel: 'Strict host key checking',
   strictHostKeyHelp:
     'Refuse an SSH connection when the server presents a different host key than the one recorded for that connection. Off means a change is only reported. A rebuilt or re-imaged machine legitimately presents a new key.',
+  consoleClipboardSyncLabel: 'Sync the clipboard with VNC and SPICE consoles',
+  consoleClipboardSyncHelp:
+    'Copies made on this machine are pushed to the remote console, and text copied on the remote lands on this machine’s clipboard — Ctrl+V works both ways for VNC and SPICE. Off stops all automatic clipboard traffic between this machine and both console types; an explicit paste button still works. The switch applies to already-open consoles immediately.',
   hostKeyChangedToast:
     'Host key for {host} changed.\nOn record: {previous}\nNow: {fingerprint}\n\nEither this machine was rebuilt, or something is intercepting the connection. Settings → Security can refuse such a connection outright.',
   windowOpacity: 'Window Opacity',

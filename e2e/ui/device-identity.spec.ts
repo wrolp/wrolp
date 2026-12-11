@@ -171,12 +171,44 @@ test('the Security pane holds the toggle and writes the registry key', async ({ 
   await page.locator('.settings-btn').click()
   await page.locator('.settings-nav-item', { hasText: 'Security' }).click()
 
-  const toggle = page.locator('.settings-pane input[type="checkbox"]')
+  const toggle = page.locator('.settings-pane input[data-setting="security.strictHostKey"]')
   await expect(toggle).toHaveCount(1)
   await expect(toggle).not.toBeChecked()
   await toggle.click()
   await expect(toggle).toBeChecked()
   expect(await page.evaluate(() => localStorage.getItem('wrolp-strict-host-key'))).toBe('1')
+})
+
+test('the console clipboard sync switch is on by default and pushes live changes', async ({
+  page,
+}) => {
+  // One switch covers VNC and SPICE, and it is the only way to keep host
+  // clipboard text inside the machine — the backend must hear about changes
+  // without a reconnect: AppState is pushed on mount and on every settings
+  // change (both console loops read the flag per tick / message).
+  await boot(page)
+  await expect
+    .poll(
+      async () =>
+        (await invokedCalls(page)).filter((c) => c.cmd === 'set_console_clipboard_sync').pop()?.args
+          .enabled,
+    )
+    .toBe(true)
+
+  await page.locator('.settings-btn').click()
+  await page.locator('.settings-nav-item', { hasText: 'Security' }).click()
+  const toggle = page.locator('.settings-pane input[data-setting="security.consoleClipboardSync"]')
+  await expect(toggle).toBeChecked()
+  await toggle.click()
+  await expect(toggle).not.toBeChecked()
+  expect(await page.evaluate(() => localStorage.getItem('wrolp-console-clipboard-sync'))).toBe('0')
+  await expect
+    .poll(
+      async () =>
+        (await invokedCalls(page)).filter((c) => c.cmd === 'set_console_clipboard_sync').pop()?.args
+          .enabled,
+    )
+    .toBe(false)
 })
 
 test('the AI cannot switch strict host key checking off, or on', async ({ page }) => {

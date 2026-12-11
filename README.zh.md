@@ -106,7 +106,7 @@
 - **VNC（RFB 3.8）**：纯 Rust 实现的 RFB 客户端（`vnc_rfb.rs`），支持 `none` / `vnc` / `vencrypt` 认证。后端解码后推入按标签隔离的 `video_frames` 环形缓冲；前端 `VncCanvas` 以 `requestAnimationFrame` 轮询（最高约 60 Hz），并带上最后渲染的帧序号，让过期帧在网络往返前就被丢弃——即使 UI 跟不上，延迟也始终受控。
 - **SPICE**：完整的 SPICE 客户端（`spice_client.rs`）—— link/auth 握手（RSA-OAEP ticket）、显示解码（bitmap / LZ / QUIC / JPEG，带 pixmap 缓存）、client mouse mode 输入、cursor 通道与 VDagent port 通道。随附 QEMU QUIC 解码器（`spice_quic.rs`）与 US 扫描码表。
 - **一套画布，两种协议**：`VncCanvas.tsx` 同时承载两者。像素从后端返回的 `ArrayBuffer` 直接上传到 WebGL2 纹理（无 `ImageData` 拷贝、无 2D 画布重传）；画布保持服务器原生分辨率，由 CSS 负责缩放。键盘 / 鼠标被翻译成对应协议的输入事件（RFB keysym / SPICE 扫描码；RFB 指针掩码 / SPICE 绝对坐标）。SPICE 把一帧动画内产生的所有事件合并成一次 `spiceInput` IPC。
-- **双向剪贴板**（SPICE）：主机 → 客机经 VDagent 或模拟键入；客机 → 主机经 `CLIPBOARD_GRAB` / `REQUEST` / `DATA` 写入主机剪贴板。帧头带 `CLIPBOARD_AGENT` 标志，客机没有 agent 时画布只提供粘贴按钮。
+- **双向剪贴板**：VNC 通过 RFB `ClientCutText` 把主机剪贴板推给服务端（会话监视主机剪贴板变化），收到 `ServerCutText` 时写入主机剪贴板。SPICE 主机 → 客机经 VDagent 或模拟键入，客机 → 主机经 `CLIPBOARD_GRAB` / `REQUEST` / `DATA` 写入主机剪贴板；帧头带 `CLIPBOARD_AGENT` 标志，客机没有 agent 时画布只提供粘贴按钮。一个开关（设置 → 安全）可同时关闭两类控制台的自动剪贴板同步，对已打开的会话立即生效，显式粘贴按钮不受影响。
 - **SSH 跳板隧道**：两种控制台都可把流量承载在已保存 SSH 连接的 `direct-tcpip` 通道内——在连接编辑器的「经隧道」选择器里挑选跳板机（远端端点默认 `127.0.0.1`），即可访问只监听 loopback 的显示服务。SPICE 的所有通道都走同一条隧道。
 - 两者都作为独立标签打开（挂载在 `VncCanvas` 上），共用重连与浮动窗口生命周期，并在首页显示真实协议标签。
 

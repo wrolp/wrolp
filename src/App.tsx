@@ -157,6 +157,7 @@ import {
   quitApp,
   setCloseToTray,
   setTrayVisible,
+  setConsoleClipboardSync,
   saveConnection,
   listTunnels,
   startTunnel,
@@ -235,6 +236,7 @@ import {
   readShowTray,
   readAutoCheckUpdates,
   readWindowCloseAction,
+  readConsoleClipboardSync,
   TERMINAL_FONT_CHOICES,
   withNerdFontFallback,
   type AppearanceSnapshot,
@@ -1196,6 +1198,7 @@ function TerminalToggleSetting({
       >
         <input
           type="checkbox"
+          data-setting={settingKey}
           checked={on}
           onChange={(e) => applySettingChanges({ [settingKey]: e.target.checked }, 'user')}
         />
@@ -5703,12 +5706,13 @@ export default function App() {
     })
   }, [tabs, activeTabId, connections, localTerminals, recentConnections, getTabLabel, t])
 
-  // Push the window-close behaviour and the tray visibility to the backend on
-  // mount and on every settings change. Rust owns the CloseRequested handler and
-  // the icon, and cannot read localStorage, so AppState is its only source of
-  // truth; the handler reads it at click time, so a toggle takes effect without
-  // a restart. Re-pushing on any setting change is cheap and keeps the two sides
-  // in sync if the AI bridge or the tray menu writes the same keys.
+  // Push the window-close behaviour, the tray visibility and the console
+  // clipboard sync switch to the backend on mount and on every settings change.
+  // Rust owns the CloseRequested handler, the icon and the VNC / SPICE sessions,
+  // and cannot read localStorage, so AppState is its only source of truth; each
+  // reads it at use time, so a toggle takes effect without a restart. Re-pushing
+  // on any setting change is cheap and keeps the two sides in sync if the AI
+  // bridge or the tray menu writes the same keys.
   useEffect(() => {
     const push = () => {
       void setCloseToTray(readWindowCloseAction() === 'hide').catch((err) => {
@@ -5716,6 +5720,9 @@ export default function App() {
       })
       void setTrayVisible(readShowTray()).catch((err) => {
         console.error('Failed to push the tray visibility setting:', err)
+      })
+      void setConsoleClipboardSync(readConsoleClipboardSync()).catch((err) => {
+        console.error('Failed to push the console clipboard sync setting:', err)
       })
     }
     push()
@@ -7685,6 +7692,11 @@ export default function App() {
                             settingKey="security.strictHostKey"
                             label={t('strictHostKeyLabel')}
                             help={t('strictHostKeyHelp')}
+                          />
+                          <TerminalToggleSetting
+                            settingKey="security.consoleClipboardSync"
+                            label={t('consoleClipboardSyncLabel')}
+                            help={t('consoleClipboardSyncHelp')}
                           />
                         </div>
                       </div>
