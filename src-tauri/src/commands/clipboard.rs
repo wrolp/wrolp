@@ -31,6 +31,25 @@ pub fn set_console_clipboard_sync(
   Ok(())
 }
 
+/// Settings → Security: one direction of the console clipboard switch.
+/// `in` gates remote → host writes, `out` gates host → remote pushes. Both are
+/// still subordinate to [`set_console_clipboard_sync`].
+#[tauri::command]
+pub fn set_console_clipboard_direction(
+  state: tauri::State<'_, crate::ssh_session::AppState>,
+  direction: String,
+  enabled: bool,
+) -> Result<(), String> {
+  match direction.as_str() {
+    "in" => state.console_clipboard_in.store(enabled, Ordering::Relaxed),
+    "out" => state
+      .console_clipboard_out
+      .store(enabled, Ordering::Relaxed),
+    other => return Err(format!("Unknown clipboard direction '{other}'")),
+  }
+  Ok(())
+}
+
 /// Sequence number of a clipboard this crate wrote itself (guest → host).
 ///
 /// The host → guest watcher must not announce it back: the text would bounce

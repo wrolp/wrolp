@@ -669,6 +669,26 @@ const DEFS: SettingDef[] = [
     describe:
       'Sync the clipboard between this machine and the remote consoles (VNC and SPICE) in both directions: host copies are pushed to the server and server copies land on the host clipboard. Off stops all automatic clipboard traffic between this machine and both console types; explicit paste buttons keep working.',
   },
+  {
+    key: 'security.consoleClipboardIn',
+    kind: 'boolean',
+    group: 'security',
+    default: true,
+    // Direction half of `security.consoleClipboardSync`; the master switch
+    // still gates both. Pushed to AppState like the other console switches.
+    storage: { kind: 'localStorage', key: 'wrolp-console-clipboard-in' },
+    describe:
+      'Allow the remote console’s clipboard to be written to this machine (remote → host). Only effective while the master console clipboard switch is on.',
+  },
+  {
+    key: 'security.consoleClipboardOut',
+    kind: 'boolean',
+    group: 'security',
+    default: true,
+    storage: { kind: 'localStorage', key: 'wrolp-console-clipboard-out' },
+    describe:
+      'Allow this machine’s clipboard to be pushed to the remote console (host → remote). Only effective while the master console clipboard switch is on.',
+  },
 ]
 
 const BY_KEY = new Map(DEFS.map((d) => [d.key, d]))
@@ -866,6 +886,16 @@ export function readAutoCheckUpdates(): boolean {
  *  corrupt storage reads as the shipped default (`true`). */
 export function readConsoleClipboardSync(): boolean {
   return readSetting('security.consoleClipboardSync')?.value !== false
+}
+
+/** Remote → host direction of the console clipboard switch (default on). */
+export function readConsoleClipboardIn(): boolean {
+  return readSetting('security.consoleClipboardIn')?.value !== false
+}
+
+/** Host → remote direction of the console clipboard switch (default on). */
+export function readConsoleClipboardOut(): boolean {
+  return readSetting('security.consoleClipboardOut')?.value !== false
 }
 
 /** What the window close button does. An unknown / corrupt stored value reads

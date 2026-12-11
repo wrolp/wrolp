@@ -628,6 +628,12 @@ const zh: Partial<Record<TranslationKey, string>> = {
   consoleClipboardSyncLabel: '与 VNC / SPICE 控制台同步剪贴板',
   consoleClipboardSyncHelp:
     '在本机复制的内容会推送到远程控制台，远程复制的文本也会写入本机剪贴板，VNC 和 SPICE 两个方向都能直接 Ctrl+V。关闭后本机与两类控制台之间不再自动传递任何剪贴板内容（显式粘贴按钮仍可使用）；开关对已打开的会话立即生效。',
+  consoleClipboardInLabel: '接收控制台剪贴板',
+  consoleClipboardInHelp:
+    '远程 → 本机：在 VNC / SPICE 控制台内复制的文本会写入本机剪贴板。仅在总开关开启时生效。',
+  consoleClipboardOutLabel: '向控制台发送剪贴板',
+  consoleClipboardOutHelp:
+    '本机 → 远程：在本机复制的内容会推送到 VNC / SPICE 控制台。仅在总开关开启时生效。',
   hostKeyChangedToast:
     '{host} 的 host key 已变更。\n记录中的：{previous}\n本次的：{fingerprint}\n\n要么这台机器被重装过，要么连接被中途截获。设置 → 安全 里可以直接拒绝这类连接。',
   windowOpacity: '窗口透明度',

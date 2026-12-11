@@ -105,8 +105,11 @@ pub async fn connect_spice(
     + 1;
 
   // Clipboard sync switch (Settings → Security), shared with VNC and read live
-  // by both the watcher and the VDagent handler.
+  // by both the watcher and the VDagent handler. `in` = remote → host,
+  // `out` = host → remote; both sit under the master switch.
   let sync_flag = state.console_clipboard_sync.clone();
+  let sync_in = state.console_clipboard_in.clone();
+  let sync_out = state.console_clipboard_out.clone();
 
   {
     let mut rings = state.video_frames.lock().map_err(|e| e.to_string())?;
@@ -272,13 +275,15 @@ pub async fn connect_spice(
     // a guest without the agent refuses the port channel and this is skipped.
     if let Some(port_channel) = reader.take_port_channel() {
       let connected = agent_available.clone();
-      let agent_sync = sync_flag.clone();
+      let agent_master = sync_flag.clone();
+      let agent_sync_in = sync_in.clone();
       tauri::async_runtime::spawn(async move {
         let mut agent = SpiceAgent {
           port: port_channel,
           clipboard: String::new(),
           connected,
-          sync_enabled: agent_sync,
+          sync_master: agent_master,
+          sync_in: agent_sync_in,
         };
         if let Err(e) = agent.handshake().await {
           eprintln!("[spice] tab {tab_id_u32} port handshake failed: {e} (clipboard disabled)");
@@ -311,6 +316,7 @@ pub async fn connect_spice(
       // happened. Watching the sequence number is cheap — the text is read only
       // when it actually changed — and puts the grab ahead of the keystroke.
       let sync_flag_watcher = sync_flag.clone();
+      let sync_out_watcher = sync_out.clone();
       tauri::async_runtime::spawn(async move {
         let mut last = 0u32;
         loop {
@@ -324,7 +330,8 @@ pub async fn connect_spice(
           // nothing — flipping the switch back on must not send whatever was
           // copied in the meantime. An explicit paste (`spice_paste_text`)
           // goes through its own Grab and still works.
-          if !sync_flag_watcher.load(Ordering::Relaxed) {
+          if !sync_flag_watcher.load(Ordering::Relaxed) || !sync_out_watcher.load(Ordering::Relaxed)
+          {
             continue;
           }
           // A clipboard the guest just wrote (guest → host) must not be echoed

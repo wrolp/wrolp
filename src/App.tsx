@@ -158,6 +158,7 @@ import {
   setCloseToTray,
   setTrayVisible,
   setConsoleClipboardSync,
+  setConsoleClipboardDirection,
   saveConnection,
   listTunnels,
   startTunnel,
@@ -237,6 +238,8 @@ import {
   readAutoCheckUpdates,
   readWindowCloseAction,
   readConsoleClipboardSync,
+  readConsoleClipboardIn,
+  readConsoleClipboardOut,
   TERMINAL_FONT_CHOICES,
   withNerdFontFallback,
   type AppearanceSnapshot,
@@ -5724,6 +5727,12 @@ export default function App() {
       void setConsoleClipboardSync(readConsoleClipboardSync()).catch((err) => {
         console.error('Failed to push the console clipboard sync setting:', err)
       })
+      void setConsoleClipboardDirection('in', readConsoleClipboardIn()).catch((err) => {
+        console.error('Failed to push the console clipboard direction (in):', err)
+      })
+      void setConsoleClipboardDirection('out', readConsoleClipboardOut()).catch((err) => {
+        console.error('Failed to push the console clipboard direction (out):', err)
+      })
     }
     push()
     return subscribeAppSettings(push)
@@ -7697,6 +7706,16 @@ export default function App() {
                             settingKey="security.consoleClipboardSync"
                             label={t('consoleClipboardSyncLabel')}
                             help={t('consoleClipboardSyncHelp')}
+                          />
+                          <TerminalToggleSetting
+                            settingKey="security.consoleClipboardIn"
+                            label={t('consoleClipboardInLabel')}
+                            help={t('consoleClipboardInHelp')}
+                          />
+                          <TerminalToggleSetting
+                            settingKey="security.consoleClipboardOut"
+                            label={t('consoleClipboardOutLabel')}
+                            help={t('consoleClipboardOutHelp')}
                           />
                         </div>
                       </div>

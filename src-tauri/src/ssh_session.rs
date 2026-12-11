@@ -1129,6 +1129,10 @@ pub struct AppState {
   /// incoming clipboard message, so a toggle applies to already-open consoles
   /// without reconnecting.
   pub console_clipboard_sync: Arc<std::sync::atomic::AtomicBool>,
+  /// Per-direction halves of the same switch: `in` = remote → host,
+  /// `out` = host → remote. The master switch above still gates both.
+  pub console_clipboard_in: Arc<std::sync::atomic::AtomicBool>,
+  pub console_clipboard_out: Arc<std::sync::atomic::AtomicBool>,
   /// Active SPICE remote-display sessions: tab_id → session.
   pub spice_sessions: StdMutex<HashMap<u32, SpiceSession>>,
   /// Per-tab SPICE connection diagnostics, newest last. Surfaced in the UI
@@ -1376,9 +1380,14 @@ impl AppState {
       bmc_sessions: StdMutex::new(HashMap::new()),
       vnc_sessions: StdMutex::new(HashMap::new()),
       console_clipboard_sync: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+      console_clipboard_in: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+      console_clipboard_out: Arc::new(std::sync::atomic::AtomicBool::new(true)),
       spice_sessions: StdMutex::new(HashMap::new()),
       spice_diag: StdMutex::new(HashMap::new()),
       video_frames: StdMutex::new(HashMap::new()),
+      vnc_cursors: StdMutex::new(HashMap::new()),
+      vnc_screens: StdMutex::new(HashMap::new()),
+      next_vnc_cursor_seq: AtomicU64::new(1),
       ftp_sessions: StdMutex::new(HashMap::new()),
       ftp_server: StdMutex::new(None),
       http_server: StdMutex::new(None),

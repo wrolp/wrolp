@@ -1614,11 +1614,14 @@ pub struct SpiceAgent {
   /// True once the guest agent has the port open — the paste command reads this
   /// to decide between VDagent and typing.
   pub(crate) connected: Arc<AtomicBool>,
-  /// The app-wide clipboard sync switch (Settings → Security, shared with VNC).
-  /// Read per incoming message: while off, guest copies are not written to the
-  /// host clipboard and the guest is not answered with the host text. An
-  /// explicit paste still caches its text through `send_grab` and is answered.
-  pub(crate) sync_enabled: Arc<AtomicBool>,
+  /// Clipboard sync switches (Settings → Security, shared with VNC):
+  /// `sync_master` gates everything, `sync_in` the remote → host direction.
+  /// Read per incoming message: while either is off, guest copies are not
+  /// written to the host clipboard and the guest is not answered with the
+  /// host text. An explicit paste still caches its text through `send_grab`
+  /// and is answered.
+  pub(crate) sync_master: Arc<AtomicBool>,
+  pub(crate) sync_in: Arc<AtomicBool>,
 }
 
 impl SpiceAgent {
@@ -1734,7 +1737,7 @@ impl SpiceAgent {
       VD_AGENT_CLIPBOARD_GRAB => {
         // Sync off: do not pull the guest's copy — it could not be written to
         // the host clipboard anyway.
-        if !self.sync_enabled.load(Ordering::Relaxed) {
+        if !self.sync_master.load(Ordering::Relaxed) || !self.sync_in.load(Ordering::Relaxed) {
           return Ok(());
         }
         if !grab_offers_utf8(data) {
@@ -1754,7 +1757,7 @@ impl SpiceAgent {
         };
         // The GRAB above is skipped while sync is off, but a request issued
         // just before the switch flipped can still land here.
-        if !self.sync_enabled.load(Ordering::Relaxed) {
+        if !self.sync_master.load(Ordering::Relaxed) || !self.sync_in.load(Ordering::Relaxed) {
           return Ok(());
         }
         // Empty, or the echo of the host clipboard we just announced (the guest

@@ -219,8 +219,10 @@ pub async fn connect_vnc(
   // below owns the original.
   let clipboard_tx = control_tx.clone();
   // The app-wide clipboard sync switch; read live so a toggle applies without
-  // reconnecting.
+  // reconnecting. `sync_in` gates remote → host, `sync_out` host → remote.
   let sync_flag = state.console_clipboard_sync.clone();
+  let sync_in = state.console_clipboard_in.clone();
+  let sync_out = state.console_clipboard_out.clone();
 
   // Register the session *before* spawning the reader task so a fast frontend
   // `vnc_send_key` can immediately deliver events to the ring.
@@ -312,6 +314,7 @@ pub async fn connect_vnc(
     // shared suppression counter; otherwise the two directions would echo the
     // same text back and forth forever.
     let sync_flag_watcher = sync_flag.clone();
+    let sync_out_watcher = sync_out.clone();
     tauri::async_runtime::spawn(async move {
       let mut last = 0u32;
       loop {
@@ -329,7 +332,9 @@ pub async fn connect_vnc(
         // Keep tracking the sequence number while sync is off but push
         // nothing — flipping the switch back on must not send whatever was
         // copied in the meantime.
-        if !sync_flag_watcher.load(std::sync::atomic::Ordering::Relaxed) {
+        if !sync_flag_watcher.load(std::sync::atomic::Ordering::Relaxed)
+          || !sync_out_watcher.load(std::sync::atomic::Ordering::Relaxed)
+        {
           continue;
         }
         if crate::commands::clipboard::is_suppressed(seq) {

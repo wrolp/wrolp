@@ -662,6 +662,12 @@ const en = {
   consoleClipboardSyncLabel: 'Sync the clipboard with VNC and SPICE consoles',
   consoleClipboardSyncHelp:
     'Copies made on this machine are pushed to the remote console, and text copied on the remote lands on this machine’s clipboard — Ctrl+V works both ways for VNC and SPICE. Off stops all automatic clipboard traffic between this machine and both console types; an explicit paste button still works. The switch applies to already-open consoles immediately.',
+  consoleClipboardInLabel: 'Accept clipboard from the console',
+  consoleClipboardInHelp:
+    'Remote → host: text copied inside a VNC or SPICE console is written to this machine’s clipboard. Only applies while the master switch above is on.',
+  consoleClipboardOutLabel: 'Send clipboard to the console',
+  consoleClipboardOutHelp:
+    'Host → remote: copies made on this machine are pushed to the VNC or SPICE console. Only applies while the master switch above is on.',
   hostKeyChangedToast:
     'Host key for {host} changed.\nOn record: {previous}\nNow: {fingerprint}\n\nEither this machine was rebuilt, or something is intercepting the connection. Settings → Security can refuse such a connection outright.',
   windowOpacity: 'Window Opacity',
