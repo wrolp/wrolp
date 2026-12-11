@@ -121,3 +121,35 @@ test('a multi-monitor server offers a screen picker that focuses one screen', as
     )
     .toMatchObject({ index: 1 })
 })
+
+test('the send-keys menu pushes SPICE chords as scancodes', async ({ page }) => {
+  const spiceConn: MockConnection = {
+    id: 's1',
+    name: 'VM',
+    host: '192.168.1.60',
+    port: 5900,
+    username: '',
+    kind: 'spice',
+  }
+  await installTauriMock(page, { connections: [spiceConn] })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+
+  const button = page.locator('.vnc-keys-btn')
+  await expect(button).toBeVisible()
+  await button.click()
+  await page.locator('button', { hasText: 'Ctrl+Alt+Del' }).click()
+
+  // Down Ctrl, Alt, Del (0x1d, 0x38, 0x153) then released in reverse order,
+  // all through spice_input key events.
+  await expect
+    .poll(async () => {
+      const keys = (await invokedCalls(page))
+        .filter((c) => c.cmd === 'spice_input')
+        .flatMap((c) => (c.args.events as Array<Record<string, unknown>>) ?? [])
+        .filter((e) => e.kind === 'key')
+      return keys.map((e) => `${e.code}:${e.down}`)
+    })
+    .toEqual(['29:true', '56:true', '339:true', '339:false', '56:false', '29:false'])
+})

@@ -32,6 +32,18 @@ const VNC_SPECIAL_KEYS = [
   { labelKey: 'vncKeyPrintScreen', keysyms: [0xff61] },
 ] as const
 
+/** The same host-swallowed chords for SPICE, as DOM codes resolved through
+ *  the scancode table (the inputs channel wants PC set-1 scancodes). */
+const SPICE_SPECIAL_KEYS = [
+  { labelKey: 'vncKeyCtrlAltDel', codes: ['ControlLeft', 'AltLeft', 'Delete'] },
+  { labelKey: 'vncKeyAltTab', codes: ['AltLeft', 'Tab'] },
+  { labelKey: 'vncKeyAltEsc', codes: ['AltLeft', 'Escape'] },
+  { labelKey: 'vncKeyCtrlShiftEsc', codes: ['ControlLeft', 'ShiftLeft', 'Escape'] },
+  { labelKey: 'vncKeyAltF4', codes: ['AltLeft', 'F4'] },
+  { labelKey: 'vncKeySuper', codes: ['MetaLeft'] },
+  { labelKey: 'vncKeyPrintScreen', codes: ['PrintScreen'] },
+] as const
+
 interface Props {
   tabId: number
   /** Which remote-display protocol the tab speaks. Both stream frames into the
@@ -873,16 +885,29 @@ export function VncCanvas({
   // to register it (a same-instant press/release burst is dropped by some
   // remote OSes). Only reachable for VNC — the menu is VNC-only.
   const sendSpecialKeys = useCallback(
-    (keysyms: readonly number[]) => {
+    (chord: { keysyms?: readonly number[]; codes?: readonly string[] }) => {
       setKeysMenuOpen(false)
       canvasRef.current?.focus()
-      if (kind !== 'vnc' || keysyms.length === 0) return
-      for (const ks of keysyms) void vncSendKey(tabId, ks, true)
-      window.setTimeout(() => {
-        for (const ks of [...keysyms].reverse()) void vncSendKey(tabId, ks, false)
-      }, 60)
+      if (kind === 'vnc' && chord.keysyms && chord.keysyms.length > 0) {
+        const keysyms = chord.keysyms
+        for (const ks of keysyms) void vncSendKey(tabId, ks, true)
+        window.setTimeout(() => {
+          for (const ks of [...keysyms].reverse()) void vncSendKey(tabId, ks, false)
+        }, 60)
+        return
+      }
+      if (kind === 'spice' && chord.codes && chord.codes.length > 0) {
+        const codes = chord.codes.map(codeToScancode).filter((code) => code !== 0)
+        if (codes.length === 0) return
+        sendInput(codes.map((code) => ({ kind: 'key' as const, code, down: true })))
+        window.setTimeout(() => {
+          sendInput(
+            [...codes].reverse().map((code) => ({ kind: 'key' as const, code, down: false })),
+          )
+        }, 60)
+      }
     },
-    [kind, tabId],
+    [kind, tabId, sendInput],
   )
 
   // Host clipboard into a SPICE tab: push the text to the guest. The backend
@@ -1328,7 +1353,7 @@ export function VncCanvas({
           </button>
         </div>
       )}
-      {kind === 'vnc' && !viewOnly && (
+      {(kind === 'vnc' || kind === 'spice') && !viewOnly && (
         <>
           {keysMenuOpen && (
             // Click-away shield: closes the menu without letting the click
@@ -1385,35 +1410,38 @@ export function VncCanvas({
                 boxShadow: '0 6px 18px rgba(0,0,0,0.45)',
               }}
             >
-              {VNC_SPECIAL_KEYS.map((item) => (
-                <button
-                  key={item.labelKey}
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    sendSpecialKeys(item.keysyms)
-                  }}
-                  style={{
-                    textAlign: 'left',
-                    padding: '5px 10px',
-                    fontSize: 12,
-                    color: '#ddd',
-                    background: 'transparent',
-                    border: 'none',
-                    borderRadius: 4,
-                    cursor: 'pointer',
-                  }}
-                  onMouseEnter={(e) => {
-                    e.currentTarget.style.background = 'rgba(255,255,255,0.1)'
-                  }}
-                  onMouseLeave={(e) => {
-                    e.currentTarget.style.background = 'transparent'
-                  }}
-                >
-                  {t(item.labelKey)}
-                </button>
-              ))}
+              {(kind === 'vnc' ? VNC_SPECIAL_KEYS : SPICE_SPECIAL_KEYS).map((item) => {
+                const chord = 'keysyms' in item ? { keysyms: item.keysyms } : { codes: item.codes }
+                return (
+                  <button
+                    key={item.labelKey}
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      sendSpecialKeys(chord)
+                    }}
+                    style={{
+                      textAlign: 'left',
+                      padding: '5px 10px',
+                      fontSize: 12,
+                      color: '#ddd',
+                      background: 'transparent',
+                      border: 'none',
+                      borderRadius: 4,
+                      cursor: 'pointer',
+                    }}
+                    onMouseEnter={(e) => {
+                      e.currentTarget.style.background = 'rgba(255,255,255,0.1)'
+                    }}
+                    onMouseLeave={(e) => {
+                      e.currentTarget.style.background = 'transparent'
+                    }}
+                  >
+                    {t(item.labelKey)}
+                  </button>
+                )
+              })}
             </div>
           )}
         </>
