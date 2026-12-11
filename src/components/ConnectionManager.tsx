@@ -1817,6 +1817,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
     connection?.vncContinuousUpdates === true,
   )
   const [spiceTls, setSpiceTls] = useState(connection?.spiceTls === true)
+  const [spiceSharedFolder, setSpiceSharedFolder] = useState(connection?.spiceSharedFolder || '')
   const [vncViaRemoteHost, setVncViaRemoteHost] = useState(
     connection?.vncViaRemoteHost || '127.0.0.1',
   )
@@ -2081,6 +2082,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       vncColorDepth: isVnc && vncColorDepth === 16 ? 16 : undefined,
       vncContinuousUpdates: isVnc && vncContinuousUpdates ? true : undefined,
       spiceTls: isSpice && spiceTls ? true : undefined,
+      spiceSharedFolder: isSpice && spiceSharedFolder.trim() ? spiceSharedFolder.trim() : undefined,
       vncViaRemoteHost:
         isDisplay && vncViaConnectionId ? vncViaRemoteHost.trim() || '127.0.0.1' : undefined,
     }
@@ -2694,6 +2696,21 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                   </label>
                   <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
                     {t('spiceTlsHelp')}
+                  </div>
+                </div>
+              )}
+              {kind === 'spice' && (
+                <div className="form-group">
+                  <label>{t('spiceSharedFolder')}</label>
+                  <ClearableInput
+                    value={spiceSharedFolder}
+                    onValueChange={setSpiceSharedFolder}
+                    placeholder="C:/Shared"
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                  <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
+                    {t('spiceSharedFolderHelp')}
                   </div>
                 </div>
               )}

@@ -75,6 +75,7 @@ fn conn(id: &str, name: &str) -> ConnectionConfig {
     vnc_color_depth: None,
     vnc_continuous_updates: None,
     spice_tls: None,
+    spice_shared_folder: None,
   }
 }
 
@@ -129,6 +130,26 @@ async fn connections_crud_roundtrips_to_disk() {
     .await
     .expect("delete"));
   assert!(list_conns(&app).await.is_empty());
+}
+
+/// New console fields have to survive the in-memory → persisted → in-memory
+/// trip: the structs are duplicated (secrets encrypted on disk), and a field
+/// missing from either side is dropped without an error.
+#[tokio::test]
+async fn console_fields_roundtrip_to_disk() {
+  let app = build_test_app();
+  let mut c = conn("c1", "Console");
+  c.kind = Some("spice".into());
+  c.spice_tls = Some(true);
+  c.spice_shared_folder = Some("/srv/share".into());
+  commands::save_connection(app.state(), c)
+    .await
+    .expect("save");
+
+  let conns = list_conns(&app).await;
+  assert_eq!(conns.len(), 1);
+  assert_eq!(conns[0].spice_tls, Some(true));
+  assert_eq!(conns[0].spice_shared_folder.as_deref(), Some("/srv/share"));
 }
 
 #[tokio::test]

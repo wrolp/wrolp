@@ -267,6 +267,9 @@ const zh: Partial<Record<TranslationKey, string>> = {
   spiceTls: 'TLS 加密通道',
   spiceTlsHelp:
     '所有 SPICE 通道走 TLS——端口填服务端的 TLS 端口。自签名证书会被接受，并在日志中打印其指纹。',
+  spiceSharedFolder: '共享文件夹',
+  spiceSharedFolderHelp:
+    '把本机目录以只读 WebDAV 方式共享给客户机；客户机需安装 spice-webdavd（或文件管理器支持 Spice Folder）。留空则不共享。',
   vncViaNone: '不使用隧道 — 直连',
   vncViaHint:
     'VNC 数据经该 SSH 连接的 direct-tcpip 通道传输。适用于 VNC 服务只监听跳板机回环地址的情况（如 TigerVNC -localhost=1），无需另开本地端口。',

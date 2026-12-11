@@ -8,6 +8,7 @@ mod cmd_fs;
 mod spice_audio;
 pub mod spice_client;
 pub mod spice_quic;
+mod spice_webdav;
 pub mod vnc_rfb;
 // `commands`/`db`/`ssh_session` are `pub` so `src-tauri/tests/` integration
 // tests can drive the `#[tauri::command]` handlers via `tauri::test`.

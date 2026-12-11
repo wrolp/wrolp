@@ -41,6 +41,10 @@ pub struct SpiceConfig {
   /// at the server's TLS port when this is on.
   #[serde(default)]
   pub tls: bool,
+  /// Local directory exposed to the guest as a read-only WebDAV folder through
+  /// the SPICE webdav channel.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub shared_folder: Option<String>,
 }
 
 fn default_spice_port() -> u16 {
@@ -263,6 +267,7 @@ pub async fn connect_spice(
 
   let tab_id_u32 = tab_id;
   let session_id_task = session_id;
+  let shared_folder = cfg.shared_folder.clone();
 
   tauri::async_runtime::spawn(async move {
     let _via_keepalive = via_keepalive;
@@ -457,6 +462,63 @@ pub async fn connect_spice(
               }
             }
             _ => {}
+          }
+        }
+      });
+    }
+    // Shared folder: the webdav channel carries raw HTTP bytes from the
+    // guest's spice-webdavd; answer them from the configured directory. The
+    // channel is drained even without a folder, so a guest daemon talking into
+    // an unread socket cannot wedge the server's channel thread.
+    if let Some(mut webdav) = reader.take_webdav_channel() {
+      let app_dav = app.clone();
+      tauri::async_runtime::spawn(async move {
+        use crate::spice_client::{MSGC_SPICEVMC_DATA, MSG_SPICEVMC_DATA};
+        let root = shared_folder
+          .as_deref()
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(std::path::PathBuf::from);
+        let mut server = match root {
+          Some(root) if crate::spice_webdav::is_shareable_dir(&root) => {
+            spice_diag(
+              &app_dav,
+              tab_id_u32,
+              format!("shared folder: {}", root.display()),
+            );
+            Some(crate::spice_webdav::WebDavServer::new(root))
+          }
+          Some(root) => {
+            spice_diag(
+              &app_dav,
+              tab_id_u32,
+              format!("shared folder '{}' is not a directory", root.display()),
+            );
+            None
+          }
+          None => None,
+        };
+        loop {
+          let (msg_type, payload) = match webdav.read_msg().await {
+            Ok(msg) => msg,
+            Err(e) => {
+              eprintln!("[spice] tab {tab_id_u32} webdav channel: {e}");
+              break;
+            }
+          };
+          if msg_type != MSG_SPICEVMC_DATA {
+            continue;
+          }
+          let Some(server) = server.as_mut() else {
+            continue;
+          };
+          for response in server.feed(&payload) {
+            for chunk in response.chunks(64 * 1024) {
+              if let Err(e) = webdav.write_msg(MSGC_SPICEVMC_DATA, chunk).await {
+                eprintln!("[spice] tab {tab_id_u32} webdav send: {e}");
+                return;
+              }
+            }
           }
         }
       });

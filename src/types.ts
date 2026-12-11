@@ -51,6 +51,9 @@ export interface ConnectionConfig {
   /** SPICE: wrap every channel socket in TLS (point the port at the server's
    *  TLS port). */
   spiceTls?: boolean
+  /** SPICE: local directory exposed to the guest as a read-only WebDAV
+   *  folder (needs spice-webdavd / the Spice Folder in the guest). */
+  spiceSharedFolder?: string
 }
 
 /** SPICE connection parameters sent to `connectSpice`. */
@@ -68,6 +71,9 @@ export interface SpiceConfig {
   viaRemoteHost?: string
   /** Wrap each channel socket in TLS before the link handshake. */
   tls?: boolean
+  /** Local directory served as a read-only WebDAV folder over the webdav
+   *  channel. */
+  sharedFolder?: string
 }
 
 /**

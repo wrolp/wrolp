@@ -269,6 +269,9 @@ const en = {
   spiceTls: 'TLS encryption',
   spiceTlsHelp:
     'Wrap every SPICE channel in TLS — set the port to the server’s TLS port. Self-signed certificates are accepted and their fingerprint is logged.',
+  spiceSharedFolder: 'Shared folder',
+  spiceSharedFolderHelp:
+    'Expose a local directory to the guest as a read-only WebDAV folder. The guest needs spice-webdavd (or a file manager with Spice Folder support). Leave empty to share nothing.',
   vncViaNone: 'No tunnel — direct connection',
   vncViaHint:
     'Runs the VNC stream inside this SSH connection’s direct-tcpip channel. Useful when the VNC server only listens on the jump host’s loopback (e.g. TigerVNC -localhost=1).',

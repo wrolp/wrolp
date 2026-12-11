@@ -431,6 +431,7 @@ export function VncCanvas({
               viaConnectionId: cfg.vncViaConnectionId,
               viaRemoteHost: cfg.vncViaRemoteHost,
               tls: cfg.spiceTls === true,
+              sharedFolder: cfg.spiceSharedFolder?.trim() || undefined,
             },
             tabId,
           )

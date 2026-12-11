@@ -54,6 +54,7 @@ pub const CHANNEL_INPUTS: u8 = 3;
 pub const CHANNEL_CURSOR: u8 = 4;
 pub const CHANNEL_PLAYBACK: u8 = 5;
 pub const CHANNEL_PORT: u8 = 10;
+pub const CHANNEL_WEBDAV: u8 = 11;
 
 // Playback channel (server → client). The server sends raw PCM because our
 // link message advertises no channel caps (no OPUS / CELT support).
@@ -120,8 +121,8 @@ const MSG_PORT_EVENT: u16 = 202;
 const MSGC_PORT_EVENT: u16 = 201;
 // VDAgent bytes ride these frames (server → client / client → server share 101
 // in their own namespaces).
-const MSG_SPICEVMC_DATA: u16 = 101;
-const MSGC_SPICEVMC_DATA: u16 = 101;
+pub(crate) const MSG_SPICEVMC_DATA: u16 = 101;
+pub(crate) const MSGC_SPICEVMC_DATA: u16 = 101;
 
 const PORT_EVENT_OPENED: u32 = 1;
 const PORT_EVENT_CLOSED: u32 = 2;
@@ -435,7 +436,7 @@ impl Channel {
     })
   }
 
-  async fn write_msg(&mut self, msg_type: u16, payload: &[u8]) -> Result<(), String> {
+  pub(crate) async fn write_msg(&mut self, msg_type: u16, payload: &[u8]) -> Result<(), String> {
     // SpiceDataHeader: serial u64, type u16, size u32, sub_list u32.
     //
     // Header and body go out in a single `write_all`: as two writes they were
@@ -722,6 +723,8 @@ pub struct SpiceClient {
   port_channel: Option<Channel>,
   /// `None` after `take_playback_channel()` — the audio stream.
   playback_channel: Option<Channel>,
+  /// `None` after `take_webdav_channel()` — the shared-folder HTTP stream.
+  webdav_channel: Option<Channel>,
   cursor: Arc<StdMutex<CursorState>>,
   /// Signalled whenever the pointer moved or changed shape, so the display
   /// loop can republish a frame even when no draw message arrived.
@@ -835,10 +838,11 @@ impl SpiceClient {
     // connection to the SPICE port) must not take the whole console down with
     // it, so they are opened concurrently and under one deadline instead of
     // gating the session one after the other.
-    let (cursor_channel, port_channel, playback_channel) = tokio::join!(
+    let (cursor_channel, port_channel, playback_channel, webdav_channel) = tokio::join!(
       open_optional(&transport, CHANNEL_CURSOR, session_id, ticket, "cursor"),
       open_optional(&transport, CHANNEL_PORT, session_id, ticket, "port"),
       open_optional(&transport, CHANNEL_PLAYBACK, session_id, ticket, "playback"),
+      open_optional(&transport, CHANNEL_WEBDAV, session_id, ticket, "webdav"),
     );
     // DISPLAY_INIT is what makes the server start streaming, and nothing reads
     // the display socket until the session task starts. Sent before the
@@ -870,6 +874,7 @@ impl SpiceClient {
       cursor_channel,
       port_channel,
       playback_channel,
+      webdav_channel,
       cursor: Arc::new(StdMutex::new(CursorState::default())),
       cursor_notify: Arc::new(Notify::new()),
       pixmap_cache: HashMap::new(),
@@ -1003,6 +1008,11 @@ impl SpiceClient {
   /// Hand the playback channel (audio) to its own task.
   pub(crate) fn take_playback_channel(&mut self) -> Option<Channel> {
     self.playback_channel.take()
+  }
+
+  /// Hand the webdav channel (shared folder) to its own task.
+  pub(crate) fn take_webdav_channel(&mut self) -> Option<Channel> {
+    self.webdav_channel.take()
   }
 
   /// Keep one image for later `FROM_CACHE` references, within the cache size we
