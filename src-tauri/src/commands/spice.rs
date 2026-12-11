@@ -55,6 +55,21 @@ fn default_spice_port() -> u16 {
   5900
 }
 
+/// Write one usb-redir packet as SPICEVMC_DATA frames (chunked — the packet
+/// stream has no message boundaries of its own).
+async fn write_usbredir(channel: &mut crate::spice_client::Channel, packet: &[u8]) -> bool {
+  for chunk in packet.chunks(64 * 1024) {
+    if channel
+      .write_msg(crate::spice_client::MSGC_SPICEVMC_DATA, chunk)
+      .await
+      .is_err()
+    {
+      return false;
+    }
+  }
+  true
+}
+
 /// Record one connection-diagnostic line for a tab: echoed to the dev console
 /// and kept for the UI, which shows the last few under its "connecting" hint.
 fn spice_diag(app: &tauri::AppHandle, tab_id: u32, line: impl Into<String>) {
@@ -257,6 +272,14 @@ pub async fn connect_spice(
   // by `poll_spice_frame` so the canvas can say so instead of leaving the user
   // guessing between "input is dead" and "the picture is frozen".
   let echo_missing = Arc::new(AtomicBool::new(false));
+  // USB redirection state, shared with the canvas dialog and the usb task.
+  let usb_available = Arc::new(AtomicBool::new(false));
+  let usb_state = Arc::new(std::sync::Mutex::new(
+    crate::spice_usb::UsbRedirectState::default(),
+  ));
+  let usb_cmd: Arc<
+    std::sync::Mutex<Option<std::sync::mpsc::Sender<crate::spice_usb::UsbCommand>>>,
+  > = Arc::new(std::sync::Mutex::new(None));
 
   {
     let mut sessions = state.spice_sessions.lock().map_err(|e| e.to_string())?;
@@ -281,6 +304,9 @@ pub async fn connect_spice(
         port_control_tx,
         agent_available: agent_available.clone(),
         echo_missing: echo_missing.clone(),
+        usb_available: usb_available.clone(),
+        usb_state: usb_state.clone(),
+        usb_cmd: usb_cmd.clone(),
       },
     );
   }
@@ -294,6 +320,9 @@ pub async fn connect_spice(
   let tab_id_u32 = tab_id;
   let session_id_task = session_id;
   let shared_folder = cfg.shared_folder.clone();
+  // Signalled when the session loop ends so the usb task releases its channel
+  // (a direct TCP usbredir socket would otherwise outlive the console).
+  let (usb_stop_tx, usb_stop_rx) = tokio::sync::watch::channel(false);
 
   tauri::async_runtime::spawn(async move {
     let _via_keepalive = via_keepalive;
@@ -550,6 +579,75 @@ pub async fn connect_spice(
       });
     }
 
+    // USB redirection: the usbredir channel carries usb-redir packets, and a
+    // dedicated thread owns libusb. Optional — a VM without a redirection
+    // device has no such channel, and the canvas disables its USB button.
+    if let Some(mut usb_channel) = reader.take_usbredir_channel() {
+      let usb_out_state = usb_state.clone();
+      let usb_available_task = usb_available.clone();
+      let usb_cmd_task = usb_cmd.clone();
+      tauri::async_runtime::spawn(async move {
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let worker = crate::spice_usb::spawn_worker(out_tx.clone(), usb_out_state.clone());
+        if let Ok(mut slot) = usb_cmd_task.lock() {
+          *slot = Some(worker.cmd.clone());
+        }
+        usb_available_task.store(true, Ordering::Relaxed);
+        let _ = out_tx.send(crate::spice_usb::hello_packet());
+        let mut parser = crate::spice_usb::Parser::new();
+        let mut usb_stop = usb_stop_rx;
+        'session: loop {
+          tokio::select! {
+            _ = usb_stop.changed() => break,
+            msg = usb_channel.read_msg() => {
+              let (msg_type, payload) = match msg {
+                Ok(msg) => msg,
+                Err(e) => {
+                  eprintln!("[spice] tab {tab_id_u32} usbredir channel: {e}");
+                  break;
+                }
+              };
+              if msg_type != crate::spice_client::MSG_SPICEVMC_DATA {
+                continue;
+              }
+              for event in parser.feed(&payload) {
+                let cmd = match event {
+                  crate::spice_usb::ParserEvent::Hello { caps } => {
+                    crate::spice_usb::UsbCommand::PeerCaps(caps)
+                  }
+                  crate::spice_usb::ParserEvent::Message(m) => {
+                    crate::spice_usb::UsbCommand::Guest(m)
+                  }
+                };
+                if worker.cmd.send(cmd).is_err() {
+                  break 'session;
+                }
+              }
+              // Flush replies collected while parsing before reading again.
+              while let Ok(packet) = out_rx.try_recv() {
+                if !write_usbredir(&mut usb_channel, &packet).await {
+                  break 'session;
+                }
+              }
+            }
+            Some(packet) = out_rx.recv() => {
+              if !write_usbredir(&mut usb_channel, &packet).await {
+                break;
+              }
+            }
+          }
+        }
+        usb_available_task.store(false, Ordering::Relaxed);
+        if let Ok(mut slot) = usb_cmd_task.lock() {
+          *slot = None;
+        }
+        if let Ok(mut st) = usb_out_state.lock() {
+          *st = crate::spice_usb::UsbRedirectState::default();
+        }
+        let _ = worker.cmd.send(crate::spice_usb::UsbCommand::Shutdown);
+      });
+    }
+
     // Recency of user input, shared between the pump and the display loop: a
     // half-open TCP link sends nothing back, so "input just went in but
     // nothing at all came out" is the only signal we have.
@@ -797,6 +895,7 @@ pub async fn connect_spice(
         }
       }
     }
+    let _ = usb_stop_tx.send(true);
   });
 
   Ok(ConnectResult {
@@ -1184,6 +1283,85 @@ pub async fn close_spice(state: tauri::State<'_, AppState>, tab_id: u32) -> Resu
     }
   }
   Ok(())
+}
+
+/// Host USB devices available for redirection (libusb enumeration is blocking).
+#[tauri::command]
+pub async fn spice_usb_list() -> Result<Vec<crate::spice_usb::UsbDeviceInfo>, String> {
+  tokio::task::spawn_blocking(crate::spice_usb::list_devices)
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Snapshot for the canvas USB dialog.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpiceUsbSnapshot {
+  pub available: bool,
+  pub device: Option<crate::spice_usb::UsbDeviceInfo>,
+  pub error: Option<String>,
+}
+
+#[tauri::command]
+pub fn spice_usb_state(
+  state: tauri::State<'_, AppState>,
+  tab_id: u32,
+) -> Result<SpiceUsbSnapshot, String> {
+  let sessions = state.spice_sessions.lock().map_err(|e| e.to_string())?;
+  let Some(session) = sessions.get(&tab_id) else {
+    return Ok(SpiceUsbSnapshot {
+      available: false,
+      device: None,
+      error: None,
+    });
+  };
+  let available = session.usb_available.load(Ordering::Relaxed);
+  let st = session.usb_state.lock().map_err(|e| e.to_string())?.clone();
+  Ok(SpiceUsbSnapshot {
+    available,
+    device: st.device,
+    error: st.error,
+  })
+}
+
+fn send_usb_command(
+  state: &AppState,
+  tab_id: u32,
+  cmd: crate::spice_usb::UsbCommand,
+) -> Result<(), String> {
+  let sessions = state.spice_sessions.lock().map_err(|e| e.to_string())?;
+  let Some(session) = sessions.get(&tab_id) else {
+    return Err("SPICE session is not open".to_string());
+  };
+  if !session.usb_available.load(Ordering::Relaxed) {
+    return Err("This VM does not expose USB redirection".to_string());
+  }
+  let sender = session.usb_cmd.lock().map_err(|e| e.to_string())?.clone();
+  let Some(sender) = sender else {
+    return Err("USB redirection is still starting".to_string());
+  };
+  sender
+    .send(cmd)
+    .map_err(|_| "USB redirection stopped".to_string())
+}
+
+#[tauri::command]
+pub fn spice_usb_attach(
+  state: tauri::State<'_, AppState>,
+  tab_id: u32,
+  bus: u8,
+  address: u8,
+) -> Result<(), String> {
+  send_usb_command(
+    state.inner(),
+    tab_id,
+    crate::spice_usb::UsbCommand::Attach { bus, address },
+  )
+}
+
+#[tauri::command]
+pub fn spice_usb_detach(state: tauri::State<'_, AppState>, tab_id: u32) -> Result<(), String> {
+  send_usb_command(state.inner(), tab_id, crate::spice_usb::UsbCommand::Detach)
 }
 
 #[cfg(test)]

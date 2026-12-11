@@ -186,3 +186,62 @@ test('a multi-monitor SPICE desktop offers a local-only screen picker', async ({
   const cmds = (await invokedCalls(page)).map((c) => c.cmd)
   expect(cmds).not.toContain('vnc_select_screen')
 })
+
+test('the USB picker redirects a host device through the backend', async ({ page }) => {
+  const spiceConn: MockConnection = {
+    id: 's3',
+    name: 'USB VM',
+    host: '192.168.1.62',
+    port: 5900,
+    username: '',
+    kind: 'spice',
+  }
+  await installTauriMock(page, {
+    connections: [spiceConn],
+    pollVideo: { width: 400, height: 300 },
+    spiceUsbAvailable: true,
+    spiceUsbDevices: [
+      {
+        bus: 1,
+        address: 5,
+        vendorId: 0x046d,
+        productId: 0xc52b,
+        product: 'USB Receiver',
+        manufacturer: 'Logitech',
+        classCode: 0,
+        subclass: 0,
+        protocol: 0,
+        speed: 'full',
+      },
+      {
+        bus: 2,
+        address: 3,
+        vendorId: 0x0781,
+        productId: 0x5567,
+        product: 'Cruzer',
+        manufacturer: 'SanDisk',
+        classCode: 0,
+        subclass: 0,
+        protocol: 0,
+        speed: 'high',
+      },
+    ],
+  })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+
+  await page.locator('.vnc-usb-btn').click()
+  const panel = page.locator('.spice-usb-panel')
+  await expect(panel).toBeVisible()
+  await expect(panel.getByText('USB Receiver', { exact: false })).toBeVisible()
+  await expect(panel.getByText('Cruzer', { exact: false })).toBeVisible()
+
+  await panel.getByRole('button', { name: 'Connect' }).first().click()
+  await expect
+    .poll(async () => {
+      const call = (await invokedCalls(page)).filter((c) => c.cmd === 'spice_usb_attach').pop()
+      return call ? { bus: call.args.bus, address: call.args.address } : null
+    })
+    .toEqual({ bus: 1, address: 5 })
+})

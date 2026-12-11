@@ -277,6 +277,18 @@ const zh: Partial<Record<TranslationKey, string>> = {
   spiceCompressionQuality: '最高画质 — 不压缩',
   spiceCompressionBalanced: '均衡 — 无损 LZ',
   spiceCompressionLow: '低带宽 — QUIC（有损）',
+  spiceUsb: 'USB',
+  spiceUsbHint: '把本机 USB 设备重定向到该虚拟机',
+  spiceUsbTitle: 'USB 设备',
+  spiceUsbUnavailable:
+    '该虚拟机没有 USB 重定向通道。请为虚拟机添加 SPICE USB 重定向设备（redirdev）。',
+  spiceUsbEmpty: '未发现 USB 设备。',
+  spiceUsbRefresh: '刷新',
+  spiceUsbClose: '关闭',
+  spiceUsbConnect: '连接',
+  spiceUsbDisconnect: '断开',
+  spiceUsbAttached: '已重定向',
+  spiceUsbNeedsDriver: '若打开设备失败，请在 Windows 上为其绑定 WinUSB / libusbK 驱动。',
   vncViaNone: '不使用隧道 — 直连',
   vncViaHint:
     'VNC 数据经该 SSH 连接的 direct-tcpip 通道传输。适用于 VNC 服务只监听跳板机回环地址的情况（如 TigerVNC -localhost=1），无需另开本地端口。',

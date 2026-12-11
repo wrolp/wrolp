@@ -934,6 +934,13 @@ pub struct SpiceSession {
   /// seconds — the frontend shows it on the canvas, because "typing does
   /// nothing" and "the picture is frozen" look identical without it.
   pub echo_missing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+  /// USB redirection is available: the server opened the usbredir channel.
+  pub usb_available: std::sync::Arc<std::sync::atomic::AtomicBool>,
+  /// The redirected device (or the last attach error), for the canvas dialog.
+  pub usb_state: std::sync::Arc<StdMutex<crate::spice_usb::UsbRedirectState>>,
+  /// Commands to the USB worker thread; `None` until the channel is taken.
+  pub usb_cmd:
+    std::sync::Arc<StdMutex<Option<std::sync::mpsc::Sender<crate::spice_usb::UsbCommand>>>>,
 }
 
 // ==================== P6: Jump host / Docker targets ====================

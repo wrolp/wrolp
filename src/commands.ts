@@ -6,6 +6,8 @@ import type {
   SessionSummary,
   SessionEventDto,
   SpiceInputEvent,
+  SpiceUsbDevice,
+  SpiceUsbSnapshot,
   CommandSetDto,
   CommandSnippetDto,
   CommandHistoryEntry,
@@ -574,6 +576,26 @@ export async function spicePasteText(tabId: number, text: string): Promise<boole
 /** SPICE connection diagnostics for the canvas's "connecting" hint. */
 export async function spiceDiagLines(tabId: number): Promise<string[]> {
   return await invoke<string[]>('spice_diag_lines', { tabId })
+}
+
+/** Host USB devices available for SPICE USB redirection. */
+export async function spiceUsbList(): Promise<SpiceUsbDevice[]> {
+  return await invoke<SpiceUsbDevice[]>('spice_usb_list')
+}
+
+/** Which host device is currently redirected into this SPICE tab. */
+export async function spiceUsbState(tabId: number): Promise<SpiceUsbSnapshot> {
+  return await invoke<SpiceUsbSnapshot>('spice_usb_state', { tabId })
+}
+
+/** Redirect the host device at this usb bus/address into the VM. */
+export async function spiceUsbAttach(tabId: number, bus: number, address: number): Promise<void> {
+  await invoke('spice_usb_attach', { tabId, bus, address })
+}
+
+/** Stop redirecting the current USB device and hand it back to the host. */
+export async function spiceUsbDetach(tabId: number): Promise<void> {
+  await invoke('spice_usb_detach', { tabId })
 }
 
 /**

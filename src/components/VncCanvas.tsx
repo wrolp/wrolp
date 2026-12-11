@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import type { CSSProperties } from 'react'
 import { base64 } from 'rfc4648'
+import { SpiceUsbPanel } from './SpiceUsbPanel'
 import {
   closeSpice,
   closeVnc,
@@ -249,6 +250,7 @@ export function VncCanvas({
   // and the one currently focused (null = whole desktop).
   const [screens, setScreens] = useState<VncScreenRect[]>([])
   const [screenIndex, setScreenIndex] = useState<number | null>(null)
+  const [usbOpen, setUsbOpen] = useState(false)
   const screensKeyRef = useRef('')
   // Keep the last known aspect ratio during an in-place reconnect. The old
   // bitmap remains visible under the connecting hint and must not be stretched
@@ -1408,6 +1410,31 @@ export function VncCanvas({
               gap: 6,
             }}
           >
+            {kind === 'spice' && (
+              <button
+                type="button"
+                className="vnc-usb-btn"
+                title={t('spiceUsbHint')}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setUsbOpen((open) => !open)
+                  setKeysMenuOpen(false)
+                }}
+                style={{
+                  padding: '3px 10px',
+                  fontSize: 12,
+                  lineHeight: 1.6,
+                  color: '#ddd',
+                  background: 'rgba(32,32,32,0.78)',
+                  border: '1px solid rgba(255,255,255,0.18)',
+                  borderRadius: 4,
+                  cursor: 'pointer',
+                }}
+              >
+                {t('spiceUsb')}
+              </button>
+            )}
             <button
               type="button"
               className="vnc-keys-btn"
@@ -1417,6 +1444,7 @@ export function VncCanvas({
               onClick={(e) => {
                 e.stopPropagation()
                 setKeysMenuOpen((open) => !open)
+                setUsbOpen(false)
               }}
               style={{
                 padding: '3px 10px',
@@ -1461,6 +1489,9 @@ export function VncCanvas({
               </button>
             )}
           </div>
+          {usbOpen && kind === 'spice' && (
+            <SpiceUsbPanel tabId={tabId} onClose={() => setUsbOpen(false)} />
+          )}
           {keysMenuOpen && (
             <div
               style={{

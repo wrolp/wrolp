@@ -266,6 +266,10 @@ export interface TauriMockOptions {
   noEcho?: boolean
   /** SPICE display heads, shipped with `poll_spice_frame` when present. */
   spiceScreens?: { x: number; y: number; width: number; height: number }[]
+  /** SPICE USB redirection: whether the usbredir channel exists. */
+  spiceUsbAvailable?: boolean
+  /** Devices returned by `spice_usb_list`. */
+  spiceUsbDevices?: Array<Record<string, unknown>>
   /** Lines returned by `spice_diag_lines` (shown under the no-echo badge). */
   spiceDiagLines?: string[]
   /**
@@ -711,6 +715,15 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
             const c = opts.pollCursor
             return packSpiceBlob(nextVideoUpdate(), c ?? null)
           }
+          case 'spice_usb_list':
+            return opts.spiceUsbDevices ?? []
+          case 'spice_usb_state':
+            return opts.spiceUsbAvailable === true
+              ? { available: true, device: null, error: null }
+              : { available: false, device: null, error: null }
+          case 'spice_usb_attach':
+          case 'spice_usb_detach':
+            return null
           case 'read_clipboard_text':
             return opts.clipboardText ?? 'host clipboard text'
           case 'spice_diag_lines':

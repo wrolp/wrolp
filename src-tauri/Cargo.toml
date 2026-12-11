@@ -87,6 +87,11 @@ md-5 = "0.10"
 getrandom = "0.3"
 # JPEG decoding for Tight encoding JPEG subtype.
 jpeg-decoder = "0.1"
+# SPICE USB redirection: libusb access on the client side. `vendored` builds
+# the bundled libusb sources with the platform C toolchain, so the MSI does not
+# need a system libusb. On Windows the target device still needs a WinUSB /
+# libusbK driver bound (same requirement as virt-viewer's UsbDk path).
+rusb = { version = "0.9", features = ["vendored"] }
 # DES for VNC Auth challenge-response — implemented in-tree (see
 # vnc_rfb.rs des_ecb function) so we stay decoupled from cipher crate
 # version churn between aes/des releases.

@@ -8,6 +8,7 @@ mod cmd_fs;
 mod spice_audio;
 pub mod spice_client;
 pub mod spice_quic;
+mod spice_usb;
 mod spice_webdav;
 pub mod vnc_rfb;
 // `commands`/`db`/`ssh_session` are `pub` so `src-tauri/tests/` integration
@@ -298,6 +299,10 @@ pub fn run() {
       commands::spice_diag_lines,
       commands::spice_input,
       commands::spice_paste_text,
+      commands::spice_usb_list,
+      commands::spice_usb_state,
+      commands::spice_usb_attach,
+      commands::spice_usb_detach,
       commands::read_clipboard_text,
       commands::close_spice,
       commands::open_local_shell,

@@ -81,6 +81,27 @@ export interface SpiceConfig {
   compression?: string
 }
 
+/** A host USB device offered by `spice_usb_list`. */
+export interface SpiceUsbDevice {
+  bus: number
+  address: number
+  vendorId: number
+  productId: number
+  product?: string | null
+  manufacturer?: string | null
+  classCode: number
+  subclass: number
+  protocol: number
+  speed: string
+}
+
+/** USB redirect status of a SPICE tab. */
+export interface SpiceUsbSnapshot {
+  available: boolean
+  device?: SpiceUsbDevice | null
+  error?: string | null
+}
+
 /**
  * One frontend input event for a SPICE session.
  *

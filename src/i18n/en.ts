@@ -279,6 +279,18 @@ const en = {
   spiceCompressionQuality: 'Best quality — no compression',
   spiceCompressionBalanced: 'Balanced — lossless LZ',
   spiceCompressionLow: 'Low bandwidth — QUIC (lossy)',
+  spiceUsb: 'USB',
+  spiceUsbHint: 'Redirect host USB devices into this VM',
+  spiceUsbTitle: 'USB devices',
+  spiceUsbUnavailable:
+    'This VM has no USB redirection channel. Add a SPICE USB redirection device (redirdev) to the VM.',
+  spiceUsbEmpty: 'No USB devices found.',
+  spiceUsbRefresh: 'Refresh',
+  spiceUsbClose: 'Close',
+  spiceUsbConnect: 'Connect',
+  spiceUsbDisconnect: 'Disconnect',
+  spiceUsbAttached: 'Redirected',
+  spiceUsbNeedsDriver: 'Opening a device may fail until a WinUSB / libusbK driver is bound to it.',
   vncViaNone: 'No tunnel — direct connection',
   vncViaHint:
     'Runs the VNC stream inside this SSH connection’s direct-tcpip channel. Useful when the VNC server only listens on the jump host’s loopback (e.g. TigerVNC -localhost=1).',
