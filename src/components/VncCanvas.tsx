@@ -1368,33 +1368,69 @@ export function VncCanvas({
               }}
             />
           )}
-          <button
-            type="button"
-            className="vnc-keys-btn"
-            title={t('vncKeysHint')}
-            // Keep the keyboard on the canvas: the click is a side trip.
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={(e) => {
-              e.stopPropagation()
-              setKeysMenuOpen((open) => !open)
-            }}
+          <div
             style={{
               position: 'absolute',
               top: 8,
               right: 8,
               zIndex: 3,
-              padding: '3px 10px',
-              fontSize: 12,
-              lineHeight: 1.6,
-              color: '#ddd',
-              background: 'rgba(32,32,32,0.78)',
-              border: '1px solid rgba(255,255,255,0.18)',
-              borderRadius: 4,
-              cursor: 'pointer',
+              display: 'flex',
+              gap: 6,
             }}
           >
-            ⌨ {t('vncSendKeys')}
-          </button>
+            <button
+              type="button"
+              className="vnc-keys-btn"
+              title={t('vncKeysHint')}
+              // Keep the keyboard on the canvas: the click is a side trip.
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={(e) => {
+                e.stopPropagation()
+                setKeysMenuOpen((open) => !open)
+              }}
+              style={{
+                padding: '3px 10px',
+                fontSize: 12,
+                lineHeight: 1.6,
+                color: '#ddd',
+                background: 'rgba(32,32,32,0.78)',
+                border: '1px solid rgba(255,255,255,0.18)',
+                borderRadius: 4,
+                cursor: 'pointer',
+              }}
+            >
+              ⌨ {t('vncSendKeys')}
+            </button>
+            {kind === 'spice' && frameMeta && clipboardAgent === false && (
+              // No guest agent: its own Ctrl+V can only reach the guest's
+              // clipboard, so the host clipboard gets an explicit button.
+              <button
+                type="button"
+                className="vnc-paste-host"
+                title={t('spicePasteHostHint')}
+                // Keep the keyboard on the canvas: without this the click blurs
+                // it and the next keystroke goes nowhere.
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  canvasRef.current?.focus()
+                  pasteHostClipboard()
+                }}
+                style={{
+                  padding: '3px 10px',
+                  fontSize: 12,
+                  lineHeight: 1.6,
+                  color: '#ddd',
+                  background: 'rgba(32,32,32,0.78)',
+                  border: '1px solid rgba(255,255,255,0.18)',
+                  borderRadius: 4,
+                  cursor: 'pointer',
+                }}
+              >
+                {t('paste')}
+              </button>
+            )}
+          </div>
           {keysMenuOpen && (
             <div
               style={{
@@ -1447,39 +1483,6 @@ export function VncCanvas({
             </div>
           )}
         </>
-      )}
-      {kind === 'spice' && !viewOnly && frameMeta && clipboardAgent === false && (
-        // No guest agent: its own Ctrl+V can only reach the guest's clipboard,
-        // so the host clipboard gets an explicit button (the shortcut would
-        // otherwise be the only way in, and it is easy to forget).
-        <button
-          type="button"
-          className="vnc-paste-host"
-          title={t('spicePasteHostHint')}
-          // Keep the keyboard on the canvas: without this the click blurs it and
-          // the next keystroke goes nowhere.
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={(e) => {
-            e.stopPropagation()
-            canvasRef.current?.focus()
-            pasteHostClipboard()
-          }}
-          style={{
-            position: 'absolute',
-            top: 8,
-            right: 8,
-            padding: '3px 10px',
-            fontSize: 12,
-            lineHeight: 1.6,
-            color: '#ddd',
-            background: 'rgba(32,32,32,0.78)',
-            border: '1px solid rgba(255,255,255,0.18)',
-            borderRadius: 4,
-            cursor: 'pointer',
-          }}
-        >
-          {t('paste')}
-        </button>
       )}
       {kind === 'spice' && noEcho && diagLines.length > 0 && (
         // The last diagnostics under the badge: they say which image/opcode was
