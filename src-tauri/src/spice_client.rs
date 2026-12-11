@@ -89,7 +89,16 @@ const MSG_DISPLAY_DRAW_INVERS: u16 = 308;
 const MSG_DISPLAY_DRAW_TEXT: u16 = 311;
 const MSG_DISPLAY_SURFACE_CREATE: u16 = 314;
 const MSG_DISPLAY_MONITORS_CONFIG: u16 = 317;
+const MSG_DISPLAY_STREAM_CREATE: u16 = 122;
+const MSG_DISPLAY_STREAM_DATA: u16 = 123;
+const MSG_DISPLAY_STREAM_CLIP: u16 = 124;
+const MSG_DISPLAY_STREAM_DESTROY: u16 = 125;
+const MSG_DISPLAY_STREAM_DESTROY_ALL: u16 = 126;
+const MSG_DISPLAY_STREAM_DATA_SIZED: u16 = 316;
 const MSG_DISPLAY_INVAL_ALL_PIXMAPS: u16 = 106;
+
+/// `SPICE_VIDEO_CODEC_TYPE_MJPEG` — the only stream codec this client decodes.
+const VIDEO_CODEC_MJPEG: u8 = 1;
 
 // SPICE_IMAGE_FLAGS_* — `CACHE_ME` asks the client to keep the image under its
 // descriptor id; a later `SPICE_IMAGE_TYPE_FROM_CACHE` reference then carries
@@ -156,7 +165,10 @@ const MSGC_DISPLAY_INIT: u16 = 101;
 /// server advertised `SPICE_DISPLAY_CAP_PREF_COMPRESSION`.
 const MSGC_DISPLAY_PREFERRED_COMPRESSION: u16 = 103;
 /// Display channel capabilities are ordinal bit indexes (`spice/protocol.h`).
+const DISPLAY_CAP_SIZED_STREAM: u32 = 1 << 0;
 const DISPLAY_CAP_MONITORS_CONFIG: u32 = 1 << 1;
+const DISPLAY_CAP_MULTI_CODEC: u32 = 1 << 8;
+const DISPLAY_CAP_CODEC_MJPEG: u32 = 1 << 9;
 const DISPLAY_CAP_PREF_COMPRESSION: u32 = 1 << 6;
 
 // Server → client, inputs channel. `KEY_MODIFIERS` is the guest reporting its
@@ -385,11 +397,15 @@ impl Channel {
     body.extend_from_slice(&connection_id.to_le_bytes());
     body.push(channel_type);
     body.push(0); // channel id
-                  // Display channel caps: advertising MONITORS_CONFIG makes the server send
-                  // the head layout, and the guest driver size the primary surface to the
-                  // whole virtual desktop instead of one monitor.
+                  // Display channel caps: MONITORS_CONFIG makes the server send the head
+                  // layout; SIZED_STREAM keeps frames whose rectangle moved/resized on the
+                  // stream path; MULTI_CODEC + CODEC_MJPEG enables the builtin MJPEG video
+                  // encoder (only MJPEG is advertised, so no other codec is chosen).
     let channel_caps: u32 = if channel_type == CHANNEL_DISPLAY {
-      DISPLAY_CAP_MONITORS_CONFIG
+      DISPLAY_CAP_SIZED_STREAM
+        | DISPLAY_CAP_MONITORS_CONFIG
+        | DISPLAY_CAP_MULTI_CODEC
+        | DISPLAY_CAP_CODEC_MJPEG
     } else {
       0
     };
@@ -817,6 +833,11 @@ pub struct SpiceClient {
   monitors: Vec<ScreenRect>,
   /// Set when `monitors` changed since the last [`Self::take_monitors`].
   monitors_dirty: bool,
+  /// Active MJPEG video streams, keyed by stream id. The server streams movie
+  /// rectangles instead of sending full-frame bitmaps for them.
+  streams: HashMap<u32, VideoStream>,
+  /// Video codecs already reported as unsupported (diagnostics throttling).
+  unsupported_codecs: HashSet<u8>,
   /// Negotiated mouse mode (SPICE_MOUSE_MODE_*), shared with the input pump:
   /// it picks the pointer message the server currently honours. Updated from
   /// MAIN_INIT and every MOUSE_MODE message.
@@ -1107,6 +1128,8 @@ impl SpiceClient {
       height: 0,
       monitors: Vec::new(),
       monitors_dirty: false,
+      streams: HashMap::new(),
+      unsupported_codecs: HashSet::new(),
       mouse_mode: Arc::new(AtomicU32::new(current_mouse_mode)),
       last_type: 0,
     })
@@ -1443,7 +1466,11 @@ impl SpiceClient {
         self.cache_bytes = 0;
         return Ok(None);
       }
-      MSG_DISPLAY_MARK | MSG_DISPLAY_RESET => return Ok(None),
+      MSG_DISPLAY_MARK => return Ok(None),
+      MSG_DISPLAY_RESET => {
+        self.streams.clear();
+        return Ok(None);
+      }
       MSG_DISPLAY_COPY_BITS => {
         let mut c = Cur::new(&payload, 0);
         let base = parse_base(&mut c);
@@ -1607,8 +1634,75 @@ impl SpiceClient {
         draw_text(frame, &payload, &mut c, &targets);
         paint(&mut touched, targets);
       }
-      // Unsupported/uninteresting display messages (streams, invalidation,
-      // monitors config, text, rop3, …) are fully consumed and ignored.
+      MSG_DISPLAY_STREAM_CREATE => {
+        if let Some((id, stream)) = parse_stream_create(&payload) {
+          if stream.codec != VIDEO_CODEC_MJPEG && self.unsupported_codecs.insert(stream.codec) {
+            let note = format!(
+              "video stream codec {} is not supported — its frames are skipped",
+              stream.codec
+            );
+            eprintln!("[spice] {note}");
+            self.last_skip = Some(note);
+          }
+          self.streams.insert(id, stream);
+        }
+        return Ok(None);
+      }
+      MSG_DISPLAY_STREAM_DATA => {
+        if payload.len() < 12 {
+          return Ok(None);
+        }
+        let id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+        let size = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
+        let end = 12usize.saturating_add(size);
+        if size > 16 * 1024 * 1024 || payload.len() < end {
+          return Ok(None);
+        }
+        return Ok(self.stream_frame(frame, id, &payload[12..end], None));
+      }
+      MSG_DISPLAY_STREAM_DATA_SIZED => {
+        // id, mm_time, width, height, dest, data_size, data
+        if payload.len() < 36 {
+          return Ok(None);
+        }
+        let id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+        let width = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+        let height = u32::from_le_bytes(payload[12..16].try_into().unwrap());
+        let dest = Rect {
+          top: i32::from_le_bytes(payload[16..20].try_into().unwrap()),
+          left: i32::from_le_bytes(payload[20..24].try_into().unwrap()),
+          bottom: i32::from_le_bytes(payload[24..28].try_into().unwrap()),
+          right: i32::from_le_bytes(payload[28..32].try_into().unwrap()),
+        };
+        let size = u32::from_le_bytes(payload[32..36].try_into().unwrap()) as usize;
+        let end = 36usize.saturating_add(size);
+        if size > 16 * 1024 * 1024 || payload.len() < end {
+          return Ok(None);
+        }
+        return Ok(self.stream_frame(frame, id, &payload[36..end], Some((width, height, dest))));
+      }
+      MSG_DISPLAY_STREAM_CLIP => {
+        let mut c = Cur::new(&payload, 0);
+        let id = c.u32();
+        let clip = parse_clip(&mut c);
+        if let Some(stream) = self.streams.get_mut(&id) {
+          stream.clip = clip;
+        }
+        return Ok(None);
+      }
+      MSG_DISPLAY_STREAM_DESTROY => {
+        if payload.len() >= 4 {
+          let id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+          self.streams.remove(&id);
+        }
+        return Ok(None);
+      }
+      MSG_DISPLAY_STREAM_DESTROY_ALL => {
+        self.streams.clear();
+        return Ok(None);
+      }
+      // Unsupported/uninteresting display messages (rop3, stroke, composite,
+      // invalidation, …) are fully consumed and ignored.
       _ => {
         // Anything that paints is worth naming: a desktop that repaints with an
         // op we skip leaves stale pixels on screen.
@@ -1619,6 +1713,36 @@ impl SpiceClient {
       }
     }
     Ok(clipped_update(touched, frame))
+  }
+
+  /// Decode one MJPEG frame and paint it at the stream's destination.
+  fn stream_frame(
+    &mut self,
+    frame: &mut FullFrame,
+    id: u32,
+    data: &[u8],
+    sized: Option<(u32, u32, Rect)>,
+  ) -> Option<UpdateRect> {
+    let Some(mut stream) = self.streams.get(&id).cloned() else {
+      return None;
+    };
+    if let Some((width, height, dest)) = sized {
+      stream.width = width;
+      stream.height = height;
+      stream.dest = dest;
+    }
+    if stream.codec != VIDEO_CODEC_MJPEG {
+      return None;
+    }
+    match crate::vnc_rfb::jpeg_decode_rgba(data) {
+      Ok((width, height, rgba)) => {
+        clipped_update(paint_stream(frame, &stream, width, height, &rgba), frame)
+      }
+      Err(e) => {
+        self.last_skip = Some(format!("MJPEG frame decode failed: {e}"));
+        None
+      }
+    }
   }
 
   fn ensure_surface(&mut self, frame: &mut FullFrame, w: u32, h: u32) {
@@ -2709,6 +2833,134 @@ mod bitmap_format_tests {
 }
 
 #[cfg(test)]
+mod stream_tests {
+  use super::*;
+
+  fn px(frame: &FullFrame, x: usize, y: usize) -> [u8; 3] {
+    let o = (y * frame.width as usize + x) * 4;
+    [frame.rgba[o], frame.rgba[o + 1], frame.rgba[o + 2]]
+  }
+
+  #[test]
+  fn a_stream_create_packet_decodes_its_geometry() {
+    let mut p = Vec::new();
+    p.extend_from_slice(&0u32.to_le_bytes()); // surface 0
+    p.extend_from_slice(&7u32.to_le_bytes()); // stream id
+    p.push(1); // SPICE_STREAM_FLAGS_TOP_DOWN
+    p.push(VIDEO_CODEC_MJPEG);
+    p.extend_from_slice(&0u64.to_le_bytes()); // stamp
+    p.extend_from_slice(&64u32.to_le_bytes()); // stream width
+    p.extend_from_slice(&32u32.to_le_bytes()); // stream height
+    p.extend_from_slice(&64u32.to_le_bytes()); // src width
+    p.extend_from_slice(&32u32.to_le_bytes()); // src height
+    for n in [20i32, 10, 52, 74] {
+      // Rect: top, left, bottom, right
+      p.extend_from_slice(&n.to_le_bytes());
+    }
+    p.push(1); // SPICE_CLIP_TYPE_RECTS
+    p.extend_from_slice(&1u32.to_le_bytes());
+    for n in [20i32, 10, 52, 74] {
+      p.extend_from_slice(&n.to_le_bytes());
+    }
+
+    let (id, stream) = parse_stream_create(&p).expect("stream create parses");
+    assert_eq!(id, 7);
+    assert!(stream.top_down);
+    assert_eq!(stream.codec, VIDEO_CODEC_MJPEG);
+    assert_eq!((stream.width, stream.height), (64, 32));
+    assert_eq!(
+      (
+        stream.dest.left,
+        stream.dest.top,
+        stream.dest.right,
+        stream.dest.bottom
+      ),
+      (10, 20, 74, 52)
+    );
+    assert_eq!(stream.clip.len(), 1);
+  }
+
+  #[test]
+  fn a_stream_on_another_surface_is_ignored() {
+    let mut p = Vec::new();
+    p.extend_from_slice(&3u32.to_le_bytes()); // surface 3
+    p.extend_from_slice(&1u32.to_le_bytes());
+    p.push(1);
+    p.push(VIDEO_CODEC_MJPEG);
+    p.extend_from_slice(&0u64.to_le_bytes());
+    for n in [8u32, 8, 8, 8] {
+      p.extend_from_slice(&n.to_le_bytes());
+    }
+    for n in [0i32, 0, 8, 8] {
+      p.extend_from_slice(&n.to_le_bytes());
+    }
+    p.push(0); // no clip
+    assert!(parse_stream_create(&p).is_none());
+  }
+
+  #[test]
+  fn painting_scales_and_honours_clip() {
+    let mut frame = FullFrame::blank(16, 16);
+    let stream = VideoStream {
+      codec: VIDEO_CODEC_MJPEG,
+      dest: Rect {
+        left: 4,
+        top: 4,
+        right: 12,
+        bottom: 12,
+      },
+      top_down: true,
+      width: 4,
+      height: 4,
+      clip: vec![Rect {
+        left: 4,
+        top: 4,
+        right: 8,
+        bottom: 8,
+      }],
+    };
+    // 4×4 red image scaled into the 8×8 destination, clipped to its top-left
+    // quadrant.
+    let rgba = vec![255u8, 0, 0, 255].repeat(16);
+    let touched = paint_stream(&mut frame, &stream, 4, 4, &rgba).expect("paints");
+    assert_eq!(
+      (touched.left, touched.top, touched.right, touched.bottom),
+      (4, 4, 8, 8)
+    );
+    assert_eq!(px(&frame, 5, 5), [255, 0, 0]);
+    assert_eq!(px(&frame, 10, 10), [0, 0, 0]); // outside the clip
+  }
+
+  #[test]
+  fn bottom_up_streams_are_flipped() {
+    let mut frame = FullFrame::blank(4, 4);
+    let stream = VideoStream {
+      codec: VIDEO_CODEC_MJPEG,
+      dest: Rect {
+        left: 0,
+        top: 0,
+        right: 1,
+        bottom: 4,
+      },
+      top_down: false,
+      width: 1,
+      height: 4,
+      clip: vec![],
+    };
+    // Memory rows are the image bottom-up: row 0 blue (image bottom), row 3
+    // red (image top).
+    let mut rgba = Vec::new();
+    rgba.extend_from_slice(&[0, 0, 255, 255]);
+    rgba.extend_from_slice(&[0, 0, 255, 255]);
+    rgba.extend_from_slice(&[0, 0, 255, 255]);
+    rgba.extend_from_slice(&[255, 0, 0, 255]);
+    paint_stream(&mut frame, &stream, 1, 4, &rgba).expect("paints");
+    assert_eq!(px(&frame, 0, 0), [255, 0, 0]);
+    assert_eq!(px(&frame, 0, 3), [0, 0, 255]);
+  }
+}
+
+#[cfg(test)]
 mod jpeg_tests {
   use super::*;
   use base64::Engine as _;
@@ -2983,6 +3235,22 @@ struct Base {
   clip: Vec<Rect>,
 }
 
+/// One MJPEG video stream: a rectangle of the primary surface that the server
+/// sends as encoded frames instead of draw commands.
+#[derive(Clone)]
+struct VideoStream {
+  codec: u8,
+  /// Destination rectangle on the primary surface.
+  dest: Rect,
+  /// `SPICE_STREAM_FLAGS_TOP_DOWN` — otherwise rows arrive bottom-up.
+  top_down: bool,
+  /// Expected encoded frame size (the JPEG can report its own dimensions).
+  width: u32,
+  height: u32,
+  /// Visible rectangles; empty = the whole destination.
+  clip: Vec<Rect>,
+}
+
 impl Base {
   /// Destination rectangles this draw may touch: the box itself, or the box
   /// intersected with each clip rect. Exact duplicates are dropped; a pixel
@@ -3006,6 +3274,133 @@ impl Base {
     }
     out
   }
+}
+
+fn parse_clip(c: &mut Cur) -> Vec<Rect> {
+  let clip_type = c.u8();
+  let mut clip = Vec::new();
+  match clip_type {
+    // SPICE_CLIP_TYPE_RECTS: count and rects are both inline.
+    1 => {
+      let n = (c.u32() as usize).min(c.buf.len() / 16 + 1);
+      for _ in 0..n {
+        clip.push(c.rect());
+      }
+    }
+    // SPICE_CLIP_TYPE_PATH: one offset to a path we don't rasterise.
+    2 => c.pos += 4,
+    _ => {}
+  }
+  clip
+}
+
+/// Paint a decoded MJPEG frame into the stream's destination rectangle,
+/// honouring its clip and row order. The frame is scaled on the fly when the
+/// encoder downscaled it.
+fn paint_stream(
+  frame: &mut FullFrame,
+  stream: &VideoStream,
+  width: u32,
+  height: u32,
+  rgba: &[u8],
+) -> Option<Rect> {
+  if width == 0
+    || height == 0
+    || rgba.len() < width as usize * height as usize * 4
+    || stream.dest.w() <= 0
+    || stream.dest.h() <= 0
+  {
+    return None;
+  }
+  let dest = stream.dest;
+  let fw = frame.width as i32;
+  let fh = frame.height as i32;
+  let identity = dest.w() as u32 == width && dest.h() as u32 == height;
+  let targets: Vec<Rect> = if stream.clip.is_empty() {
+    vec![dest]
+  } else {
+    stream.clip.clone()
+  };
+  let mut touched: Option<Rect> = None;
+  for target in targets {
+    let Some(clipped) = target.intersect(&dest) else {
+      continue;
+    };
+    let rect = Rect {
+      left: clipped.left.max(0),
+      top: clipped.top.max(0),
+      right: clipped.right.min(fw),
+      bottom: clipped.bottom.min(fh),
+    };
+    if rect.w() <= 0 || rect.h() <= 0 {
+      continue;
+    }
+    for y in rect.top..rect.bottom {
+      let ty = (y - dest.top) as u32;
+      let sy = if identity {
+        ty
+      } else {
+        ((ty as u64 * height as u64) / dest.h() as u64) as u32
+      }
+      .min(height - 1);
+      let src_row =
+        (if stream.top_down { sy } else { height - 1 - sy }) as usize * width as usize * 4;
+      let dst_row = y as usize * fw as usize;
+      if identity {
+        let run = (rect.right - rect.left) as usize;
+        let src_x = (rect.left - dest.left) as usize;
+        if src_x + run <= width as usize {
+          let s = src_row + src_x * 4;
+          let d = (dst_row + rect.left as usize) * 4;
+          frame.rgba[d..d + run * 4].copy_from_slice(&rgba[s..s + run * 4]);
+        }
+      } else {
+        for x in rect.left..rect.right {
+          let tx = (x - dest.left) as u32;
+          let sx = ((tx as u64 * width as u64) / dest.w() as u64) as u32;
+          if sx >= width {
+            continue;
+          }
+          let s = src_row + sx as usize * 4;
+          let d = (dst_row + x as usize) * 4;
+          frame.rgba[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
+        }
+      }
+    }
+    touch_rect(&mut touched, rect);
+  }
+  touched
+}
+
+/// Parse `SPICE_MSG_DISPLAY_STREAM_CREATE`. Streams only target the primary
+/// surface; zero-sized or foreign-surface streams are ignored.
+fn parse_stream_create(payload: &[u8]) -> Option<(u32, VideoStream)> {
+  let mut c = Cur::new(payload, 0);
+  let surface_id = c.u32();
+  let id = c.u32();
+  let flags = c.u8();
+  let codec = c.u8();
+  let _stamp = c.u64();
+  let width = c.u32();
+  let height = c.u32();
+  let _src_width = c.u32();
+  let _src_height = c.u32();
+  let dest = c.rect();
+  let clip = parse_clip(&mut c);
+  if surface_id != 0 || width == 0 || height == 0 {
+    return None;
+  }
+  Some((
+    id,
+    VideoStream {
+      codec,
+      dest,
+      top_down: flags & 1 != 0,
+      width,
+      height,
+      clip,
+    },
+  ))
 }
 
 fn parse_base(c: &mut Cur) -> Base {
