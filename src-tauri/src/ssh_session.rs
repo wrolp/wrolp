@@ -101,6 +101,20 @@ pub struct ConnectionConfig {
   /// the VNC server usually listens on the jump host's loopback).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub vnc_via_remote_host: Option<String>,
+  /// VNC only: authentication preference ("none" / "vnc" / "vencrypt").
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub vnc_auth_type: Option<String>,
+  /// VNC only: open the console read-only — keyboard, pointer and paste
+  /// actions are dropped in the canvas.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub vnc_view_only: Option<bool>,
+  /// VNC only: requested colour depth (32 or 16). 16 halves the bytes per
+  /// pixel on slow links at the cost of colour fidelity.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub vnc_color_depth: Option<u32>,
+  /// VNC only: ask for Continuous Updates (RFB -313). Opt-in.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub vnc_continuous_updates: Option<bool>,
 }
 
 /// A saved SSH local-port-forwarding tunnel definition attached to a
@@ -186,6 +200,18 @@ pub struct PersistedConnection {
   /// VNC only: endpoint inside the tunnel (see `ConnectionConfig`).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub vnc_via_remote_host: Option<String>,
+  /// VNC only: authentication preference (see `ConnectionConfig`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub vnc_auth_type: Option<String>,
+  /// VNC only: read-only console (see `ConnectionConfig`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub vnc_view_only: Option<bool>,
+  /// VNC only: colour depth (see `ConnectionConfig`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub vnc_color_depth: Option<u32>,
+  /// VNC only: Continuous Updates opt-in (see `ConnectionConfig`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub vnc_continuous_updates: Option<bool>,
 }
 
 /// Envelope written to `connections.json`. Version history:
@@ -245,6 +271,10 @@ impl PersistedConnection {
       auto_login: c.auto_login,
       vnc_via_connection_id: c.vnc_via_connection_id.clone(),
       vnc_via_remote_host: c.vnc_via_remote_host.clone(),
+      vnc_auth_type: c.vnc_auth_type.clone(),
+      vnc_view_only: c.vnc_view_only,
+      vnc_color_depth: c.vnc_color_depth,
+      vnc_continuous_updates: c.vnc_continuous_updates,
     })
   }
 }
@@ -284,6 +314,10 @@ impl ConnectionConfig {
       auto_login: p.auto_login,
       vnc_via_connection_id: p.vnc_via_connection_id.clone(),
       vnc_via_remote_host: p.vnc_via_remote_host.clone(),
+      vnc_auth_type: p.vnc_auth_type.clone(),
+      vnc_view_only: p.vnc_view_only,
+      vnc_color_depth: p.vnc_color_depth,
+      vnc_continuous_updates: p.vnc_continuous_updates,
     })
   }
 }
@@ -806,6 +840,11 @@ pub enum VncControlMsg {
   CutText {
     text: String,
   },
+  /// Focus one Xinerama screen (`None` = the whole desktop). The pump task
+  /// stores it for the reader and requests a full repaint of that region.
+  Screen {
+    rect: Option<crate::vnc_rfb::ScreenRect>,
+  },
 }
 
 /// Active VNC (RFB) remote-display session.
@@ -1142,6 +1181,14 @@ pub struct AppState {
   /// VNC frame ring buffers: tab_id → VideoRing (persistent full-frame +
   /// queue of up-to-4 recently decoded frames the frontend polls).
   pub video_frames: StdMutex<HashMap<u32, crate::vnc_rfb::VideoRing>>,
+  /// Latest VNC cursor shape per tab, stamped with a monotonic sequence:
+  /// `(seq, shape)`. `poll_video` ships it only when the frontend's last seen
+  /// sequence is older.
+  pub vnc_cursors: StdMutex<HashMap<u32, (u64, crate::vnc_rfb::CursorShape)>>,
+  /// Xinerama screen layout per tab (empty or missing = single screen).
+  pub vnc_screens: StdMutex<HashMap<u32, Vec<crate::vnc_rfb::ScreenRect>>>,
+  /// Monotonic counter for [`Self::vnc_cursors`].
+  pub next_vnc_cursor_seq: AtomicU64,
   /// Active FTP client sessions: tab_id → control stream (no terminal, file panel only).
   pub ftp_sessions: StdMutex<HashMap<u32, crate::ftp_fs::FtpSession>>,
   /// Running in-app FTP server (tools panel).
@@ -1582,6 +1629,10 @@ mod kind_inference_tests {
       auto_login: None,
       vnc_via_connection_id: None,
       vnc_via_remote_host: None,
+      vnc_auth_type: None,
+      vnc_view_only: None,
+      vnc_color_depth: None,
+      vnc_continuous_updates: None,
     }
   }
 
@@ -1711,7 +1762,11 @@ mod vnc_via_tunnel_persist_tests {
       "username": "",
       "kind": "vnc",
       "vncViaConnectionId": "ssh1",
-      "vncViaRemoteHost": "10.0.0.5"
+      "vncViaRemoteHost": "10.0.0.5",
+      "vncAuthType": "vencrypt",
+      "vncViewOnly": true,
+      "vncColorDepth": 16,
+      "vncContinuousUpdates": true
     }))
     .expect("frontend payload must deserialize into ConnectionConfig");
 
@@ -1727,5 +1782,11 @@ mod vnc_via_tunnel_persist_tests {
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].vnc_via_connection_id.as_deref(), Some("ssh1"));
     assert_eq!(loaded[0].vnc_via_remote_host.as_deref(), Some("10.0.0.5"));
+    // Display/auth fields must survive the same path (the struct pair drops
+    // anything they do not list).
+    assert_eq!(loaded[0].vnc_auth_type.as_deref(), Some("vencrypt"));
+    assert_eq!(loaded[0].vnc_view_only, Some(true));
+    assert_eq!(loaded[0].vnc_color_depth, Some(16));
+    assert_eq!(loaded[0].vnc_continuous_updates, Some(true));
   }
 }

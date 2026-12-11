@@ -25,13 +25,17 @@ pub struct VncConfig {
   pub host: String,
   #[serde(default = "default_vnc_port")]
   pub port: u16,
-  /// "none" / "vnc" / "vencrypt". Determines which authentication handshake
-  /// the RFB client attempts with the server (VeNCrypt wraps a secondary
-  /// VNC Auth pass inside).
+  /// "none" / "vnc" / "vencrypt". Preference order for the RFB security
+  /// handshake; VeNCrypt negotiates its 0.2 sub-types (X509Vnc = TLS + VNC
+  /// Auth, X509None = TLS only, or the legacy plain challenge) with the server.
   #[serde(default = "default_vnc_auth")]
   pub auth_type: String,
   #[serde(default)]
   pub password: Option<String>,
+  /// Optional account name: RA2's user/password sub-type and the macOS ARD
+  /// (DH) handshake need it; VNC Auth and VeNCrypt only use the password.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub username: Option<String>,
   #[serde(default)]
   pub group: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -44,6 +48,13 @@ pub struct VncConfig {
   /// loopback — the common case is a VNC server on the jump host itself.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub via_remote_host: Option<String>,
+  /// Requested pixel depth: 16 = RGB565 (half the wire bytes), 32 = BGRA32.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub color_depth: Option<u32>,
+  /// Ask the server for Continuous Updates (RFB -313). Opt-in: servers that
+  /// predate the fence message may drop the connection on an unknown one.
+  #[serde(default)]
+  pub continuous_updates: bool,
 }
 
 fn default_vnc_port() -> u16 {
@@ -56,9 +67,24 @@ fn default_vnc_auth() -> String {
 
 /// One queued FramebufferUpdateRequest for the input/update pump task.
 struct UpdateRequest {
+  x: u32,
+  y: u32,
   w: u32,
   h: u32,
   incremental: bool,
+}
+
+/// A VNC cursor shape ready for the canvas overlay.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VncCursorFrame {
+  pub seq: u64,
+  pub hot_x: u32,
+  pub hot_y: u32,
+  pub width: u32,
+  pub height: u32,
+  /// RGBA8, `width * height * 4` bytes. Empty for a 0×0 shape (cursor hidden).
+  pub pixels_base64: String,
 }
 
 /// One decoded frame the frontend canvas consumes.
@@ -84,6 +110,14 @@ pub struct VncFrame {
   pub frame_width: u32,
   pub frame_height: u32,
   pub pixels_base64: String,
+  /// Present only when the server's cursor shape changed since the caller's
+  /// `last_cursor_seq`. May accompany an empty frame (cursor-only update).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub cursor: Option<VncCursorFrame>,
+  /// Xinerama screen layout, when the server advertises one (single-screen
+  /// servers never send it).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub screens: Option<Vec<vnc_rfb::ScreenRect>>,
 }
 
 /// Open a VNC session, perform the full RFB handshake, and start streaming
@@ -107,6 +141,8 @@ pub async fn connect_vnc(
 
   let auth = AuthMode::from_str(&cfg.auth_type);
   let pass = cfg.password.as_deref();
+  // 16 requests RGB565 (half the wire bytes); anything else keeps BGRA32.
+  let color_depth = cfg.color_depth.unwrap_or(32);
 
   // Bump session version so any previous task on this tab immediately
   // recognises itself as superseded.
@@ -119,6 +155,12 @@ pub async fn connect_vnc(
   {
     let mut rings = state.video_frames.lock().map_err(|e| e.to_string())?;
     rings.remove(&tab_id);
+    if let Ok(mut cursors) = state.vnc_cursors.lock() {
+      cursors.remove(&tab_id);
+    }
+    if let Ok(mut screens) = state.vnc_screens.lock() {
+      screens.remove(&tab_id);
+    }
   }
 
   // Ask any previous session on this tab to shut down.
@@ -162,12 +204,21 @@ pub async fn connect_vnc(
     match started {
       Ok((handle, stream)) => {
         via_keepalive = Some(handle);
-        vnc_rfb::RfbClient::connect_over(stream, auth, pass).await
+        vnc_rfb::RfbClient::connect_over(stream, auth, pass, cfg.username.as_deref(), color_depth)
+          .await
       }
       Err(e) => Err(e),
     }
   } else {
-    vnc_rfb::RfbClient::connect(&host, port, auth, pass).await
+    vnc_rfb::RfbClient::connect(
+      &host,
+      port,
+      auth,
+      pass,
+      cfg.username.as_deref(),
+      color_depth,
+    )
+    .await
   };
 
   // Handshake runs synchronously (up to HANDSHAKE_STEP_TIMEOUT per phase),
@@ -255,11 +306,25 @@ pub async fn connect_vnc(
   // pattern — see `push_output`).
   let tab_id_u32 = tab_id;
   let session_id_task = session_id;
+  let continuous_updates = cfg.continuous_updates;
+  // Xinerama focus shared between the pump (updated by `vnc_select_screen`)
+  // and the reader (which requests that region instead of the whole desktop).
+  let screen_sel: std::sync::Arc<std::sync::Mutex<Option<vnc_rfb::ScreenRect>>> =
+    std::sync::Arc::new(std::sync::Mutex::new(None));
 
   tauri::async_runtime::spawn(async move {
+    let mut client = client;
     // Holds the tunnel's SSH connection open for as long as this session
     // runs; dropped when the task ends.
     let _via_keepalive = via_keepalive;
+    // Opt-in Continuous Updates: the server then pushes changes as they
+    // happen. The request loop keeps running either way, so a server that
+    // ignores the fence behaves exactly as before.
+    if continuous_updates {
+      if let Err(e) = client.enable_continuous_updates().await {
+        eprintln!("[vnc] tab {tab_id_u32} continuous updates failed: {e}");
+      }
+    }
     // Persistent working framebuffer we mutate rect-by-rect; after each
     // complete FramebufferUpdate we snapshot it into the VideoRing.
     let mut full_frame = FullFrame::blank(width, height);
@@ -278,6 +343,7 @@ pub async fn connect_vnc(
     let (update_tx, mut update_rx) = tokio::sync::mpsc::unbounded_channel::<UpdateRequest>();
     // Input/update pump. Each `send_*` await runs outside any select, so a
     // packet is never cancelled halfway through a write.
+    let screen_sel_pump = screen_sel.clone();
     tauri::async_runtime::spawn(async move {
       loop {
         tokio::select! {
@@ -291,12 +357,27 @@ pub async fn connect_vnc(
             Some(VncControlMsg::CutText { text }) => {
               let _ = writer.send_client_cut_text(&text).await;
             }
+            Some(VncControlMsg::Screen { rect }) => {
+              if let Ok(mut sel) = screen_sel_pump.lock() {
+                *sel = rect.clone();
+              }
+              // Repaint the newly focused region in full.
+              let (rx, ry, rw, rh) = match rect {
+                Some(r) => (r.x, r.y, r.width, r.height),
+                None => (0, 0, width, height),
+              };
+              let _ = writer
+                .send_framebuffer_update_request(rx, ry, rw, rh, false)
+                .await;
+            }
             // All senders dropped (session torn down).
             None => break,
           },
           req = update_rx.recv() => match req {
             Some(r) => {
-              let _ = writer.send_framebuffer_update_request(0, 0, r.w, r.h, r.incremental).await;
+              let _ = writer
+                .send_framebuffer_update_request(r.x, r.y, r.w, r.h, r.incremental)
+                .await;
             }
             None => break,
           },
@@ -366,28 +447,41 @@ pub async fn connect_vnc(
         result = reader.poll(&mut full_frame) => {
           match result {
             Ok(event) => {
-              let frame_applied = match event {
-                vnc_rfb::PollEvent::Frame => true,
-                vnc_rfb::PollEvent::Idle => false,
-                vnc_rfb::PollEvent::CutText(text) => {
-                  // Server → host clipboard. Empty text is ignored: several
-                  // servers announce a copy that put nothing on the
-                  // clipboard, and wiping the user's host clipboard for that
-                  // is worse than missing it.
-                  if !text.is_empty() && sync_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    tokio::task::spawn_blocking(move || {
-                      if let Err(e) =
-                        crate::commands::clipboard::write_text_blocking(&text)
-                      {
-                        eprintln!(
-                          "[vnc] tab {tab_id_u32} host clipboard write failed: {e}"
-                        );
-                      }
-                    });
-                  }
-                  false
+              let frame_applied = event.frame;
+              if let Some(text) = event.cut_text {
+                // Server → host clipboard. Empty text is ignored: several
+                // servers announce a copy that put nothing on the
+                // clipboard, and wiping the user's host clipboard for that
+                // is worse than missing it.
+                if !text.is_empty()
+                  && sync_flag.load(std::sync::atomic::Ordering::Relaxed)
+                  && sync_in.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                  tokio::task::spawn_blocking(move || {
+                    if let Err(e) = crate::commands::clipboard::write_text_blocking(&text) {
+                      eprintln!("[vnc] tab {tab_id_u32} host clipboard write failed: {e}");
+                    }
+                  });
                 }
-              };
+              }
+              if let Some(shape) = event.cursor {
+                if let Some(state) = app.try_state::<AppState>() {
+                  let seq = state
+                    .next_vnc_cursor_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                  if let Ok(mut cursors) = state.vnc_cursors.lock() {
+                    cursors.insert(tab_id_u32, (seq, shape));
+                  }
+                }
+              }
+              if let Some(screens) = event.screens {
+                if let Some(state) = app.try_state::<AppState>() {
+                  if let Ok(mut map) = state.vnc_screens.lock() {
+                    map.insert(tab_id_u32, screens);
+                  }
+                }
+              }
               let dims = (reader.width(), reader.height());
               let dims_changed = dims != last_dims;
               if frame_applied || dims_changed {
@@ -402,19 +496,32 @@ pub async fn connect_vnc(
                 }
                 last_dims = dims;
                 last_frame_at = std::time::Instant::now();
-                // Ask for the next update. After a DesktopResize the old
-                // geometry is stale, so that one asks for a full repaint.
+                // Ask for the next update within the focused screen (or the
+                // whole desktop). After a DesktopResize the old geometry is
+                // stale, so that one asks for a full repaint.
+                let (rx, ry, rw, rh) = match screen_sel.lock().ok().and_then(|s| *s) {
+                  Some(r) => (r.x, r.y, r.width, r.height),
+                  None => (0, 0, dims.0, dims.1),
+                };
                 let _ = update_tx.send(UpdateRequest {
-                  w: dims.0,
-                  h: dims.1,
+                  x: rx,
+                  y: ry,
+                  w: rw,
+                  h: rh,
                   incremental: !dims_changed,
                 });
               }
               // Occasionally force a full repaint.
               if last_frame_at.elapsed() > repaint_deadline {
+                let (rx, ry, rw, rh) = match screen_sel.lock().ok().and_then(|s| *s) {
+                  Some(r) => (r.x, r.y, r.width, r.height),
+                  None => (0, 0, dims.0, dims.1),
+                };
                 let _ = update_tx.send(UpdateRequest {
-                  w: dims.0,
-                  h: dims.1,
+                  x: rx,
+                  y: ry,
+                  w: rw,
+                  h: rh,
                   incremental: false,
                 });
                 last_frame_at = std::time::Instant::now();
@@ -452,6 +559,12 @@ pub async fn connect_vnc(
         drop(sessions);
         let mut rings = state.video_frames.lock().unwrap();
         rings.remove(&tab_id_u32);
+        if let Ok(mut cursors) = state.vnc_cursors.lock() {
+          cursors.remove(&tab_id_u32);
+        }
+        if let Ok(mut screens) = state.vnc_screens.lock() {
+          screens.remove(&tab_id_u32);
+        }
       }
     }
   });
@@ -506,6 +619,33 @@ pub async fn vnc_send_pointer(
   }
 }
 
+/// Focus one Xinerama screen on a VNC session. `index = None` selects the
+/// whole desktop. The screen list comes from `poll_video`'s `screens` field.
+#[tauri::command]
+pub async fn vnc_select_screen(
+  state: tauri::State<'_, AppState>,
+  tab_id: u32,
+  index: Option<u32>,
+) -> Result<(), String> {
+  let rect = match index {
+    None => None,
+    Some(i) => {
+      let screens = state.vnc_screens.lock().map_err(|e| e.to_string())?;
+      let rect = screens
+        .get(&tab_id)
+        .and_then(|list| list.get(i as usize))
+        .cloned()
+        .ok_or_else(|| format!("VNC screen index {i} is not available"))?;
+      Some(rect)
+    }
+  };
+  let sessions = state.vnc_sessions.lock().map_err(|e| e.to_string())?;
+  if let Some(s) = sessions.get(&tab_id) {
+    let _ = s.control_tx.send(VncControlMsg::Screen { rect });
+  }
+  Ok(())
+}
+
 /// Pull the newest decoded frame for a tab, if any.
 ///
 /// `last_seen_seq` lets the frontend skip frames it has already rendered —
@@ -513,18 +653,42 @@ pub async fn vnc_send_pointer(
 /// (or `null` if nothing fresh). This is the same "replace-latest" contract
 /// as x11vnc / RealVNC client UIs: the canvas always shows the *current*
 /// screen, not every intermediate frame.
+///
+/// `last_cursor_seq` does the same for the Cursor pseudo-encoding: the shape
+/// is only serialized when it changed. A cursor-only update comes back as a
+/// frame-shaped envelope with zero width/height and the `cursor` field set.
 #[tauri::command]
 pub async fn poll_video(
   state: tauri::State<'_, AppState>,
   tab_id: u32,
   last_seen_seq: u64,
+  last_cursor_seq: u64,
 ) -> Result<Option<VncFrame>, String> {
-  let mut rings = state.video_frames.lock().map_err(|e| e.to_string())?;
-  let ring = match rings.get_mut(&tab_id) {
-    Some(r) => r,
-    None => return Ok(None),
+  let cursor = {
+    let cursors = state.vnc_cursors.lock().map_err(|e| e.to_string())?;
+    cursors
+      .get(&tab_id)
+      .filter(|(seq, _)| *seq > last_cursor_seq)
+      .map(|(seq, shape)| VncCursorFrame {
+        seq: *seq,
+        hot_x: shape.hot_x as u32,
+        hot_y: shape.hot_y as u32,
+        width: shape.width,
+        height: shape.height,
+        pixels_base64: base64::engine::general_purpose::STANDARD.encode(&shape.rgba),
+      })
   };
-  let frame = ring.pull_newest(last_seen_seq);
+  let mut rings = state.video_frames.lock().map_err(|e| e.to_string())?;
+  let frame = match rings.get_mut(&tab_id) {
+    Some(ring) => ring.pull_newest(last_seen_seq),
+    None => None,
+  };
+  let screens = state
+    .vnc_screens
+    .lock()
+    .ok()
+    .and_then(|map| map.get(&tab_id).cloned())
+    .filter(|list| !list.is_empty());
   match frame {
     Some(f) => {
       let pixels_base64 = base64::engine::general_purpose::STANDARD.encode(&f.rgba);
@@ -537,9 +701,22 @@ pub async fn poll_video(
         frame_width: f.frame_width,
         frame_height: f.frame_height,
         pixels_base64,
+        cursor,
+        screens,
       }))
     }
-    None => Ok(None),
+    None => Ok(cursor.map(|cursor| VncFrame {
+      seq: 0,
+      x: 0,
+      y: 0,
+      width: 0,
+      height: 0,
+      frame_width: 0,
+      frame_height: 0,
+      pixels_base64: String::new(),
+      cursor: Some(cursor),
+      screens,
+    })),
   }
 }
 
@@ -593,6 +770,12 @@ pub async fn close_vnc(state: tauri::State<'_, AppState>, tab_id: u32) -> Result
   if removed {
     let mut rings = state.video_frames.lock().map_err(|e| e.to_string())?;
     rings.remove(&tab_id);
+    if let Ok(mut cursors) = state.vnc_cursors.lock() {
+      cursors.remove(&tab_id);
+    }
+    if let Ok(mut screens) = state.vnc_screens.lock() {
+      screens.remove(&tab_id);
+    }
   }
   Ok(())
 }

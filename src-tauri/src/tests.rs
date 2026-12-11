@@ -69,6 +69,11 @@ fn conn(id: &str, name: &str) -> ConnectionConfig {
     // VNC via-tunnel fields (unused by these tests).
     vnc_via_connection_id: None,
     vnc_via_remote_host: None,
+    // VNC display fields (unused by these tests).
+    vnc_auth_type: None,
+    vnc_view_only: None,
+    vnc_color_depth: None,
+    vnc_continuous_updates: None,
   }
 }
 
