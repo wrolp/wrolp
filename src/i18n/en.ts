@@ -248,9 +248,10 @@ const en = {
   vncAuthPrefAuto: 'Automatic (VNC password first)',
   vncAuthPrefVencrypt: 'Prefer VeNCrypt (TLS with password)',
   vncAuthPrefNone: 'No authentication',
-  vncAuthPrefHelp:
-    'Automatic tries the VNC password first, then VeNCrypt, then no authentication. “Prefer VeNCrypt” selects the X509Vnc TLS sub-type when the server offers it — self-signed certificates are accepted and their fingerprint is logged.',
   vncAuthPrefRa2: 'UltraVNC RA2 (RSA-AES)',
+  vncAuthPrefMacos: 'macOS (SRP / RSA1)',
+  vncAuthPrefHelp:
+    'Automatic tries the VNC password first, then VeNCrypt, then no authentication. “Prefer VeNCrypt” selects the X509Vnc TLS sub-type when the server offers it; “UltraVNC RA2” and “macOS” prefer those logins (SRP or RSA1 on a Mac), and a username field feeds them.',
   vncUsername: 'Username (RA2 / macOS)',
   vncUsernamePlaceholder: 'Account name',
   vncUsernameHelp:

@@ -1801,9 +1801,10 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   // Authentication preference. "auto" keeps the historical order (VNC Auth,
   // then VeNCrypt, then None); "vencrypt" puts TLS first, which is the only
   // way to use the X509 sub-types when a server also offers plain VNC Auth.
-  const [vncAuthPref, setVncAuthPref] = useState<'auto' | 'vencrypt' | 'ra2' | 'none'>(
+  const [vncAuthPref, setVncAuthPref] = useState<'auto' | 'vencrypt' | 'ra2' | 'macos' | 'none'>(
     connection?.vncAuthType === 'vencrypt' ||
       connection?.vncAuthType === 'ra2' ||
+      connection?.vncAuthType === 'macos' ||
       connection?.vncAuthType === 'none'
       ? connection.vncAuthType
       : 'auto',
@@ -2688,6 +2689,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                     <option value="auto">{t('vncAuthPrefAuto')}</option>
                     <option value="vencrypt">{t('vncAuthPrefVencrypt')}</option>
                     <option value="ra2">{t('vncAuthPrefRa2')}</option>
+                    <option value="macos">{t('vncAuthPrefMacos')}</option>
                     <option value="none">{t('vncAuthPrefNone')}</option>
                   </select>
                   <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>

@@ -248,8 +248,9 @@ const zh: Partial<Record<TranslationKey, string>> = {
   vncAuthPrefVencrypt: '优先 VeNCrypt（TLS + 密码）',
   vncAuthPrefNone: '不认证',
   vncAuthPrefHelp:
-    '自动模式先尝试 VNC 密码，其次 VeNCrypt，最后无认证。「优先 VeNCrypt」会在服务端支持时选用 X509Vnc 的 TLS 子类型——自签名证书会被接受，并在日志中打印其指纹。',
+    '自动模式先尝试 VNC 密码，其次 VeNCrypt，最后无认证。「优先 VeNCrypt」会在服务端支持时选用 X509Vnc 的 TLS 子类型；「UltraVNC RA2」与「macOS」优先使用对应登录（Mac 上为 SRP 或 RSA1），用户名栏用于这两类认证。',
   vncAuthPrefRa2: 'UltraVNC RA2（RSA-AES）',
+  vncAuthPrefMacos: 'macOS（SRP / RSA1）',
   vncUsername: '用户名（RA2 / macOS）',
   vncUsernamePlaceholder: '账户名',
   vncUsernameHelp:

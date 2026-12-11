@@ -52,6 +52,10 @@ pub const AUTH_RA2: u8 = 5;
 pub const AUTH_RA2NE: u8 = 6;
 /// Apple Remote Desktop / macOS Screen Sharing (Diffie-Hellman + AES-128).
 pub const AUTH_DH: u8 = 30;
+/// Apple RSA1 login (SRP wrapped in an RSA envelope).
+pub const AUTH_MAC_RSA: u8 = 33;
+/// Apple direct SRP-6a login (SHA-512 + PBKDF2), the Mac's recommended path.
+pub const AUTH_MAC_SRP: u8 = 36;
 pub const AUTH_VENCRYPT: u8 = 19;
 /// UltraVNC RA2_256 / RA2ne_256 (AES-256 session key).
 pub const AUTH_RA2_256: u8 = 129;
@@ -940,6 +944,8 @@ pub enum AuthMode {
   VeNCrypt,
   /// Prefer UltraVNC RA2 (RSA-AES), then the Apple DH type.
   Ra2,
+  /// Prefer the macOS logins: SRP (36), then RSA1 (33), then DH (30).
+  Mac,
 }
 
 impl AuthMode {
@@ -949,6 +955,7 @@ impl AuthMode {
       "vnc" | "vncauth" | "password" => AuthMode::Vnc,
       "vencrypt" | "tls" => AuthMode::VeNCrypt,
       "ra2" | "ultravnc" => AuthMode::Ra2,
+      "macos" | "mac" | "srp" | "ard" => AuthMode::Mac,
       _ => AuthMode::None,
     }
   }
@@ -1122,11 +1129,16 @@ impl RfbClient {
     .await?;
 
     let chosen = pick_auth(&st_list, auth)?;
-    self
-      .stream
-      .write_all(&[chosen])
-      .await
-      .map_err(|e| format!("VNC send SecurityType failed: {e}"))?;
+    // The Apple SRP/RSA1 branches glue the selector byte to their first
+    // message: screensharingd parses whatever arrived with the selector, and a
+    // standalone byte is read back as the type byte again on some versions.
+    if chosen != AUTH_MAC_SRP && chosen != AUTH_MAC_RSA {
+      self
+        .stream
+        .write_all(&[chosen])
+        .await
+        .map_err(|e| format!("VNC send SecurityType failed: {e}"))?;
+    }
 
     // 3. Authentication handshake (depends on `chosen`).
     if chosen == AUTH_VENCRYPT {
@@ -1135,6 +1147,10 @@ impl RfbClient {
       self.do_vnc_auth(password).await?;
     } else if is_ra2(chosen) {
       self.do_ra2_auth(password, username, chosen).await?;
+    } else if chosen == AUTH_MAC_SRP {
+      self.do_macos_srp_auth(password, username).await?;
+    } else if chosen == AUTH_MAC_RSA {
+      self.do_macos_rsa_auth(password, username).await?;
     } else if chosen == AUTH_DH {
       self.do_ard_auth(password, username).await?;
     }
@@ -1666,6 +1682,183 @@ impl RfbClient {
       .write_all(&out)
       .await
       .map_err(|e| format!("VNC send ARD credentials failed: {e}"))?;
+    Ok(())
+  }
+
+  /// macOS direct SRP-6a login (security type 36, `screensharingd` path).
+  ///
+  /// Every message is a SASL buffer inside a double length: `u32 inner+4 ||
+  /// u32 inner || fields`. The selector byte must travel glued to message 1.
+  /// After the exchange the Mac sends SecurityResult and the session continues
+  /// in plain RFB (we never negotiate its record layer).
+  async fn do_macos_srp_auth(
+    &mut self,
+    password: Option<&str>,
+    username: Option<&str>,
+  ) -> Result<(), String> {
+    self.stage = HandshakeStage::Auth;
+    let user = username.unwrap_or("");
+    if user.len() > 255 {
+      return Err("macOS SRP username is too long".to_string());
+    }
+    let pass = password.unwrap_or("");
+    if pass.len() > 1024 {
+      return Err("macOS SRP password is too long".to_string());
+    }
+
+    // Message 1: { utf8(U) utf8(I) utf8(sid) os(cn) } with U = I = account.
+    let mut fields = Vec::new();
+    push_u16_str(&mut fields, user.as_bytes());
+    push_u16_str(&mut fields, user.as_bytes());
+    push_u16_str(&mut fields, b"");
+    fields.push(0);
+    let mut out = vec![AUTH_MAC_SRP];
+    push_sasl_frame(&mut out, &fields);
+    self
+      .stream
+      .write_all(&out)
+      .await
+      .map_err(|e| format!("VNC send macOS SRP login failed: {e}"))?;
+
+    // Message 2: challenge.
+    let outer = read_u32_framed(&mut self.stream, "macOS SRP challenge").await?;
+    let inner = unframe_sasl(&outer, "macOS SRP challenge")?;
+    let challenge = parse_mac_srp_challenge(inner)?;
+    let computed = mac_srp_compute(pass, &challenge)?;
+
+    // Message 3: { mpi(A) os(M1) utf8(o) os(cIV) }.
+    let mut fields = Vec::new();
+    push_u16_str(&mut fields, &computed.padded_a);
+    fields.push(computed.m1.len() as u8);
+    fields.extend_from_slice(&computed.m1);
+    push_u16_str(&mut fields, MAC_SRP_OPTIONS.as_bytes());
+    fields.push(0);
+    let mut out = Vec::new();
+    push_sasl_frame(&mut out, &fields);
+    self
+      .stream
+      .write_all(&out)
+      .await
+      .map_err(|e| format!("VNC send macOS SRP proof failed: {e}"))?;
+
+    // Message 4: { os(M2) os(sIV) utf8(sid) u32(ttl) }, then SecurityResult.
+    // A refusal is the result word alone, so a tiny outer length means the
+    // password/account was rejected.
+    let outer = read_u32_framed(&mut self.stream, "macOS SRP verdict").await?;
+    if outer.len() < 8 {
+      return Err("macOS SRP login refused (check the account name and password)".to_string());
+    }
+    let inner = unframe_sasl(&outer, "macOS SRP verdict")?;
+    let mut r = SliceReader::new(inner);
+    let m2 = r.u8_prefixed()?;
+    if m2 != computed.m2 {
+      return Err(
+        "macOS SRP server proof mismatch — the server does not know this account".to_string(),
+      );
+    }
+    Ok(())
+  }
+
+  /// Apple RSA1 login (security type 33). The SRP transcript is wrapped in an
+  /// RSA envelope, with the credentials encrypted under the Mac's public key
+  /// (PKCS#1 v1.5, RSA-2048).
+  async fn do_macos_rsa_auth(
+    &mut self,
+    password: Option<&str>,
+    username: Option<&str>,
+  ) -> Result<(), String> {
+    self.stage = HandshakeStage::Auth;
+    let user = username.unwrap_or("");
+    if user.len() > 255 {
+      return Err("macOS RSA login username is too long".to_string());
+    }
+    let pass = password.unwrap_or("");
+    if pass.len() > 1024 {
+      return Err("macOS RSA login password is too long".to_string());
+    }
+
+    // Selector + public-key request (authtype 0) in one write.
+    let mut out = vec![AUTH_MAC_RSA];
+    out.extend(rsa_envelope(0, &[], 0));
+    self
+      .stream
+      .write_all(&out)
+      .await
+      .map_err(|e| format!("VNC send macOS RSA key request failed: {e}"))?;
+
+    // Response: u32 (n+7) || u32_le 0x100 || u16 n || DER[n] || 0.
+    let raw = read_u32_framed(&mut self.stream, "macOS RSA public key").await?;
+    if raw.len() < 7 || raw[0..4] != [0, 1, 0, 0] {
+      return Err("macOS RSA key response is malformed".to_string());
+    }
+    let n = u16::from_be_bytes([raw[4], raw[5]]) as usize;
+    if raw.len() < 6 + n {
+      return Err("macOS RSA key response is truncated".to_string());
+    }
+    let public = parse_mac_rsa_public_key(&raw[6..6 + n])?;
+
+    // Packet-1: identity { payload_len, username } under PKCS#1 v1.5.
+    let mut identity = Vec::new();
+    identity.extend_from_slice(&((user.len() as u32) + 7).to_be_bytes());
+    identity.extend_from_slice(&(user.len() as u32).to_be_bytes());
+    identity.extend_from_slice(user.as_bytes());
+    identity.extend_from_slice(&[0, 0]);
+    identity.push(0);
+    let mut rng = rand10::rngs::SysRng;
+    let cipher = public
+      .encrypt(&mut rng, rsa::Pkcs1v15Encrypt, &identity)
+      .map_err(|e| format!("macOS RSA credential encryption failed: {e}"))?;
+    let mut body = cipher.clone();
+    body.resize(cipher.len() + 384, 0); // the captured packets pad to 640 bytes
+    self
+      .stream
+      .write_all(&rsa_envelope(2, &body, cipher.len() as u16))
+      .await
+      .map_err(|e| format!("VNC send macOS RSA login failed: {e}"))?;
+
+    // Server SRP challenge inside the RSA1 outer framing.
+    let outer = read_u32_framed(&mut self.stream, "macOS RSA SRP challenge").await?;
+    if outer.len() < 9 {
+      return Err("macOS RSA login refused (check the account name and password)".to_string());
+    }
+    let payload = unwrap_mac_rsa_outer(&outer)?;
+    let challenge = parse_mac_srp_challenge(payload)?;
+    let computed = mac_srp_compute(pass, &challenge)?;
+
+    // Packet-2: { mpi(A) os(M1) utf8(options) os(client_random) }.
+    let mut inner = Vec::new();
+    push_u16_str(&mut inner, &computed.padded_a);
+    inner.push(computed.m1.len() as u8);
+    inner.extend_from_slice(&computed.m1);
+    push_u16_str(&mut inner, MAC_SRP_OPTIONS.as_bytes());
+    let mut client_random = [0u8; 16];
+    getrandom::fill(&mut client_random).map_err(|e| format!("macOS RSA random failed: {e}"))?;
+    inner.push(client_random.len() as u8);
+    inner.extend_from_slice(&client_random);
+    let inner_len = inner.len() as u16;
+    let mut body = Vec::with_capacity(4 + inner.len());
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&inner_len.to_be_bytes());
+    body.extend_from_slice(&inner);
+    self
+      .stream
+      .write_all(&rsa_envelope(2, &body, inner_len + 4))
+      .await
+      .map_err(|e| format!("VNC send macOS RSA proof failed: {e}"))?;
+
+    // Final proof: { os(M2) os(server_random) utf8("") u32(0) }.
+    let outer = read_u32_framed(&mut self.stream, "macOS RSA verdict").await?;
+    if outer.len() < 9 {
+      return Err("macOS RSA login refused (check the account name and password)".to_string());
+    }
+    let payload = unwrap_mac_rsa_outer(&outer)?;
+    let mut r = SliceReader::new(payload);
+    let m2 = r.u8_prefixed()?;
+    if m2 != computed.m2 {
+      return Err(
+        "macOS RSA server proof mismatch — the server does not know this account".to_string(),
+      );
+    }
     Ok(())
   }
 
@@ -2331,20 +2524,43 @@ fn pick_auth(offered: &[u8], preferred: AuthMode) -> Result<u8, String> {
   // RA2 family, strongest first: AES-256 whole-session, AES-256 auth-only,
   // AES-128 whole-session, AES-128 auth-only.
   const RA2_ORDER: [u8; 4] = [AUTH_RA2_256, AUTH_RA2NE_256, AUTH_RA2, AUTH_RA2NE];
-  let mut order: Vec<u8> = match preferred {
-    AuthMode::None => vec![AUTH_NONE, AUTH_VNC, AUTH_VENCRYPT],
-    AuthMode::Vnc => vec![AUTH_VNC, AUTH_VENCRYPT, AUTH_NONE],
-    AuthMode::VeNCrypt => vec![AUTH_VENCRYPT, AUTH_VNC, AUTH_NONE],
-    AuthMode::Ra2 => RA2_ORDER.to_vec(),
+  // macOS logins: SRP (recommended by Apple), RSA1, then the weak DH.
+  const MAC_ORDER: [u8; 3] = [AUTH_MAC_SRP, AUTH_MAC_RSA, AUTH_DH];
+  let order: Vec<u8> = match preferred {
+    AuthMode::None => [
+      vec![AUTH_NONE],
+      vec![AUTH_VNC, AUTH_VENCRYPT],
+      RA2_ORDER.to_vec(),
+      MAC_ORDER.to_vec(),
+    ]
+    .concat(),
+    AuthMode::Vnc => [
+      vec![AUTH_VNC],
+      vec![AUTH_VENCRYPT, AUTH_NONE],
+      RA2_ORDER.to_vec(),
+      MAC_ORDER.to_vec(),
+    ]
+    .concat(),
+    AuthMode::VeNCrypt => [
+      vec![AUTH_VENCRYPT],
+      vec![AUTH_VNC, AUTH_NONE],
+      RA2_ORDER.to_vec(),
+      MAC_ORDER.to_vec(),
+    ]
+    .concat(),
+    AuthMode::Ra2 => [
+      RA2_ORDER.to_vec(),
+      vec![AUTH_VNC, AUTH_VENCRYPT, AUTH_NONE],
+      MAC_ORDER.to_vec(),
+    ]
+    .concat(),
+    AuthMode::Mac => [
+      MAC_ORDER.to_vec(),
+      vec![AUTH_VNC, AUTH_VENCRYPT, AUTH_NONE],
+      RA2_ORDER.to_vec(),
+    ]
+    .concat(),
   };
-  if preferred == AuthMode::Ra2 {
-    order.extend_from_slice(&[AUTH_VNC, AUTH_VENCRYPT, AUTH_NONE]);
-  } else {
-    order.extend_from_slice(&RA2_ORDER);
-  }
-  // Apple DH (macOS Screen Sharing) is a last resort: it needs the macOS
-  // account name and only matters when nothing else was offered.
-  order.push(AUTH_DH);
   order
     .into_iter()
     .find(|t| offered.contains(t))
@@ -2593,6 +2809,341 @@ fn des_p_permute(v: u64) -> u64 {
     out = (out << 1) | val;
   }
   out
+}
+
+/// The SRP options string macOS challenges carry; the client must echo it.
+const MAC_SRP_OPTIONS: &str = "mda=SHA-512,replay_detection,kdf=SALTED-SHA512-PBKDF2";
+
+/// RFC 5054 appendix A, 4096-bit group (generator 5) — what a Mac offers.
+const MAC_SRP_4096_HEX: &str = concat!(
+  "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74",
+  "020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F1437",
+  "4FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED",
+  "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF05",
+  "98DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB",
+  "9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B",
+  "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF695581718",
+  "3995497CEA956AE515D2261898FA051015728E5A8AAAC42DAD33170D04507A33",
+  "A85521ABDF1CBA64ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7",
+  "ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6BF12FFA06D98A0864",
+  "D87602733EC86A64521F2B18177B200CBBE117577A615D6C770988C0BAD946E2",
+  "08E24FA074E5AB3143DB5BFCE0FD108E4B82D120A92108011A723C12A787E6D7",
+  "88719A10BDBA5B2699C327186AF4E23C1A946834B6150BDA2583E9CA2AD44CE8",
+  "DBBBC2DB04DE8EF92E8EFC141FBECAA6287C59474E6BC05D99B2964FA090C3A2",
+  "233BA186515BE7ED1F612970CEE2D7AFB81BDD762170481CD0069127D5B05AA9",
+  "93B4EA988D8FDDC186FFB7DC90A6C08F4DF435C934063199FFFFFFFFFFFFFFFF",
+);
+
+/// RFC 5054 appendix A, 2048-bit group (generator 2) — wayshare offers it.
+const MAC_SRP_2048_HEX: &str = concat!(
+  "AC6BDB41324A9A9BF166DE5E1389582FAF72B6651987EE07FC3192943DB56050",
+  "A37329CBB4A099ED8193E0757767A13DD52312AB4B03310DCD7F48A9DA04FD50",
+  "E8083969EDB767B0CF6095179A163AB3661A05FBD5FAAAE82918A9962F0B93B8",
+  "55F97993EC975EEAA80D740ADBF4FF747359D041D5C33EA71D281E446B14773B",
+  "CA97B43A23FB801676BD207A436C6481F1D2B9078717461A5B9D32E688F87748",
+  "544523B524B0D57D5EA77A2775D2ECFA032CFBDBF52FB3786160279004E57AE6",
+  "AF874E7303CE53299CCC041C7BC308D82A5698F3A8D0C38271AE35F8E9DBFBB6",
+  "94B5C803D89F7AE435DE236D525F54759B65E372FCD68EF20FA7111F9E4AFF73",
+);
+
+fn hex_to_bytes(hex: &str) -> Vec<u8> {
+  let clean: Vec<u8> = hex.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
+  clean
+    .as_chunks::<2>()
+    .0
+    .iter()
+    .map(|pair| {
+      let hi = (pair[0] as char).to_digit(16).unwrap_or(0) as u8;
+      let lo = (pair[1] as char).to_digit(16).unwrap_or(0) as u8;
+      (hi << 4) | lo
+    })
+    .collect()
+}
+
+/// Big-endian field reader for the macOS SASL/SRP buffers.
+struct SliceReader<'a> {
+  buf: &'a [u8],
+  pos: usize,
+}
+
+impl<'a> SliceReader<'a> {
+  fn new(buf: &'a [u8]) -> Self {
+    Self { buf, pos: 0 }
+  }
+  fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+    if self.pos + n > self.buf.len() {
+      return Err("macOS authentication message is truncated".to_string());
+    }
+    let out = &self.buf[self.pos..self.pos + n];
+    self.pos += n;
+    Ok(out)
+  }
+  fn u8(&mut self) -> Result<u8, String> {
+    Ok(self.take(1)?[0])
+  }
+  fn u8_prefixed(&mut self) -> Result<&'a [u8], String> {
+    let n = self.u8()? as usize;
+    self.take(n)
+  }
+  fn u16(&mut self) -> Result<u16, String> {
+    let b = self.take(2)?;
+    Ok(u16::from_be_bytes([b[0], b[1]]))
+  }
+  fn u16_prefixed(&mut self) -> Result<&'a [u8], String> {
+    let n = self.u16()? as usize;
+    self.take(n)
+  }
+  fn u32(&mut self) -> Result<u32, String> {
+    let b = self.take(4)?;
+    Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+  }
+  fn u64(&mut self) -> Result<u64, String> {
+    let b = self.take(8)?;
+    Ok(u64::from_be_bytes([
+      b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+  }
+}
+
+/// Read one `u32 length || body` message from the stream.
+async fn read_u32_framed<S>(stream: &mut S, what: &str) -> Result<Vec<u8>, String>
+where
+  S: AsyncRead + Unpin + ?Sized,
+{
+  let mut len = [0u8; 4];
+  read_exact(stream, &mut len)
+    .await
+    .map_err(|e| format!("VNC read {what} length failed: {e}"))?;
+  let n = u32::from_be_bytes(len) as usize;
+  if n > 1 << 20 {
+    return Err(format!("{what} is too large ({n} bytes)"));
+  }
+  let mut body = vec![0u8; n];
+  if n > 0 {
+    read_exact(stream, &mut body)
+      .await
+      .map_err(|e| format!("VNC read {what} body failed: {e}"))?;
+  }
+  Ok(body)
+}
+
+/// Split a SASL frame: `u32 inner+4 || u32 inner || fields`.
+fn unframe_sasl<'a>(outer: &'a [u8], what: &str) -> Result<&'a [u8], String> {
+  let mut r = SliceReader::new(outer);
+  let inner_len = r.u32()? as usize;
+  if inner_len + 4 != outer.len() {
+    return Err(format!(
+      "{what}: inner length {inner_len} does not match the {} byte message",
+      outer.len()
+    ));
+  }
+  r.take(inner_len)
+}
+
+fn push_sasl_frame(out: &mut Vec<u8>, fields: &[u8]) {
+  out.extend_from_slice(&((fields.len() as u32) + 4).to_be_bytes());
+  out.extend_from_slice(&(fields.len() as u32).to_be_bytes());
+  out.extend_from_slice(fields);
+}
+
+fn push_u16_str(out: &mut Vec<u8>, bytes: &[u8]) {
+  out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+  out.extend_from_slice(bytes);
+}
+
+struct MacSrpChallenge {
+  n: Vec<u8>,
+  g: Vec<u8>,
+  salt: Vec<u8>,
+  b: Vec<u8>,
+  iterations: u64,
+  options: String,
+}
+
+fn parse_mac_srp_challenge(inner: &[u8]) -> Result<MacSrpChallenge, String> {
+  let mut r = SliceReader::new(inner);
+  if r.u8()? != 0 {
+    return Err("macOS SRP challenge asks to reuse a session".to_string());
+  }
+  Ok(MacSrpChallenge {
+    n: r.u16_prefixed()?.to_vec(),
+    g: r.u16_prefixed()?.to_vec(),
+    salt: r.u8_prefixed()?.to_vec(),
+    b: r.u16_prefixed()?.to_vec(),
+    iterations: r.u64()?,
+    options: String::from_utf8_lossy(r.u16_prefixed()?).into_owned(),
+  })
+}
+
+struct MacSrpComputed {
+  padded_a: Vec<u8>,
+  m1: Vec<u8>,
+  m2: Vec<u8>,
+}
+
+/// SRP-6a over RFC 5054's groups with SHA-512, as corecrypto computes it:
+/// `x = H(salt || H(":" || PBKDF2(password, salt, iterations, 128)))`.
+fn mac_srp_compute(password: &str, ch: &MacSrpChallenge) -> Result<MacSrpComputed, String> {
+  use num_bigint::BigUint;
+  use num_traits::Zero as _;
+  use sha2::{Digest as _, Sha512};
+
+  let n = BigUint::from_bytes_be(&ch.n);
+  let g = BigUint::from_bytes_be(&ch.g);
+  let mut group = None;
+  for (hex, generator) in [(MAC_SRP_4096_HEX, 5u32), (MAC_SRP_2048_HEX, 2u32)] {
+    let modulus = BigUint::from_bytes_be(&hex_to_bytes(hex));
+    if modulus == n && g == BigUint::from(generator) {
+      group = Some((modulus, BigUint::from(generator), hex.len() / 2));
+      break;
+    }
+  }
+  let (n, g, len) = group.ok_or_else(|| "macOS SRP offered an unexpected group".to_string())?;
+  let opts = ch.options.to_ascii_lowercase();
+  if !opts.contains("mda=sha-512") || !opts.contains("kdf=salted-sha512-pbkdf2") {
+    return Err(format!(
+      "macOS SRP offered unsupported options: {}",
+      ch.options
+    ));
+  }
+  if !(1_000..=20_000_000).contains(&ch.iterations) {
+    return Err(format!(
+      "macOS SRP asked for {} PBKDF2 rounds",
+      ch.iterations
+    ));
+  }
+  if ch.salt.is_empty() {
+    return Err("macOS SRP sent an empty salt".to_string());
+  }
+  let b = BigUint::from_bytes_be(&ch.b);
+  if b.is_zero() || b >= n {
+    return Err("macOS SRP server key is degenerate".to_string());
+  }
+  let pad = |v: &BigUint| left_pad(&v.to_bytes_be(), len);
+
+  let stretched = pbkdf2_hmac_sha512(password.as_bytes(), &ch.salt, ch.iterations as u32, 128);
+  let mut inner = Vec::with_capacity(129);
+  inner.push(b':');
+  inner.extend_from_slice(&stretched);
+  let inner_hash = Sha512::digest(&inner);
+  let mut x_input = ch.salt.clone();
+  x_input.extend_from_slice(&inner_hash);
+  let x = BigUint::from_bytes_be(&Sha512::digest(&x_input));
+
+  let k = BigUint::from_bytes_be(&Sha512::digest(
+    [pad(&n).as_slice(), pad(&g).as_slice()].concat(),
+  ));
+  let mut a_bytes = [0u8; 64];
+  getrandom::fill(&mut a_bytes).map_err(|e| format!("macOS SRP random failed: {e}"))?;
+  let a = {
+    let v = BigUint::from_bytes_be(&a_bytes);
+    if v.is_zero() {
+      BigUint::from(1u32)
+    } else {
+      v
+    }
+  };
+  let big_a = g.modpow(&a, &n);
+  let padded_a = pad(&big_a);
+  let padded_b = pad(&b);
+  let u = BigUint::from_bytes_be(&Sha512::digest(
+    [padded_a.as_slice(), padded_b.as_slice()].concat(),
+  ));
+  if u.is_zero() {
+    return Err("macOS SRP scrambling parameter is zero".to_string());
+  }
+  let gx = g.modpow(&x, &n);
+  let kgx = (k * gx) % &n;
+  let base = (&b + &n - kgx) % &n;
+  let s = base.modpow(&(a + u * x), &n);
+  let kk = Sha512::digest(pad(&s));
+  let hash_n = Sha512::digest(pad(&n));
+  let hash_g = Sha512::digest(pad(&g));
+  let mixed: Vec<u8> = hash_n
+    .iter()
+    .zip(hash_g.iter())
+    .map(|(l, r)| l ^ r)
+    .collect();
+  let mut m1_input = Vec::new();
+  m1_input.extend_from_slice(&mixed);
+  m1_input.extend_from_slice(&Sha512::digest(b""));
+  m1_input.extend_from_slice(&ch.salt);
+  m1_input.extend_from_slice(&padded_a);
+  m1_input.extend_from_slice(&padded_b);
+  m1_input.extend_from_slice(&kk);
+  let m1 = Sha512::digest(&m1_input);
+  let mut m2_input = Vec::new();
+  m2_input.extend_from_slice(&padded_a);
+  m2_input.extend_from_slice(&m1);
+  m2_input.extend_from_slice(&kk);
+  let m2 = Sha512::digest(&m2_input);
+  Ok(MacSrpComputed {
+    padded_a,
+    m1: m1.to_vec(),
+    m2: m2.to_vec(),
+  })
+}
+
+fn pbkdf2_hmac_sha512(password: &[u8], salt: &[u8], iterations: u32, dk_len: usize) -> Vec<u8> {
+  use hmac::{Hmac, Mac};
+  use sha2::Sha512;
+  let mut out = Vec::with_capacity(dk_len + 64);
+  let mut block = 1u32;
+  while out.len() < dk_len {
+    let mut mac = Hmac::<Sha512>::new_from_slice(password).expect("HMAC accepts any key length");
+    mac.update(salt);
+    mac.update(&block.to_be_bytes());
+    let mut u = mac.finalize().into_bytes();
+    let mut t = u;
+    for _ in 1..iterations {
+      let mut mac = Hmac::<Sha512>::new_from_slice(password).expect("HMAC accepts any key length");
+      mac.update(&u);
+      u = mac.finalize().into_bytes();
+      for (i, byte) in u.iter().enumerate() {
+        t[i] ^= byte;
+      }
+    }
+    out.extend_from_slice(&t);
+    block += 1;
+  }
+  out.truncate(dk_len);
+  out
+}
+
+/// `u32 total || u16 version || "RSA1" || u16 authtype || u16 inner_len || body`
+fn rsa_envelope(authtype: u16, body: &[u8], inner_len: u16) -> Vec<u8> {
+  let total = 2 + 4 + 2 + 2 + body.len();
+  let mut out = Vec::with_capacity(4 + total);
+  out.extend_from_slice(&(total as u32).to_be_bytes());
+  out.extend_from_slice(&0x0100u16.to_be_bytes());
+  out.extend_from_slice(b"RSA1");
+  out.extend_from_slice(&authtype.to_be_bytes());
+  out.extend_from_slice(&inner_len.to_be_bytes());
+  out.extend_from_slice(body);
+  out
+}
+
+/// RSA1 server messages: `u32 total || u8 step || u32 x || u32 payload_len ||
+/// payload`, with `x = payload_len + 4`.
+fn unwrap_mac_rsa_outer(outer: &[u8]) -> Result<&[u8], String> {
+  let mut r = SliceReader::new(outer);
+  let _step = r.u8()?;
+  let x = r.u32()?;
+  let payload_len = r.u32()?;
+  if x != payload_len + 4 {
+    return Err("macOS RSA framing length mismatch".to_string());
+  }
+  r.take(payload_len as usize)
+}
+
+fn parse_mac_rsa_public_key(der: &[u8]) -> Result<rsa::PublicKey, String> {
+  use rsa::pkcs1::DecodeRsaPublicKey;
+  use rsa::pkcs8::DecodePublicKey;
+  if let Ok(key) = rsa::PublicKey::from_public_key_der(der) {
+    return Ok(key);
+  }
+  rsa::PublicKey::from_pkcs1_der(der)
+    .map_err(|e| format!("macOS RSA public key could not be parsed: {e}"))
 }
 
 /// Left-pad a big-endian integer to `len` bytes. Values longer than `len`
@@ -3005,8 +3556,13 @@ mod tests {
     assert_eq!(pick_auth(&[5, 6, 129, 130], AuthMode::None).unwrap(), 129);
     assert_eq!(pick_auth(&[5, 6], AuthMode::Ra2).unwrap(), 5);
     assert_eq!(pick_auth(&[6], AuthMode::None).unwrap(), 6);
-    // macOS Screen Sharing (Apple DH) is the last resort.
+    // macOS logins: SRP first, RSA1 next, DH last.
     assert_eq!(pick_auth(&[30], AuthMode::Vnc).unwrap(), 30);
+    assert_eq!(pick_auth(&[30, 33, 36, 2], AuthMode::Mac).unwrap(), 36);
+    assert_eq!(pick_auth(&[30, 33, 2], AuthMode::Mac).unwrap(), 33);
+    assert_eq!(pick_auth(&[30, 2], AuthMode::Mac).unwrap(), 30);
+    // Auto mode prefers SRP over the weak DH when the Mac offers both.
+    assert_eq!(pick_auth(&[30, 33, 36], AuthMode::Vnc).unwrap(), 36);
     assert_eq!(pick_auth(&[2, 30], AuthMode::Ra2).unwrap(), 2);
   }
 
@@ -3795,5 +4351,243 @@ mod ard_ra2_tests {
     let (user, pass) = server_task.await.unwrap();
     assert_eq!(user, b"bob");
     assert_eq!(pass, b"hunter2");
+  }
+}
+
+#[cfg(test)]
+mod macos_auth_tests {
+  use super::*;
+  use num_bigint::BigUint;
+  use sha2::{Digest as _, Sha512};
+
+  const ITER: u64 = 1_000;
+
+  fn client_with_mac(stream: tokio::io::DuplexStream) -> RfbClient {
+    RfbClient {
+      stream: Box::new(stream),
+      stage: HandshakeStage::Protocol,
+      width: 0,
+      height: 0,
+      pixel_format: PixelFormat::bgra32(),
+      connected: false,
+    }
+  }
+
+  fn n_bytes() -> Vec<u8> {
+    hex_to_bytes(MAC_SRP_2048_HEX)
+  }
+
+  fn pad(v: &BigUint) -> Vec<u8> {
+    left_pad(&v.to_bytes_be(), n_bytes().len())
+  }
+
+  /// Server-side verifier and k for the 2048-bit group.
+  fn server_params(password: &str, salt: &[u8], g: &BigUint, n: &BigUint) -> (BigUint, BigUint) {
+    let stretched = pbkdf2_hmac_sha512(password.as_bytes(), salt, ITER as u32, 128);
+    let mut inner = vec![b':'];
+    inner.extend_from_slice(&stretched);
+    let mut x_in = salt.to_vec();
+    x_in.extend_from_slice(&Sha512::digest(&inner));
+    let x = BigUint::from_bytes_be(&Sha512::digest(&x_in));
+    let k = BigUint::from_bytes_be(&Sha512::digest(
+      [pad(n).as_slice(), pad(g).as_slice()].concat(),
+    ));
+    (g.modpow(&x, n), k)
+  }
+
+  /// Server proof from the client's padded A: (expected M1, M2).
+  fn server_finish(
+    b: &BigUint,
+    n: &BigUint,
+    v: &BigUint,
+    a_padded: &[u8],
+    b_padded: &[u8],
+    salt: &[u8],
+  ) -> (Vec<u8>, Vec<u8>) {
+    let a = BigUint::from_bytes_be(a_padded);
+    let u = BigUint::from_bytes_be(&Sha512::digest([a_padded, b_padded].concat()));
+    let s = ((&a * v.modpow(&u, n)) % n).modpow(b, n);
+    let kk = Sha512::digest(pad(&s));
+    let mixed: Vec<u8> = Sha512::digest(pad(n))
+      .iter()
+      .zip(Sha512::digest(pad(&BigUint::from(2u32))).iter())
+      .map(|(l, r)| l ^ r)
+      .collect();
+    let mut m1_in = mixed;
+    m1_in.extend_from_slice(&Sha512::digest(b""));
+    m1_in.extend_from_slice(salt);
+    m1_in.extend_from_slice(a_padded);
+    m1_in.extend_from_slice(b_padded);
+    m1_in.extend_from_slice(&kk);
+    let m1 = Sha512::digest(&m1_in);
+    let mut m2_in = a_padded.to_vec();
+    m2_in.extend_from_slice(&m1);
+    m2_in.extend_from_slice(&kk);
+    (m1.to_vec(), Sha512::digest(&m2_in).to_vec())
+  }
+
+  #[tokio::test]
+  async fn macos_srp_login_completes() {
+    let n = BigUint::from_bytes_be(&n_bytes());
+    let g = BigUint::from(2u32);
+    let salt = vec![0x5au8; 32];
+    let (v, k) = server_params("secret", &salt, &g, &n);
+    let b = BigUint::from_bytes_be(&[0x21u8; 32]);
+    let big_b = (k * v.clone() + g.modpow(&b, &n)) % &n;
+    let b_padded = pad(&big_b);
+
+    let (client, mut server) = tokio::io::duplex(65536);
+    let mut rfbc = client_with_mac(client);
+    let server_task = tokio::spawn(async move {
+      // Selector glued to message 1.
+      let mut sel = [0u8; 1];
+      server.read_exact(&mut sel).await.unwrap();
+      assert_eq!(sel[0], AUTH_MAC_SRP);
+      let outer = read_u32_framed(&mut server, "msg1").await.unwrap();
+      let inner = unframe_sasl(&outer, "msg1").unwrap();
+      let mut r = SliceReader::new(inner);
+      assert_eq!(r.u16_prefixed().unwrap(), b"alice");
+      assert_eq!(r.u16_prefixed().unwrap(), b"alice");
+      assert_eq!(r.u16_prefixed().unwrap(), b"");
+
+      let mut fields = vec![0u8];
+      push_u16_str(&mut fields, &n_bytes());
+      push_u16_str(&mut fields, &[2u8]);
+      fields.push(salt.len() as u8);
+      fields.extend_from_slice(&salt);
+      push_u16_str(&mut fields, &b_padded);
+      fields.extend_from_slice(&ITER.to_be_bytes());
+      push_u16_str(&mut fields, MAC_SRP_OPTIONS.as_bytes());
+      let mut out = Vec::new();
+      push_sasl_frame(&mut out, &fields);
+      server.write_all(&out).await.unwrap();
+
+      let outer = read_u32_framed(&mut server, "msg3").await.unwrap();
+      let inner = unframe_sasl(&outer, "msg3").unwrap();
+      let mut r = SliceReader::new(inner);
+      let a_padded = r.u16_prefixed().unwrap().to_vec();
+      let m1 = r.u8_prefixed().unwrap().to_vec();
+      let (m1_expected, m2) = server_finish(&b, &n, &v, &a_padded, &b_padded, &salt);
+      assert_eq!(m1, m1_expected);
+
+      let mut fields = Vec::new();
+      fields.push(m2.len() as u8);
+      fields.extend_from_slice(&m2);
+      fields.push(1);
+      fields.push(0x77);
+      push_u16_str(&mut fields, b"");
+      fields.extend_from_slice(&0u32.to_be_bytes());
+      let mut out = Vec::new();
+      push_sasl_frame(&mut out, &fields);
+      server.write_all(&out).await.unwrap();
+    });
+
+    rfbc
+      .do_macos_srp_auth(Some("secret"), Some("alice"))
+      .await
+      .unwrap();
+    server_task.await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn macos_rsa_login_completes() {
+    use rsa::pkcs8::EncodePublicKey as _;
+
+    let mut rng = rand10::rngs::SysRng;
+    let server_priv = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
+    let der = server_priv
+      .to_public_key()
+      .to_public_key_der()
+      .unwrap()
+      .as_bytes()
+      .to_vec();
+
+    let n = BigUint::from_bytes_be(&n_bytes());
+    let g = BigUint::from(2u32);
+    let salt = vec![0x33u8; 16];
+    let (v, k) = server_params("secret", &salt, &g, &n);
+    let b = BigUint::from_bytes_be(&[0x24u8; 32]);
+    let big_b = (k * v.clone() + g.modpow(&b, &n)) % &n;
+    let b_padded = pad(&big_b);
+
+    let (client, mut server) = tokio::io::duplex(1 << 18);
+    let mut rfbc = client_with_mac(client);
+    let server_task = tokio::spawn(async move {
+      let mut sel = [0u8; 1];
+      server.read_exact(&mut sel).await.unwrap();
+      assert_eq!(sel[0], AUTH_MAC_RSA);
+      let req = read_u32_framed(&mut server, "key request").await.unwrap();
+      assert_eq!(&req[0..2], &0x0100u16.to_be_bytes());
+      assert_eq!(&req[2..6], b"RSA1");
+      assert_eq!(u16::from_be_bytes([req[6], req[7]]), 0);
+
+      let mut resp = Vec::new();
+      resp.extend_from_slice(&((der.len() as u32) + 7).to_be_bytes());
+      resp.extend_from_slice(&[0, 1, 0, 0]);
+      resp.extend_from_slice(&(der.len() as u16).to_be_bytes());
+      resp.extend_from_slice(&der);
+      resp.push(0);
+      server.write_all(&resp).await.unwrap();
+
+      let p1 = read_u32_framed(&mut server, "packet1").await.unwrap();
+      assert_eq!(&p1[0..2], &0x0100u16.to_be_bytes());
+      assert_eq!(&p1[2..6], b"RSA1");
+      assert_eq!(u16::from_be_bytes([p1[6], p1[7]]), 2);
+      let aux = u16::from_be_bytes([p1[8], p1[9]]) as usize;
+      let cipher = &p1[10..10 + aux];
+      let identity = server_priv.decrypt(rsa::Pkcs1v15Encrypt, cipher).unwrap();
+      let mut r = SliceReader::new(&identity);
+      let _payload_len = r.u32().unwrap();
+      let ulen = r.u32().unwrap() as usize;
+      assert_eq!(r.take(ulen).unwrap(), b"alice");
+
+      let mut payload = vec![0u8];
+      push_u16_str(&mut payload, &n_bytes());
+      push_u16_str(&mut payload, &[2u8]);
+      payload.push(salt.len() as u8);
+      payload.extend_from_slice(&salt);
+      push_u16_str(&mut payload, &b_padded);
+      payload.extend_from_slice(&ITER.to_be_bytes());
+      push_u16_str(&mut payload, MAC_SRP_OPTIONS.as_bytes());
+      let mut outer = Vec::new();
+      outer.extend_from_slice(&((9 + payload.len()) as u32).to_be_bytes());
+      outer.push(0);
+      outer.extend_from_slice(&(((payload.len() as u32) + 4).to_be_bytes()));
+      outer.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+      outer.extend_from_slice(&payload);
+      server.write_all(&outer).await.unwrap();
+
+      let p2 = read_u32_framed(&mut server, "packet2").await.unwrap();
+      let mut br = SliceReader::new(&p2[10..]);
+      assert_eq!(br.u16().unwrap(), 0);
+      let inner_len = br.u16().unwrap() as usize;
+      let inner = br.take(inner_len).unwrap();
+      let mut r = SliceReader::new(inner);
+      let a_padded = r.u16_prefixed().unwrap().to_vec();
+      let m1 = r.u8_prefixed().unwrap().to_vec();
+      let (m1_expected, m2) = server_finish(&b, &n, &v, &a_padded, &b_padded, &salt);
+      assert_eq!(m1, m1_expected);
+
+      let mut payload = Vec::new();
+      payload.push(m2.len() as u8);
+      payload.extend_from_slice(&m2);
+      payload.push(1);
+      payload.push(0x66);
+      push_u16_str(&mut payload, b"");
+      payload.extend_from_slice(&0u32.to_be_bytes());
+      let mut outer = Vec::new();
+      outer.extend_from_slice(&((9 + payload.len()) as u32).to_be_bytes());
+      outer.push(0);
+      outer.extend_from_slice(&(((payload.len() as u32) + 4).to_be_bytes()));
+      outer.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+      outer.extend_from_slice(&payload);
+      server.write_all(&outer).await.unwrap();
+    });
+
+    rfbc
+      .do_macos_rsa_auth(Some("secret"), Some("alice"))
+      .await
+      .unwrap();
+    server_task.await.unwrap();
   }
 }

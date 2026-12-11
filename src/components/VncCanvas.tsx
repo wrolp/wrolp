@@ -428,7 +428,8 @@ export function VncCanvas({
               host: cfg.host,
               port: cfg.port || 5900,
               authType:
-                (cfg.vncAuthType as 'none' | 'vnc' | 'vencrypt' | 'ra2' | undefined) ?? 'vnc',
+                (cfg.vncAuthType as 'none' | 'vnc' | 'vencrypt' | 'ra2' | 'macos' | undefined) ??
+                'vnc',
               password: cfg.password,
               username: cfg.username || undefined,
               group: cfg.group,

@@ -110,7 +110,7 @@ export interface VncConfig {
   name: string
   host: string
   port: number
-  authType: 'none' | 'vnc' | 'vencrypt' | 'ra2'
+  authType: 'none' | 'vnc' | 'vencrypt' | 'ra2' | 'macos'
   password?: string
   /** RA2 user/password sub-type and the macOS ARD handshake need an account. */
   username?: string

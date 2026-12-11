@@ -25,9 +25,10 @@ pub struct VncConfig {
   pub host: String,
   #[serde(default = "default_vnc_port")]
   pub port: u16,
-  /// "none" / "vnc" / "vencrypt". Preference order for the RFB security
-  /// handshake; VeNCrypt negotiates its 0.2 sub-types (X509Vnc = TLS + VNC
-  /// Auth, X509None = TLS only, or the legacy plain challenge) with the server.
+  /// "none" / "vnc" / "vencrypt" / "ra2" / "macos". Preference order for the
+  /// RFB security handshake; VeNCrypt negotiates its 0.2 sub-types (X509Vnc =
+  /// TLS + VNC Auth, X509None = TLS only, or the legacy plain challenge), RA2
+  /// the UltraVNC RSA-AES family, and macOS the Apple SRP/RSA1/DH logins.
   #[serde(default = "default_vnc_auth")]
   pub auth_type: String,
   #[serde(default)]
