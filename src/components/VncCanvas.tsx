@@ -615,6 +615,9 @@ export function VncCanvas({
     const SPICE_FLAG_CURSOR_SHAPE = 1 << 2
     const SPICE_FLAG_CLIPBOARD_AGENT = 1 << 3
     const SPICE_FLAG_NO_ECHO = 1 << 4
+    // bit 5 = the head layout follows the cursor pixels: u32 count, then one
+    // x/y/w/h quadruple per head.
+    const SPICE_FLAG_SCREENS = 1 << 5
 
     /** Paint one `poll_spice_frame` response (frame and/or pointer). */
     const paintSpiceBlob = (buf: ArrayBuffer) => {
@@ -687,6 +690,31 @@ export function VncCanvas({
             hotY: view.getInt32(84, true),
           }
           cursorShapeSeqRef.current = Number(view.getBigUint64(48, true))
+        }
+      }
+
+      if (flags & SPICE_FLAG_SCREENS) {
+        const at = SPICE_HEADER + frameLen + cursorLen
+        if (at + 4 <= buf.byteLength) {
+          const count = view.getUint32(at, true)
+          if (count <= 16 && at + 4 + count * 16 <= buf.byteLength) {
+            const next: VncScreenRect[] = []
+            for (let i = 0; i < count; i++) {
+              const o = at + 4 + i * 16
+              next.push({
+                x: view.getUint32(o, true),
+                y: view.getUint32(o + 4, true),
+                width: view.getUint32(o + 8, true),
+                height: view.getUint32(o + 12, true),
+              })
+            }
+            const key = JSON.stringify(next)
+            if (key !== screensKeyRef.current) {
+              screensKeyRef.current = key
+              setScreens(next)
+              setScreenIndex((idx) => (idx !== null && idx < next.length ? idx : null))
+            }
+          }
         }
       }
 
@@ -1241,14 +1269,15 @@ export function VncCanvas({
         </div>
       )}
       {screens.length > 1 && (
-        // Focused Xinerama screen; the backend repaints that region and the
-        // stage crops the canvas to it.
+        // Focused head: the stage crops the canvas to it. VNC also asks the
+        // backend to repaint only that region; a SPICE surface already holds
+        // the whole desktop, so the crop is purely client-side there.
         <select
           value={screenIndex === null ? '' : String(screenIndex)}
           onChange={(e) => {
             const idx = e.target.value === '' ? null : Number(e.target.value)
             setScreenIndex(idx)
-            void vncSelectScreen(tabId, idx)
+            if (kind === 'vnc') void vncSelectScreen(tabId, idx)
           }}
           title={t('vncScreensHint')}
           style={{

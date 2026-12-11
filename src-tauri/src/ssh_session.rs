@@ -1214,6 +1214,8 @@ pub struct AppState {
   pub vnc_cursors: StdMutex<HashMap<u32, (u64, crate::vnc_rfb::CursorShape)>>,
   /// Xinerama screen layout per tab (empty or missing = single screen).
   pub vnc_screens: StdMutex<HashMap<u32, Vec<crate::vnc_rfb::ScreenRect>>>,
+  /// SPICE head layout per tab, from MONITORS_CONFIG (empty = single screen).
+  pub spice_screens: StdMutex<HashMap<u32, Vec<crate::vnc_rfb::ScreenRect>>>,
   /// Monotonic counter for [`Self::vnc_cursors`].
   pub next_vnc_cursor_seq: AtomicU64,
   /// Active FTP client sessions: tab_id → control stream (no terminal, file panel only).
@@ -1461,6 +1463,7 @@ impl AppState {
       video_frames: StdMutex::new(HashMap::new()),
       vnc_cursors: StdMutex::new(HashMap::new()),
       vnc_screens: StdMutex::new(HashMap::new()),
+      spice_screens: StdMutex::new(HashMap::new()),
       next_vnc_cursor_seq: AtomicU64::new(1),
       ftp_sessions: StdMutex::new(HashMap::new()),
       ftp_server: StdMutex::new(None),

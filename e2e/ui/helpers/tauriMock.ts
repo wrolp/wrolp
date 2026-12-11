@@ -264,6 +264,8 @@ export interface TauriMockOptions {
    * can see the canvas badge without a guest that stops repainting.
    */
   noEcho?: boolean
+  /** SPICE display heads, shipped with `poll_spice_frame` when present. */
+  spiceScreens?: { x: number; y: number; width: number; height: number }[]
   /** Lines returned by `spice_diag_lines` (shown under the no-echo badge). */
   spiceDiagLines?: string[]
   /**
@@ -544,7 +546,9 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
     ) => {
       const frameLen = u ? u.rgba.length : 0
       const cursorLen = cursor ? cursor.w * cursor.h * 4 : 0
-      const buf = new ArrayBuffer(92 + frameLen + cursorLen)
+      const screens = opts.spiceScreens ?? []
+      const screensLen = screens.length ? 4 + screens.length * 16 : 0
+      const buf = new ArrayBuffer(92 + frameLen + cursorLen + screensLen)
       const view = new DataView(buf)
       view.setUint32(0, 0x46505357, true) // "WSPF"
       view.setUint32(4, 1, true)
@@ -556,10 +560,15 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
       view.setUint32(32, u ? u.frameWidth : 0, true)
       view.setUint32(36, u ? u.frameHeight : 0, true)
       view.setUint32(40, frameLen, true)
-      // bit 3 = guest has a VDagent, bit 4 = "key sent, nothing painted for 2 s"
+      // bit 3 = guest has a VDagent, bit 4 = "key sent, nothing painted for
+      // 2 s", bit 5 = head layout follows the pixels
       view.setUint32(
         44,
-        (u ? 1 : 0) | (cursor ? 2 : 0) | (cursorLen ? 4 : 0) | (opts.noEcho ? 16 : 0),
+        (u ? 1 : 0) |
+          (cursor ? 2 : 0) |
+          (cursorLen ? 4 : 0) |
+          (opts.noEcho ? 16 : 0) |
+          (screens.length ? 32 : 0),
         true,
       )
       view.setBigUint64(48, BigInt(cursor ? 1 : 0), true)
@@ -576,6 +585,17 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
         new Uint8Array(buf, 92 + frameLen, cursorLen).set(
           rgbaBytes(cursor.w, cursor.h, cursor.rgba),
         )
+      if (screens.length) {
+        let o = 92 + frameLen + cursorLen
+        view.setUint32(o, screens.length, true)
+        o += 4
+        for (const s of screens) {
+          for (const n of [s.x, s.y, s.width, s.height]) {
+            view.setUint32(o, n, true)
+            o += 4
+          }
+        }
+      }
       return buf
     }
     // Commands that can take arbitrarily long (the subnet scan) hold their

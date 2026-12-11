@@ -28,7 +28,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
 use crate::ssh_session::SshHandler;
-use crate::vnc_rfb::{FullFrame, RfbStream, UpdateRect};
+use crate::vnc_rfb::{FullFrame, RfbStream, ScreenRect, UpdateRect};
 
 // ---------------------------------------------------------------------------
 // Protocol constants
@@ -87,6 +87,7 @@ const MSG_DISPLAY_DRAW_WHITENESS: u16 = 307;
 const MSG_DISPLAY_DRAW_INVERS: u16 = 308;
 const MSG_DISPLAY_DRAW_TEXT: u16 = 311;
 const MSG_DISPLAY_SURFACE_CREATE: u16 = 314;
+const MSG_DISPLAY_MONITORS_CONFIG: u16 = 317;
 const MSG_DISPLAY_INVAL_ALL_PIXMAPS: u16 = 106;
 
 // SPICE_IMAGE_FLAGS_* — `CACHE_ME` asks the client to keep the image under its
@@ -154,6 +155,7 @@ const MSGC_DISPLAY_INIT: u16 = 101;
 /// server advertised `SPICE_DISPLAY_CAP_PREF_COMPRESSION`.
 const MSGC_DISPLAY_PREFERRED_COMPRESSION: u16 = 103;
 /// Display channel capabilities are ordinal bit indexes (`spice/protocol.h`).
+const DISPLAY_CAP_MONITORS_CONFIG: u32 = 1 << 1;
 const DISPLAY_CAP_PREF_COMPRESSION: u32 = 1 << 6;
 
 // Server → client, inputs channel. `KEY_MODIFIERS` is the guest reporting its
@@ -382,10 +384,21 @@ impl Channel {
     body.extend_from_slice(&connection_id.to_le_bytes());
     body.push(channel_type);
     body.push(0); // channel id
+                  // Display channel caps: advertising MONITORS_CONFIG makes the server send
+                  // the head layout, and the guest driver size the primary surface to the
+                  // whole virtual desktop instead of one monitor.
+    let channel_caps: u32 = if channel_type == CHANNEL_DISPLAY {
+      DISPLAY_CAP_MONITORS_CONFIG
+    } else {
+      0
+    };
     body.extend_from_slice(&1u32.to_le_bytes()); // num common caps
-    body.extend_from_slice(&0u32.to_le_bytes()); // num channel caps
+    body.extend_from_slice(&(if channel_caps != 0 { 1u32 } else { 0 }).to_le_bytes());
     body.extend_from_slice(&18u32.to_le_bytes()); // caps offset
     body.extend_from_slice(&(1u32 << 0).to_le_bytes()); // PROTOCOL_AUTH_SELECTION
+    if channel_caps != 0 {
+      body.extend_from_slice(&channel_caps.to_le_bytes());
+    }
 
     let mut pkt = Vec::with_capacity(16 + body.len());
     pkt.extend_from_slice(&MAGIC.to_le_bytes());
@@ -796,6 +809,11 @@ pub struct SpiceClient {
   /// Desktop size as announced by mode / surface create.
   width: u32,
   height: u32,
+  /// Head layout from MONITORS_CONFIG: each head is a viewport into the
+  /// primary surface. Empty until the server sends one.
+  monitors: Vec<ScreenRect>,
+  /// Set when `monitors` changed since the last [`Self::take_monitors`].
+  monitors_dirty: bool,
   /// Negotiated mouse mode (SPICE_MOUSE_MODE_*), shared with the input pump:
   /// it picks the pointer message the server currently honours. Updated from
   /// MAIN_INIT and every MOUSE_MODE message.
@@ -839,6 +857,112 @@ pub(crate) fn parse_playback_volume(payload: &[u8]) -> Option<u16> {
 /// PLAYBACK_MUTE payload: one byte, non-zero = muted.
 pub(crate) fn parse_playback_mute(payload: &[u8]) -> bool {
   payload.first().is_some_and(|b| *b != 0)
+}
+
+/// Parse `SPICE_MSG_DISPLAY_MONITORS_CONFIG` into head rectangles.
+///
+/// Payload: u16 count, u16 max_allowed, then one 28-byte head per monitor
+/// (monitor id, surface id, width, height, x, y, flags). Disabled heads
+/// (zero-sized) are dropped; an empty config keeps the previous layout.
+pub(crate) fn parse_monitors_config(payload: &[u8]) -> Option<Vec<ScreenRect>> {
+  if payload.len() < 4 {
+    return None;
+  }
+  let count = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+  if count == 0 {
+    return None;
+  }
+  // The canvas offers at most 16 screens, and a hostile count must not turn
+  // into a huge allocation (spice-gtk caps at 256).
+  let count = count.min(16);
+  if payload.len() < 4 + count * 28 {
+    return None;
+  }
+  let word = |at: usize| {
+    u32::from_le_bytes([
+      payload[at],
+      payload[at + 1],
+      payload[at + 2],
+      payload[at + 3],
+    ])
+  };
+  let mut out = Vec::with_capacity(count);
+  for i in 0..count {
+    let at = 4 + i * 28;
+    let width = word(at + 8);
+    let height = word(at + 12);
+    if width == 0 || height == 0 {
+      continue;
+    }
+    out.push(ScreenRect {
+      x: word(at + 16),
+      y: word(at + 20),
+      width,
+      height,
+    });
+  }
+  if out.is_empty() {
+    return None;
+  }
+  Some(out)
+}
+
+#[cfg(test)]
+mod monitor_tests {
+  use super::{parse_monitors_config, ScreenRect};
+
+  fn push_head(v: &mut Vec<u8>, id: u32, surface: u32, w: u32, h: u32, x: u32, y: u32) {
+    for n in [id, surface, w, h, x, y, 1] {
+      v.extend_from_slice(&n.to_le_bytes());
+    }
+  }
+
+  #[test]
+  fn monitors_config_yields_visible_heads() {
+    let mut p = Vec::new();
+    p.extend_from_slice(&2u16.to_le_bytes()); // count
+    p.extend_from_slice(&2u16.to_le_bytes()); // max_allowed
+    push_head(&mut p, 0, 0, 1920, 1080, 0, 0);
+    push_head(&mut p, 1, 0, 1280, 1024, 1920, 0);
+    assert_eq!(
+      parse_monitors_config(&p),
+      Some(vec![
+        ScreenRect {
+          x: 0,
+          y: 0,
+          width: 1920,
+          height: 1080,
+        },
+        ScreenRect {
+          x: 1920,
+          y: 0,
+          width: 1280,
+          height: 1024,
+        },
+      ])
+    );
+  }
+
+  #[test]
+  fn disabled_heads_are_skipped() {
+    let mut p = Vec::new();
+    p.extend_from_slice(&2u16.to_le_bytes());
+    p.extend_from_slice(&2u16.to_le_bytes());
+    push_head(&mut p, 0, 0, 0, 0, 0, 0);
+    push_head(&mut p, 1, 0, 800, 600, 0, 0);
+    assert_eq!(
+      parse_monitors_config(&p),
+      Some(vec![ScreenRect {
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+      }])
+    );
+    // An empty or truncated config must not clear the layout.
+    assert_eq!(parse_monitors_config(&[]), None);
+    assert_eq!(parse_monitors_config(&[1, 0, 1, 0, 0, 0]), None);
+  }
 }
 
 /// Map the connection editor's image-quality choice onto the wire
@@ -976,6 +1100,8 @@ impl SpiceClient {
       last_skip: None,
       width: 0,
       height: 0,
+      monitors: Vec::new(),
+      monitors_dirty: false,
       mouse_mode: Arc::new(AtomicU32::new(current_mouse_mode)),
       last_type: 0,
     })
@@ -1103,6 +1229,16 @@ impl SpiceClient {
   /// Hand the webdav channel (shared folder) to its own task.
   pub(crate) fn take_webdav_channel(&mut self) -> Option<Channel> {
     self.webdav_channel.take()
+  }
+
+  /// The head layout changed since the caller's last check. The session loop
+  /// mirrors it into shared state so the canvas can offer a screen picker.
+  pub fn take_monitors(&mut self) -> Option<Vec<ScreenRect>> {
+    if !self.monitors_dirty {
+      return None;
+    }
+    self.monitors_dirty = false;
+    Some(self.monitors.clone())
   }
 
   /// Ask the server to use `compression` for image updates (`spice.proto`
@@ -1284,6 +1420,13 @@ impl SpiceClient {
         return Ok(None);
       }
       MSG_DISPLAY_SURFACE_DESTROY => return Ok(None),
+      MSG_DISPLAY_MONITORS_CONFIG => {
+        if let Some(screens) = parse_monitors_config(&payload) {
+          self.monitors = screens;
+          self.monitors_dirty = true;
+        }
+        return Ok(None);
+      }
       MSG_DISPLAY_INVAL_ALL_PIXMAPS => {
         self.pixmap_cache.clear();
         self.cache_order.clear();

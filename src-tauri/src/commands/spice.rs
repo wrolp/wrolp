@@ -128,6 +128,10 @@ pub async fn connect_spice(
     rings.remove(&tab_id);
   }
   {
+    let mut screens = state.spice_screens.lock().map_err(|e| e.to_string())?;
+    screens.remove(&tab_id);
+  }
+  {
     let mut sessions = state.spice_sessions.lock().map_err(|e| e.to_string())?;
     if let Some(old) = sessions.get_mut(&tab_id) {
       if let Some(tx) = old.shutdown_tx.take() {
@@ -716,6 +720,21 @@ pub async fn connect_spice(
           if let Some(note) = reader.take_skip_note() {
             spice_diag(&app, tab_id_u32, note);
           }
+          // The head layout can arrive (and change) at any time; the canvas
+          // mirrors it into a screen picker. QXL multi-head keeps one surface,
+          // with each head a viewport into the combined desktop.
+          if let Some(screens) = reader.take_monitors() {
+            spice_diag(
+              &app,
+              tab_id_u32,
+              format!("monitors: {} head(s)", screens.len()),
+            );
+            if let Some(state) = app.try_state::<AppState>() {
+              if let Ok(mut map) = state.spice_screens.lock() {
+                map.insert(tab_id_u32, screens);
+              }
+            }
+          }
         }
         _ = tokio::time::sleep_until(next_tick), if dirty.is_some() => {
           next_tick = tokio::time::Instant::now() + std::time::Duration::from_millis(10);
@@ -769,8 +788,13 @@ pub async fn connect_spice(
       if remove {
         sessions.remove(&tab_id_u32);
         drop(sessions);
-        let mut rings = state.video_frames.lock().unwrap();
-        rings.remove(&tab_id_u32);
+        {
+          let mut rings = state.video_frames.lock().unwrap();
+          rings.remove(&tab_id_u32);
+        }
+        if let Ok(mut screens) = state.spice_screens.lock() {
+          screens.remove(&tab_id_u32);
+        }
       }
     }
   });
@@ -900,10 +924,11 @@ pub async fn spice_paste_text(
 }
 
 /// Fixed-size header of a `poll_spice_frame` response, little-endian
-/// throughout; the frame's pixels and then the pointer shape's pixels follow
-/// it back to back. A binary blob (ArrayBuffer in JS) instead of JSON +base64:
-/// a 1920×1080 frame is 8.3 MB of RGBA, which the serialized form inflated by
-/// a third and copied twice per poll.
+/// throughout; the frame's pixels, the pointer shape's pixels and finally the
+/// head layout (when flagged) follow it back to back. A binary blob
+/// (ArrayBuffer in JS) instead of JSON +base64: a 1920×1080 frame is 8.3 MB of
+/// RGBA, which the serialized form inflated by a third and copied twice per
+/// poll.
 ///
 /// ```text
 ///   0  u32 magic "WSPF"     40  u32 frame_len (bytes)
@@ -934,6 +959,9 @@ const SPICE_FRAME_FLAG_CLIPBOARD_AGENT: u32 = 1 << 3;
 /// A keystroke went out and the guest painted nothing for two seconds. The
 /// canvas says so: "no echo" and "frozen picture" are otherwise the same view.
 const SPICE_FRAME_FLAG_NO_ECHO: u32 = 1 << 4;
+/// The head layout rides along: after the cursor pixels, a u32 count and one
+/// `(x, y, w, h)` u32 quadruple per head.
+const SPICE_FRAME_FLAG_SCREENS: u32 = 1 << 5;
 
 /// The pointer half of a response, copied out of the shared state.
 struct CursorBlob {
@@ -976,7 +1004,7 @@ pub async fn poll_spice_frame(
   let (cursor, clipboard_agent, no_echo) = {
     let sessions = state.spice_sessions.lock().map_err(|e| e.to_string())?;
     let Some(session) = sessions.get(&tab_id) else {
-      return Ok(spice_blob(frame, None, false, false));
+      return Ok(spice_blob(frame, None, false, false, None));
     };
     let agent = session.agent_available.load(Ordering::Relaxed);
     let stalled = session.echo_missing.load(Ordering::Relaxed);
@@ -988,7 +1016,7 @@ pub async fn poll_spice_frame(
       || st.image.is_none()
       || (st.shape_seq == last_shape_seq && st.pos_seq == last_pos_seq)
     {
-      return Ok(spice_blob(frame, None, agent, stalled));
+      return Ok(spice_blob(frame, None, agent, stalled, None));
     }
     let img = st.image.as_ref().unwrap();
     (
@@ -1007,7 +1035,13 @@ pub async fn poll_spice_frame(
       stalled,
     )
   };
-  Ok(spice_blob(frame, cursor, clipboard_agent, no_echo))
+  let screens = state
+    .spice_screens
+    .lock()
+    .ok()
+    .and_then(|map| map.get(&tab_id).cloned())
+    .filter(|list| !list.is_empty());
+  Ok(spice_blob(frame, cursor, clipboard_agent, no_echo, screens))
 }
 
 /// Assemble the header + pixels response.
@@ -1016,11 +1050,13 @@ fn spice_blob(
   cursor: Option<CursorBlob>,
   clipboard_agent: bool,
   no_echo: bool,
+  screens: Option<Vec<crate::vnc_rfb::ScreenRect>>,
 ) -> tauri::ipc::Response {
   let frame_len = frame.as_ref().map_or(0, |f| f.rgba.len());
   let cursor_len = cursor
     .as_ref()
     .map_or(0, |c| c.rgba.as_ref().map_or(0, |r| r.len()));
+  let screens = screens.unwrap_or_default();
 
   let mut head = [0u8; SPICE_FRAME_HEADER];
   let mut flags = 0u32;
@@ -1029,6 +1065,9 @@ fn spice_blob(
   }
   if no_echo {
     flags |= SPICE_FRAME_FLAG_NO_ECHO;
+  }
+  if !screens.is_empty() {
+    flags |= SPICE_FRAME_FLAG_SCREENS;
   }
   let mut seq = 0u64;
   let (mut x, mut y, mut w, mut h, mut frame_w, mut frame_h) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
@@ -1080,7 +1119,8 @@ fn spice_blob(
   head[84..88].copy_from_slice(&hot_y.to_le_bytes());
   head[88..92].copy_from_slice(&(cursor_len as u32).to_le_bytes());
 
-  let mut out = Vec::with_capacity(SPICE_FRAME_HEADER + frame_len + cursor_len);
+  let mut out =
+    Vec::with_capacity(SPICE_FRAME_HEADER + frame_len + cursor_len + 4 + screens.len() * 16);
   out.extend_from_slice(&head);
   if let Some(f) = frame {
     out.extend_from_slice(&f.rgba);
@@ -1088,6 +1128,14 @@ fn spice_blob(
   if let Some(c) = cursor {
     if let Some(pixels) = c.rgba {
       out.extend_from_slice(&pixels);
+    }
+  }
+  if !screens.is_empty() {
+    out.extend_from_slice(&(screens.len() as u32).to_le_bytes());
+    for s in &screens {
+      for n in [s.x, s.y, s.width, s.height] {
+        out.extend_from_slice(&n.to_le_bytes());
+      }
     }
   }
   tauri::ipc::Response::new(out)
@@ -1127,8 +1175,13 @@ pub async fn close_spice(state: tauri::State<'_, AppState>, tab_id: u32) -> Resu
     }
   };
   if removed {
-    let mut rings = state.video_frames.lock().map_err(|e| e.to_string())?;
-    rings.remove(&tab_id);
+    {
+      let mut rings = state.video_frames.lock().map_err(|e| e.to_string())?;
+      rings.remove(&tab_id);
+    }
+    if let Ok(mut screens) = state.spice_screens.lock() {
+      screens.remove(&tab_id);
+    }
   }
   Ok(())
 }

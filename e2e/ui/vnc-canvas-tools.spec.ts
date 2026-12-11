@@ -153,3 +153,36 @@ test('the send-keys menu pushes SPICE chords as scancodes', async ({ page }) => 
     })
     .toEqual(['29:true', '56:true', '339:true', '339:false', '56:false', '29:false'])
 })
+
+test('a multi-monitor SPICE desktop offers a local-only screen picker', async ({ page }) => {
+  const spiceConn: MockConnection = {
+    id: 's2',
+    name: 'Dual',
+    host: '192.168.1.61',
+    port: 5900,
+    username: '',
+    kind: 'spice',
+  }
+  await installTauriMock(page, {
+    connections: [spiceConn],
+    pollVideo: { width: 1000, height: 400 },
+    spiceScreens: [
+      { x: 0, y: 0, width: 600, height: 400 },
+      { x: 600, y: 0, width: 400, height: 300 },
+    ],
+  })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+
+  const picker = page.locator('select[title="Show one screen of a multi-monitor server"]')
+  await expect(picker).toBeVisible()
+  await expect(picker.locator('option')).toHaveCount(3)
+
+  // A SPICE surface already holds every head, so focusing one is a client-side
+  // crop — the VNC-only backend command must not be involved.
+  await picker.selectOption('1')
+  await page.waitForTimeout(150)
+  const cmds = (await invokedCalls(page)).map((c) => c.cmd)
+  expect(cmds).not.toContain('vnc_select_screen')
+})
