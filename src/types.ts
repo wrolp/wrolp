@@ -39,6 +39,15 @@ export interface ConnectionConfig {
   /** Host to reach from inside the tunnel (default "127.0.0.1" — the display
    *  server usually runs on the jump host itself). */
   vncViaRemoteHost?: string
+  /** VNC: open the console read-only — keyboard, pointer and paste actions
+   *  are dropped in the canvas. */
+  vncViewOnly?: boolean
+  /** VNC: requested colour depth (32 = BGRA32, 16 = RGB565 to halve the wire
+   *  bytes on slow links). */
+  vncColorDepth?: number
+  /** VNC: ask the server for Continuous Updates (RFB -313). Opt-in because
+   *  servers that predate the fence message may drop the connection. */
+  vncContinuousUpdates?: boolean
 }
 
 /** SPICE connection parameters sent to `connectSpice`. */
@@ -101,14 +110,20 @@ export interface VncConfig {
   name: string
   host: string
   port: number
-  authType: 'none' | 'vnc' | 'vencrypt'
+  authType: 'none' | 'vnc' | 'vencrypt' | 'ra2'
   password?: string
+  /** RA2 user/password sub-type and the macOS ARD handshake need an account. */
+  username?: string
   group?: string
   workspaceId?: string
   /** Saved SSH connection id whose tunnel carries the RFB traffic. */
   viaConnectionId?: string
   /** Endpoint as seen from the tunnel's SSH connection (default 127.0.0.1). */
   viaRemoteHost?: string
+  /** Requested pixel depth: 16 = RGB565 (half the wire bytes), 32 = BGRA32. */
+  colorDepth?: 16 | 32
+  /** Ask the server for Continuous Updates (RFB -313). */
+  continuousUpdates?: boolean
 }
 
 /** One decoded frame the VncCanvas consumes from `pollVideo`. */
@@ -124,6 +139,30 @@ export interface VncFrame {
   frameWidth: number
   frameHeight: number
   /** Base64-encoded RGBA8 pixels (length = width * height * 4 raw bytes). */
+  pixelsBase64: string
+  /** Present only when the server cursor shape changed since the caller's
+   *  last seen sequence. Width/height 0 means "hide the cursor". */
+  cursor?: VncCursorFrame
+  /** Xinerama screen layout when the server advertises one. */
+  screens?: VncScreenRect[]
+}
+
+/** One screen from the Xinerama pseudo-encoding, in framebuffer coordinates. */
+export interface VncScreenRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+/** One VNC cursor shape from the Cursor pseudo-encoding (RFB -239). */
+export interface VncCursorFrame {
+  seq: number
+  hotX: number
+  hotY: number
+  width: number
+  height: number
+  /** Base64-encoded RGBA8 pixels (empty for a 0×0 shape). */
   pixelsBase64: string
 }
 

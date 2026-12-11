@@ -1,0 +1,123 @@
+import { test, expect } from './helpers/fixtures'
+import { installTauriMock, invokedCalls, type MockConnection } from './helpers/tauriMock'
+
+// The VNC canvas overlay tools: the send-keys menu (chords the host OS would
+// swallow, so they cannot arrive through the canvas keydown path) and the zoom
+// control (fit / actual size / stepped zoom).
+
+const VNC_CONN: MockConnection = {
+  id: 'v1',
+  name: 'Lab BMC',
+  host: '192.168.1.50',
+  port: 5900,
+  username: '',
+  kind: 'vnc',
+}
+
+test('the send-keys menu pushes a chord through vnc_send_key', async ({ page }) => {
+  await installTauriMock(page, {
+    connections: [VNC_CONN],
+    pollVideo: { width: 400, height: 300 },
+  })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+
+  const button = page.locator('.vnc-keys-btn')
+  await expect(button).toBeVisible()
+  await button.click()
+  await page.locator('button', { hasText: 'Ctrl+Alt+Del' }).click()
+
+  // Ctrl, Alt, Del down in order; released in reverse order a beat later.
+  // Keysyms: Control_L 0xffe3, Alt_L 0xffe9, Delete 0xffff.
+  await expect
+    .poll(async () =>
+      (await invokedCalls(page))
+        .filter((c) => c.cmd === 'vnc_send_key')
+        .slice(0, 6)
+        .map((c) => `${c.args.keysym}:${c.args.down}`),
+    )
+    .toEqual([
+      '65507:true',
+      '65513:true',
+      '65535:true',
+      '65535:false',
+      '65513:false',
+      '65507:false',
+    ])
+})
+
+test('the zoom control switches between fit, actual size and stepped zoom', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 })
+  await installTauriMock(page, {
+    connections: [VNC_CONN],
+    pollVideo: { width: 400, height: 300 },
+  })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+
+  const canvas = page.locator('.vnc-canvas')
+  await expect.poll(async () => canvas.evaluate((cv) => [cv.width, cv.height])).toEqual([400, 300])
+
+  // Fit upscales the 400×300 framebuffer inside the much larger pane.
+  const width = async () => (await canvas.boundingBox())?.width ?? 0
+  await expect.poll(width).toBeGreaterThan(400)
+
+  // The percentage chip is the actual-size button.
+  await page.locator('button[title="Actual size (100%)"]').click()
+  await expect.poll(width).toBe(400)
+
+  // Zoom-in steps by 25%.
+  await page.locator('button[title="Zoom in"]').click()
+  await expect.poll(width).toBe(500)
+
+  // And fit restores the proportional size.
+  await page.locator('button[title="Fit to window"]').click()
+  await expect.poll(width).toBeGreaterThan(400)
+})
+
+test('a read-only VNC console sends no input and shows the badge', async ({ page }) => {
+  await installTauriMock(page, {
+    connections: [{ ...VNC_CONN, vncViewOnly: true }],
+    pollVideo: { width: 400, height: 300 },
+  })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+  await expect(page.locator('.vnc-canvas')).toBeVisible()
+  await expect(page.getByText('Read-only')).toBeVisible()
+
+  // Click into the picture and type: neither may reach the backend.
+  await page.locator('.vnc-canvas').click({ position: { x: 40, y: 40 } })
+  await page.keyboard.press('a')
+  await page.waitForTimeout(150)
+  const cmds = (await invokedCalls(page)).map((c) => c.cmd)
+  expect(cmds).not.toContain('vnc_send_key')
+  expect(cmds).not.toContain('vnc_send_pointer')
+})
+
+test('a multi-monitor server offers a screen picker that focuses one screen', async ({ page }) => {
+  await installTauriMock(page, {
+    connections: [VNC_CONN],
+    pollVideo: { width: 400, height: 300 },
+    vncScreens: [
+      { x: 0, y: 0, width: 400, height: 300 },
+      { x: 400, y: 0, width: 640, height: 480 },
+    ],
+  })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+
+  const picker = page.locator('select[title="Show one screen of a multi-monitor server"]')
+  await expect(picker).toBeVisible()
+  await expect(picker.locator('option')).toHaveCount(3)
+  await picker.selectOption('1')
+  await expect
+    .poll(
+      async () =>
+        (await invokedCalls(page)).filter((c) => c.cmd === 'vnc_select_screen').pop()?.args,
+    )
+    .toMatchObject({ index: 1 })
+})

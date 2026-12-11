@@ -32,6 +32,8 @@ export interface MockConnection {
   baudRate?: number
   /** Saved tunnel definitions rendered as tree children (`.conn-tunnel`). */
   tunnels?: TunnelConfig[]
+  /** VNC: read-only console. */
+  vncViewOnly?: boolean
 }
 
 export interface TauriMockOptions {
@@ -55,6 +57,8 @@ export interface TauriMockOptions {
    * partial-update path.
    */
   pollVideo?: { width: number; height: number }
+  /** Xinerama screens returned with every `poll_video` response. */
+  vncScreens?: Array<{ x: number; y: number; width: number; height: number }>
   /**
    * Partial updates returned after the first full frame: each is a flat
    * coloured rectangle, painted by the canvas at its own offset. Drained in
@@ -677,6 +681,7 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
                 for (const b of u.rgba) bin += String.fromCharCode(b)
                 return btoa(bin)
               })(),
+              ...(opts.vncScreens ? { screens: opts.vncScreens } : {}),
             }
           }
           // Frame and pointer in one binary response (see commands/spice.rs).

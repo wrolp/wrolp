@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
+import type { CSSProperties } from 'react'
 import { base64 } from 'rfc4648'
 import {
   closeSpice,
@@ -11,12 +12,25 @@ import {
   spiceDiagLines,
   spiceInput,
   spicePasteText,
+  vncSelectScreen,
   vncSendKey,
   vncSendPointer,
 } from '../commands'
 import { useI18n } from '../i18n'
 import { codeToScancode } from '../lib/spiceScancodes'
-import type { ConnectionConfig, SpiceInputEvent, VncFrame } from '../types'
+import type { ConnectionConfig, SpiceInputEvent, VncFrame, VncScreenRect } from '../types'
+
+/** Chords the host OS would swallow before they ever reach the canvas
+ *  (Ctrl+Alt+Del, Alt+Tab, Alt+F4...). Keysyms follow X11/RFB conventions. */
+const VNC_SPECIAL_KEYS = [
+  { labelKey: 'vncKeyCtrlAltDel', keysyms: [0xffe3, 0xffe9, 0xffff] },
+  { labelKey: 'vncKeyAltTab', keysyms: [0xffe9, 0xff09] },
+  { labelKey: 'vncKeyAltEsc', keysyms: [0xffe9, 0xff1b] },
+  { labelKey: 'vncKeyCtrlShiftEsc', keysyms: [0xffe3, 0xffe1, 0xff1b] },
+  { labelKey: 'vncKeyAltF4', keysyms: [0xffe9, 0xffc1] },
+  { labelKey: 'vncKeySuper', keysyms: [0xffeb] },
+  { labelKey: 'vncKeyPrintScreen', keysyms: [0xff61] },
+] as const
 
 interface Props {
   tabId: number
@@ -216,6 +230,14 @@ export function VncCanvas({
   // Current frame metadata — set once from the first decoded frame so we know
   // how to map CSS coordinates back to the server's native pixel space.
   const [frameMeta, setFrameMeta] = useState<{ w: number; h: number } | null>(null)
+  // Read-only console (saved on the connection): no keyboard, pointer or
+  // paste input leaves the canvas.
+  const viewOnly = config?.vncViewOnly === true
+  // Xinerama screens reported by the server (empty for single-screen ones)
+  // and the one currently focused (null = whole desktop).
+  const [screens, setScreens] = useState<VncScreenRect[]>([])
+  const [screenIndex, setScreenIndex] = useState<number | null>(null)
+  const screensKeyRef = useRef('')
   // Keep the last known aspect ratio during an in-place reconnect. The old
   // bitmap remains visible under the connecting hint and must not be stretched
   // across the whole pane while `frameMeta` is temporarily cleared.
@@ -241,14 +263,46 @@ export function VncCanvas({
   }, [])
 
   const layoutFrame = frameMeta ?? lastFrameMetaRef.current
-  const scale =
-    layoutFrame && containerSize.width > 0 && containerSize.height > 0
-      ? Math.min(containerSize.width / layoutFrame.w, containerSize.height / layoutFrame.h)
+  // Focused Xinerama screen (null = whole desktop); the stage shows only that
+  // region while the canvas still holds the full framebuffer, offset so the
+  // screen lines up with the viewport.
+  const selectedScreen = screenIndex !== null && screens[screenIndex] ? screens[screenIndex] : null
+  const viewportW = selectedScreen ? selectedScreen.width : (layoutFrame?.w ?? 0)
+  const viewportH = selectedScreen ? selectedScreen.height : (layoutFrame?.h ?? 0)
+  const fitScale =
+    layoutFrame &&
+    viewportW > 0 &&
+    viewportH > 0 &&
+    containerSize.width > 0 &&
+    containerSize.height > 0
+      ? Math.min(containerSize.width / viewportW, containerSize.height / viewportH)
       : null
-  const displaySize =
+  // Manual zoom: `fit` follows the pane, `custom` is an explicit factor
+  // (1 = one CSS pixel per framebuffer pixel). Only the CSS box changes; the
+  // bitmap stays at the server's native resolution.
+  const [zoomMode, setZoomMode] = useState<'fit' | 'custom'>('fit')
+  const [zoom, setZoom] = useState(1)
+  const scale = zoomMode === 'custom' ? zoom : fitScale
+  const stageSize =
     layoutFrame && scale !== null
-      ? { width: layoutFrame.w * scale, height: layoutFrame.h * scale }
-      : { width: '100%', height: '100%' }
+      ? { width: viewportW * scale, height: viewportH * scale }
+      : { width: '100%' as const, height: '100%' as const }
+  const canvasBox =
+    layoutFrame && scale !== null
+      ? {
+          left: -(selectedScreen?.x ?? 0) * scale,
+          top: -(selectedScreen?.y ?? 0) * scale,
+          width: layoutFrame.w * scale,
+          height: layoutFrame.h * scale,
+        }
+      : null
+  const displayW = typeof stageSize.width === 'number' ? stageSize.width : 0
+  const displayH = typeof stageSize.height === 'number' ? stageSize.height : 0
+  // A custom zoom larger than the pane turns the middle layer into a scroller
+  // anchored at the top-left; everything else stays centred.
+  const overflows = displayW > containerSize.width + 0.5 || displayH > containerSize.height + 0.5
+  const effectiveScale = zoomMode === 'custom' ? zoom : fitScale
+  const clampZoom = (z: number) => Math.min(8, Math.max(0.1, z))
 
   const lastSeqRef = useRef(0)
   // The canvas size currently installed. A ref, not local state of the render
@@ -264,10 +318,12 @@ export function VncCanvas({
   // only. While a remote pointer is drawn the local arrow is hidden — two
   // cursors on screen at once is the obvious symptom of forgetting that.
   const cursorCanvasRef = useRef<HTMLCanvasElement>(null)
-  const cursorShapeRef = useRef<{ data: ImageData } | null>(null)
+  const cursorShapeRef = useRef<{ data: ImageData; hotX: number; hotY: number } | null>(null)
   const cursorPosRef = useRef<{ x: number; y: number; hotX: number; hotY: number } | null>(null)
   const cursorShapeSeqRef = useRef(0)
   const cursorPosSeqRef = useRef(0)
+  // Sequence of the last VNC cursor shape applied (Cursor pseudo-encoding).
+  const vncCursorSeqRef = useRef(0)
   // Last local mouse position in framebuffer coordinates, and whether the
   // overlay needs a repaint. The pointer is drawn from these so it follows the
   // mouse within a frame instead of waiting for the guest to report back.
@@ -288,6 +344,8 @@ export function VncCanvas({
   // picture is frozen" are visually identical.
   const [noEcho, setNoEcho] = useState(false)
   const noEchoRef = useRef(false)
+  // VNC only: menu of chords the host OS would swallow (see VNC_SPECIAL_KEYS).
+  const [keysMenuOpen, setKeysMenuOpen] = useState(false)
 
   // While the backend reports "keys are not being echoed", pull the tab's
   // diagnostics so the canvas names the reason itself. A frozen picture is the
@@ -334,6 +392,7 @@ export function VncCanvas({
     cursorPosRef.current = null
     cursorShapeSeqRef.current = 0
     cursorPosSeqRef.current = 0
+    vncCursorSeqRef.current = 0
     remotePointerRef.current = false
     setRemotePointer(false)
     localPosRef.current = null
@@ -342,6 +401,9 @@ export function VncCanvas({
     setNoEcho(false)
     setDiagLines([])
     lastSeqRef.current = 0
+    screensKeyRef.current = ''
+    setScreens([])
+    setScreenIndex(null)
 
     const connect =
       kind === 'spice'
@@ -365,12 +427,16 @@ export function VncCanvas({
               name: cfg.name,
               host: cfg.host,
               port: cfg.port || 5900,
-              authType: (cfg.vncAuthType as 'none' | 'vnc' | 'vencrypt' | undefined) ?? 'vnc',
+              authType:
+                (cfg.vncAuthType as 'none' | 'vnc' | 'vencrypt' | 'ra2' | undefined) ?? 'vnc',
               password: cfg.password,
+              username: cfg.username || undefined,
               group: cfg.group,
               workspaceId: cfg.workspaceId,
               viaConnectionId: cfg.vncViaConnectionId,
               viaRemoteHost: cfg.vncViaRemoteHost,
+              colorDepth: cfg.vncColorDepth === 16 ? 16 : 32,
+              continuousUpdates: cfg.vncContinuousUpdates === true,
             },
             tabId,
           )
@@ -491,7 +557,7 @@ export function VncCanvas({
       const guest = cursorPosRef.current
       const pos = localPosRef.current ?? guest
       if (shape && pos) {
-        ctx.putImageData(shape.data, pos.x - (guest?.hotX ?? 0), pos.y - (guest?.hotY ?? 0))
+        ctx.putImageData(shape.data, pos.x - shape.hotX, pos.y - shape.hotY)
       }
     }
 
@@ -599,7 +665,11 @@ export function VncCanvas({
           SPICE_HEADER + frameLen + cursorLen <= buf.byteLength
         ) {
           const shape = new Uint8ClampedArray(buf, SPICE_HEADER + frameLen, cursorLen)
-          cursorShapeRef.current = { data: new ImageData(shape, cw, ch) }
+          cursorShapeRef.current = {
+            data: new ImageData(shape, cw, ch),
+            hotX: view.getInt32(80, true),
+            hotY: view.getInt32(84, true),
+          }
           cursorShapeSeqRef.current = Number(view.getBigUint64(48, true))
         }
       }
@@ -610,8 +680,42 @@ export function VncCanvas({
       }
     }
 
-    /** Paint one VNC frame (whole surface, base64 RGBA). */
+    /** Paint one VNC frame (whole surface, base64 RGBA) and its cursor shape. */
     const paintVncFrame = (frame: VncFrame) => {
+      if (frame.cursor) {
+        vncCursorSeqRef.current = frame.cursor.seq
+        const { width: cw, height: ch, hotX, hotY, pixelsBase64 } = frame.cursor
+        if (cw > 0 && ch > 0) {
+          const raw = base64.parse(pixelsBase64)
+          if (raw.length === cw * ch * 4) {
+            cursorShapeRef.current = {
+              data: new ImageData(new Uint8ClampedArray(raw), cw, ch),
+              hotX,
+              hotY,
+            }
+            if (!remotePointerRef.current) {
+              remotePointerRef.current = true
+              setRemotePointer(true)
+            }
+          }
+        } else {
+          // 0×0 pseudo-rect: the server hid its cursor.
+          cursorShapeRef.current = null
+          if (remotePointerRef.current) {
+            remotePointerRef.current = false
+            setRemotePointer(false)
+          }
+        }
+        overlayDirtyRef.current = true
+      }
+      if (frame.screens) {
+        const key = JSON.stringify(frame.screens)
+        if (key !== screensKeyRef.current) {
+          screensKeyRef.current = key
+          setScreens(frame.screens)
+          setScreenIndex((idx) => (idx !== null && idx < frame.screens!.length ? idx : null))
+        }
+      }
       if (frame.seq === lastSeqRef.current) return
       const raw = base64.parse(frame.pixelsBase64)
       if (frame.width <= 0 || frame.height <= 0) return
@@ -633,8 +737,10 @@ export function VncCanvas({
     async function loop() {
       if (stopped) return
       // The pointer is drawn from the local mouse position, so it is repainted
-      // before (and independently of) the frame round trip below.
-      if (kind === 'spice' && overlayDirtyRef.current) {
+      // before (and independently of) the frame round trip below. Both
+      // protocols end up here: SPICE ships the shape with the frame, VNC via
+      // the Cursor pseudo-encoding.
+      if (overlayDirtyRef.current) {
         overlayDirtyRef.current = false
         drawCursor()
       }
@@ -649,7 +755,7 @@ export function VncCanvas({
           )
           if (buf && !stopped) paintSpiceBlob(buf)
         } else {
-          const frame = await pollVideo(tabId, lastSeqRef.current)
+          const frame = await pollVideo(tabId, lastSeqRef.current, vncCursorSeqRef.current)
           if (frame && !stopped) paintVncFrame(frame)
         }
       } catch {
@@ -762,6 +868,22 @@ export function VncCanvas({
     [kind, keyToKeysym],
   )
 
+  // Send one chord through the normal key path, held long enough for the guest
+  // to register it (a same-instant press/release burst is dropped by some
+  // remote OSes). Only reachable for VNC — the menu is VNC-only.
+  const sendSpecialKeys = useCallback(
+    (keysyms: readonly number[]) => {
+      setKeysMenuOpen(false)
+      canvasRef.current?.focus()
+      if (kind !== 'vnc' || keysyms.length === 0) return
+      for (const ks of keysyms) void vncSendKey(tabId, ks, true)
+      window.setTimeout(() => {
+        for (const ks of [...keysyms].reverse()) void vncSendKey(tabId, ks, false)
+      }, 60)
+    },
+    [kind, tabId],
+  )
+
   // Host clipboard into a SPICE tab: push the text to the guest. The backend
   // decides the path — VDagent clipboard when the guest has the agent, simulated
   // typing otherwise. Used by both the shortcut and the canvas button.
@@ -787,6 +909,7 @@ export function VncCanvas({
   }, [kind, tabId])
 
   useEffect(() => {
+    if (viewOnly) return
     const cv = canvasRef.current
     if (!cv) return
 
@@ -865,7 +988,7 @@ export function VncCanvas({
       cv.removeEventListener('keydown', down)
       cv.removeEventListener('keyup', up)
     }
-  }, [tabId, kind, eventToKeyCode, sendInput, pasteHostClipboard])
+  }, [tabId, kind, eventToKeyCode, sendInput, pasteHostClipboard, viewOnly])
 
   // --- pointer handlers ---
 
@@ -894,6 +1017,7 @@ export function VncCanvas({
   }, [])
 
   useEffect(() => {
+    if (viewOnly) return
     const cv = canvasRef.current
     if (!cv) return
     // VNC sends a button-mask bitfield with every pointer packet; SPICE sends
@@ -982,7 +1106,17 @@ export function VncCanvas({
       window.removeEventListener('mouseup', up)
       cv.removeEventListener('wheel', wheel)
     }
-  }, [tabId, kind, canvasCoords, buttonMask, sendInput])
+  }, [tabId, kind, canvasCoords, buttonMask, sendInput, viewOnly])
+
+  const zoomButtonStyle: CSSProperties = {
+    background: 'transparent',
+    border: 'none',
+    color: '#ddd',
+    cursor: 'pointer',
+    fontSize: 11,
+    lineHeight: '16px',
+    padding: '0 4px',
+  }
 
   return (
     <div
@@ -994,43 +1128,66 @@ export function VncCanvas({
         height: '100%',
         background: '#111',
         overflow: 'hidden',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
       }}
     >
-      <canvas
-        ref={canvasRef}
-        className="vnc-canvas"
-        tabIndex={0}
+      {/* Scroller → stage → canvases. The stage is the framed CSS box; the
+          cursor overlay sits inside it so it follows a zoomed, scrollable
+          picture. Overlay controls live on the outer container so they stay
+          pinned to the pane corner. */}
+      <div
         style={{
-          display: 'block',
-          flex: 'none',
-          width: displaySize.width,
-          height: displaySize.height,
-          imageRendering: 'pixelated',
-          outline: 'none',
-          cursor: kind === 'spice' && remotePointer ? 'none' : 'default',
+          position: 'absolute',
+          inset: 0,
+          overflow: overflows ? 'auto' : 'hidden',
+          display: 'flex',
+          alignItems: overflows ? 'flex-start' : 'center',
+          justifyContent: overflows ? 'flex-start' : 'center',
         }}
-      />
-      {kind === 'spice' && (
-        // The pointer layer covers exactly the main canvas's fitted CSS box;
-        // the surrounding letterbox bars remain ordinary application space.
-        <canvas
-          ref={cursorCanvasRef}
-          className="vnc-cursor"
+      >
+        <div
           style={{
-            position: 'absolute',
-            left: '50%',
-            top: '50%',
-            transform: 'translate(-50%, -50%)',
-            width: displaySize.width,
-            height: displaySize.height,
-            imageRendering: 'pixelated',
-            pointerEvents: 'none',
+            position: 'relative',
+            flex: 'none',
+            width: stageSize.width,
+            height: stageSize.height,
+            overflow: 'hidden',
           }}
-        />
-      )}
+        >
+          <canvas
+            ref={canvasRef}
+            className="vnc-canvas"
+            tabIndex={viewOnly ? -1 : 0}
+            style={{
+              display: 'block',
+              position: canvasBox ? 'absolute' : 'static',
+              left: canvasBox?.left,
+              top: canvasBox?.top,
+              width: canvasBox?.width ?? '100%',
+              height: canvasBox?.height ?? '100%',
+              imageRendering: 'pixelated',
+              outline: 'none',
+              cursor: remotePointer ? 'none' : 'default',
+            }}
+          />
+          {/* The pointer layer covers exactly the main canvas's CSS box; the
+              surrounding letterbox bars remain ordinary application space.
+              Drawn for both protocols — SPICE ships the shape on its cursor
+              channel, VNC via the Cursor pseudo-encoding. */}
+          <canvas
+            ref={cursorCanvasRef}
+            className="vnc-cursor"
+            style={{
+              position: 'absolute',
+              left: canvasBox?.left ?? 0,
+              top: canvasBox?.top ?? 0,
+              width: canvasBox?.width ?? '100%',
+              height: canvasBox?.height ?? '100%',
+              imageRendering: 'pixelated',
+              pointerEvents: 'none',
+            }}
+          />
+        </div>
+      </div>
       {kind === 'spice' && noEcho && (
         // The backend measured "key sent, nothing painted for 2 s". Saying it
         // turns an indistinguishable pair ("keys ignored" / "picture frozen")
@@ -1054,7 +1211,213 @@ export function VncCanvas({
           {t('spiceNoEcho')}
         </div>
       )}
-      {kind === 'spice' && frameMeta && clipboardAgent === false && (
+      {screens.length > 1 && (
+        // Focused Xinerama screen; the backend repaints that region and the
+        // stage crops the canvas to it.
+        <select
+          value={screenIndex === null ? '' : String(screenIndex)}
+          onChange={(e) => {
+            const idx = e.target.value === '' ? null : Number(e.target.value)
+            setScreenIndex(idx)
+            void vncSelectScreen(tabId, idx)
+          }}
+          title={t('vncScreensHint')}
+          style={{
+            position: 'absolute',
+            left: 8,
+            top: 8,
+            zIndex: 1,
+            padding: '2px 6px',
+            fontSize: 12,
+            color: '#ddd',
+            background: 'rgba(32,32,32,0.78)',
+            border: '1px solid rgba(255,255,255,0.18)',
+            borderRadius: 4,
+          }}
+        >
+          <option value="">{t('vncAllScreens')}</option>
+          {screens.map((s, i) => (
+            <option key={i} value={i}>
+              {t('vncScreenN', { n: i + 1, w: s.width, h: s.height })}
+            </option>
+          ))}
+        </select>
+      )}
+      {viewOnly && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 8,
+            right: 8,
+            zIndex: 1,
+            padding: '2px 8px',
+            fontSize: 11,
+            color: '#ddd',
+            background: 'rgba(32,32,32,0.78)',
+            border: '1px solid rgba(255,255,255,0.18)',
+            borderRadius: 4,
+            pointerEvents: 'none',
+          }}
+        >
+          {t('vncViewOnlyBadge')}
+        </div>
+      )}
+      {layoutFrame && (
+        // Zoom control: fit ↔ explicit factor. The percentage doubles as the
+        // "actual size" button; −/+ step around the current effective scale.
+        <div
+          style={{
+            position: 'absolute',
+            right: 8,
+            bottom: 8,
+            zIndex: 1,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 2,
+            padding: '2px 4px',
+            background: 'rgba(32,32,32,0.78)',
+            border: '1px solid rgba(255,255,255,0.18)',
+            borderRadius: 4,
+            fontSize: 11,
+            lineHeight: '16px',
+            color: '#ddd',
+          }}
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          <button
+            type="button"
+            title={t('vncZoomFit')}
+            style={zoomButtonStyle}
+            onClick={() => setZoomMode('fit')}
+          >
+            ⤢
+          </button>
+          <button
+            type="button"
+            title={t('vncZoomOut')}
+            style={zoomButtonStyle}
+            onClick={() => {
+              setZoom(clampZoom((effectiveScale ?? 1) / 1.25))
+              setZoomMode('custom')
+            }}
+          >
+            −
+          </button>
+          <button
+            type="button"
+            title={t('vncZoomActual')}
+            style={{ ...zoomButtonStyle, minWidth: 40, textAlign: 'center' }}
+            onClick={() => {
+              setZoom(1)
+              setZoomMode('custom')
+            }}
+          >
+            {effectiveScale ? Math.round(effectiveScale * 100) : 0}%
+          </button>
+          <button
+            type="button"
+            title={t('vncZoomIn')}
+            style={zoomButtonStyle}
+            onClick={() => {
+              setZoom(clampZoom((effectiveScale ?? 1) * 1.25))
+              setZoomMode('custom')
+            }}
+          >
+            +
+          </button>
+        </div>
+      )}
+      {kind === 'vnc' && !viewOnly && (
+        <>
+          {keysMenuOpen && (
+            // Click-away shield: closes the menu without letting the click
+            // reach the canvas (which would send a remote mouse-down).
+            <div
+              style={{ position: 'absolute', inset: 0, zIndex: 2 }}
+              onMouseDown={(e) => {
+                e.preventDefault()
+                setKeysMenuOpen(false)
+              }}
+            />
+          )}
+          <button
+            type="button"
+            className="vnc-keys-btn"
+            title={t('vncKeysHint')}
+            // Keep the keyboard on the canvas: the click is a side trip.
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => {
+              e.stopPropagation()
+              setKeysMenuOpen((open) => !open)
+            }}
+            style={{
+              position: 'absolute',
+              top: 8,
+              right: 8,
+              zIndex: 3,
+              padding: '3px 10px',
+              fontSize: 12,
+              lineHeight: 1.6,
+              color: '#ddd',
+              background: 'rgba(32,32,32,0.78)',
+              border: '1px solid rgba(255,255,255,0.18)',
+              borderRadius: 4,
+              cursor: 'pointer',
+            }}
+          >
+            ⌨ {t('vncSendKeys')}
+          </button>
+          {keysMenuOpen && (
+            <div
+              style={{
+                position: 'absolute',
+                top: 40,
+                right: 8,
+                zIndex: 3,
+                display: 'flex',
+                flexDirection: 'column',
+                minWidth: 150,
+                padding: 4,
+                background: 'rgba(24,24,24,0.95)',
+                border: '1px solid rgba(255,255,255,0.18)',
+                borderRadius: 6,
+                boxShadow: '0 6px 18px rgba(0,0,0,0.45)',
+              }}
+            >
+              {VNC_SPECIAL_KEYS.map((item) => (
+                <button
+                  key={item.labelKey}
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    sendSpecialKeys(item.keysyms)
+                  }}
+                  style={{
+                    textAlign: 'left',
+                    padding: '5px 10px',
+                    fontSize: 12,
+                    color: '#ddd',
+                    background: 'transparent',
+                    border: 'none',
+                    borderRadius: 4,
+                    cursor: 'pointer',
+                  }}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.background = 'rgba(255,255,255,0.1)'
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.background = 'transparent'
+                  }}
+                >
+                  {t(item.labelKey)}
+                </button>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+      {kind === 'spice' && !viewOnly && frameMeta && clipboardAgent === false && (
         // No guest agent: its own Ctrl+V can only reach the guest's clipboard,
         // so the host clipboard gets an explicit button (the shortcut would
         // otherwise be the only way in, and it is easy to forget).

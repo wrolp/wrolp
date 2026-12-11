@@ -1798,6 +1798,23 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   // `direct-tcpip` channel, so a loopback-only VNC server behind a jump host
   // is reachable without binding a local port. Empty id = direct TCP.
   const [vncViaConnectionId, setVncViaConnectionId] = useState(connection?.vncViaConnectionId || '')
+  // Authentication preference. "auto" keeps the historical order (VNC Auth,
+  // then VeNCrypt, then None); "vencrypt" puts TLS first, which is the only
+  // way to use the X509 sub-types when a server also offers plain VNC Auth.
+  const [vncAuthPref, setVncAuthPref] = useState<'auto' | 'vencrypt' | 'ra2' | 'none'>(
+    connection?.vncAuthType === 'vencrypt' ||
+      connection?.vncAuthType === 'ra2' ||
+      connection?.vncAuthType === 'none'
+      ? connection.vncAuthType
+      : 'auto',
+  )
+  const [vncViewOnly, setVncViewOnly] = useState(connection?.vncViewOnly === true)
+  const [vncColorDepth, setVncColorDepth] = useState<16 | 32>(
+    connection?.vncColorDepth === 16 ? 16 : 32,
+  )
+  const [vncContinuousUpdates, setVncContinuousUpdates] = useState(
+    connection?.vncContinuousUpdates === true,
+  )
   const [vncViaRemoteHost, setVncViaRemoteHost] = useState(
     connection?.vncViaRemoteHost || '127.0.0.1',
   )
@@ -2014,7 +2031,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       // The port field can be cleared while typing; fall back to the kind's
       // default so no connection is ever saved with port 0.
       port: isSerial ? 0 : port || (isDisplay ? 5900 : isBmc ? 623 : isTelnet ? 23 : 22),
-      username: isSerial ? '' : isDisplay ? '' : username.trim() || 'root',
+      username: isSerial ? '' : isVnc ? username.trim() : isSpice ? '' : username.trim() || 'root',
       // Telnet, BMC, VNC and SPICE are password-only (no SSH keys), so key
       // fields are cleared.
       password: isSerial
@@ -2057,6 +2074,10 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       flowControl: isSerial ? flowControl : undefined,
       autoLogin: isTelnet ? autoLogin : undefined,
       vncViaConnectionId: isDisplay ? vncViaConnectionId || undefined : undefined,
+      vncAuthType: isVnc && vncAuthPref !== 'auto' ? vncAuthPref : undefined,
+      vncViewOnly: isVnc && vncViewOnly ? true : undefined,
+      vncColorDepth: isVnc && vncColorDepth === 16 ? 16 : undefined,
+      vncContinuousUpdates: isVnc && vncContinuousUpdates ? true : undefined,
       vncViaRemoteHost:
         isDisplay && vncViaConnectionId ? vncViaRemoteHost.trim() || '127.0.0.1' : undefined,
     }
@@ -2656,6 +2677,97 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
           )}
           {(kind === 'vnc' || kind === 'spice') && (
             <>
+              {kind === 'vnc' && (
+                <div className="form-group">
+                  <label>{t('vncAuthPref')}</label>
+                  <select
+                    className="form-select"
+                    value={vncAuthPref}
+                    onChange={(e) => setVncAuthPref(e.target.value as 'auto' | 'vencrypt' | 'none')}
+                  >
+                    <option value="auto">{t('vncAuthPrefAuto')}</option>
+                    <option value="vencrypt">{t('vncAuthPrefVencrypt')}</option>
+                    <option value="ra2">{t('vncAuthPrefRa2')}</option>
+                    <option value="none">{t('vncAuthPrefNone')}</option>
+                  </select>
+                  <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
+                    {t('vncAuthPrefHelp')}
+                  </div>
+                </div>
+              )}
+              {kind === 'vnc' && (
+                <div className="form-group">
+                  <label>{t('vncUsername')}</label>
+                  <input
+                    className="form-input"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder={t('vncUsernamePlaceholder')}
+                    autoComplete="off"
+                  />
+                  <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
+                    {t('vncUsernameHelp')}
+                  </div>
+                </div>
+              )}
+              {kind === 'vnc' && (
+                <>
+                  <div className="form-group">
+                    <label>{t('vncColorDepth')}</label>
+                    <select
+                      className="form-select"
+                      value={vncColorDepth}
+                      onChange={(e) => setVncColorDepth(Number(e.target.value) === 16 ? 16 : 32)}
+                    >
+                      <option value={32}>{t('vncColorDepth32')}</option>
+                      <option value={16}>{t('vncColorDepth16')}</option>
+                    </select>
+                    <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
+                      {t('vncColorDepthHelp')}
+                    </div>
+                  </div>
+                  <div className="form-group">
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        fontWeight: 'normal',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={vncViewOnly}
+                        onChange={(e) => setVncViewOnly(e.target.checked)}
+                      />
+                      {t('vncViewOnly')}
+                    </label>
+                    <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
+                      {t('vncViewOnlyHelp')}
+                    </div>
+                  </div>
+                  <div className="form-group">
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        fontWeight: 'normal',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={vncContinuousUpdates}
+                        onChange={(e) => setVncContinuousUpdates(e.target.checked)}
+                      />
+                      {t('vncContinuousUpdates')}
+                    </label>
+                    <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
+                      {t('vncContinuousUpdatesHelp')}
+                    </div>
+                  </div>
+                </>
+              )}
               <div className="form-group">
                 <label>{t('vncViaTunnel')}</label>
                 <div

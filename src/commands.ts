@@ -304,6 +304,18 @@ export async function setConsoleClipboardSync(enabled: boolean): Promise<void> {
   await invoke('set_console_clipboard_sync', { enabled })
 }
 
+/**
+ * One direction of the console clipboard switch: `in` gates remote → host
+ * writes, `out` gates host → remote pushes. Both remain under the master
+ * switch above; running sessions read them live.
+ */
+export async function setConsoleClipboardDirection(
+  direction: 'in' | 'out',
+  enabled: boolean,
+): Promise<void> {
+  await invoke('set_console_clipboard_direction', { direction, enabled })
+}
+
 export async function reorderConnections(
   orderedIds: string[],
   groupUpdates?: Record<string, string>,
@@ -503,13 +515,25 @@ export async function vncSendPointer(
 
 /** Poll the newest decoded VNC frame for a tab. Returns null if nothing fresh
  *  since `lastSeenSeq`. */
-export async function pollVideo(tabId: number, lastSeenSeq: number): Promise<VncFrame | null> {
-  return await invoke<VncFrame | null>('poll_video', { tabId, lastSeenSeq })
+export async function pollVideo(
+  tabId: number,
+  lastSeenSeq: number,
+  lastCursorSeq = 0,
+): Promise<VncFrame | null> {
+  return await invoke<VncFrame | null>('poll_video', { tabId, lastSeenSeq, lastCursorSeq })
 }
 
 /** Shutdown a VNC session from the frontend (closes socket + cleans up state). */
 export async function closeVnc(tabId: number): Promise<void> {
   await invoke<void>('close_vnc', { tabId })
+}
+
+/**
+ * Focus one Xinerama screen of a VNC session (`index = null` = whole desktop).
+ * The screen list arrives in `pollVideo`'s `screens` field.
+ */
+export async function vncSelectScreen(tabId: number, index: number | null): Promise<void> {
+  await invoke<void>('vnc_select_screen', { tabId, index })
 }
 
 /** Open a SPICE remote display session (QEMU / libvirt VM console). */
