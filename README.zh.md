@@ -103,7 +103,7 @@
 
 ### 远程控制台（VNC 与 SPICE）
 
-- **VNC（RFB 3.8）**：纯 Rust 实现的 RFB 客户端（`vnc_rfb.rs`），支持 `none` / `vnc` / `vencrypt` 认证。后端解码后推入按标签隔离的 `video_frames` 环形缓冲；前端 `VncCanvas` 以 `requestAnimationFrame` 轮询（最高约 60 Hz），并带上最后渲染的帧序号，让过期帧在网络往返前就被丢弃——即使 UI 跟不上，延迟也始终受控。
+- **VNC（RFB 3.8）**：纯 Rust 实现的 RFB 客户端（`vnc_rfb.rs`），支持 `none` / VNC Auth / VeNCrypt 0.2 认证——VeNCrypt 侧可协商 X509Vnc（TLS + VNC 密码）、X509None（仅 TLS）与旧式明文挑战，接受自签名证书并记录其 SHA-256 指纹；另支持 UltraVNC RA2/RA2ne（RSA 密钥交换；RA2/RA2_256 会话整体走 AES-EAX 加密，RA2ne 仅认证加密）与 macOS 屏幕共享的 Apple ARD Diffie-Hellman 握手。连接编辑器的「认证方式」可优先选择 TLS、RA2 或普通 VNC Auth，并提供用户名输入以配合 RA2 与 macOS 认证。支持 Raw / CopyRect / Tight / Hextile 解码。后端解码后推入按标签隔离的 `video_frames` 环形缓冲，并支持服务端光标形状（Cursor 伪编码）与可调整的桌面尺寸。前端 `VncCanvas` 以 `requestAnimationFrame` 轮询（最高约 60 Hz），并带上最后渲染的帧序号，让过期帧在网络往返前就被丢弃——即使 UI 跟不上，延迟也始终受控。画布还提供发送本机系统会截获的组合键（Ctrl+Alt+Del、Alt+Tab、Alt+F4 等）的菜单，以及缩放控件（适应窗口 / 100% / 步进）。按连接可选：16 位 RGB565 色深（带宽减半）、只读模式（丢弃全部输入）、多显示器（Xinerama）单屏聚焦选择，以及持续推送更新（RFB -313，需主动开启）。
 - **SPICE**：完整的 SPICE 客户端（`spice_client.rs`）—— link/auth 握手（RSA-OAEP ticket）、显示解码（bitmap / LZ / QUIC / JPEG，带 pixmap 缓存）、client mouse mode 输入、cursor 通道与 VDagent port 通道。随附 QEMU QUIC 解码器（`spice_quic.rs`）与 US 扫描码表。
 - **一套画布，两种协议**：`VncCanvas.tsx` 同时承载两者。像素从后端返回的 `ArrayBuffer` 直接上传到 WebGL2 纹理（无 `ImageData` 拷贝、无 2D 画布重传）；画布保持服务器原生分辨率，由 CSS 负责缩放。键盘 / 鼠标被翻译成对应协议的输入事件（RFB keysym / SPICE 扫描码；RFB 指针掩码 / SPICE 绝对坐标）。SPICE 把一帧动画内产生的所有事件合并成一次 `spiceInput` IPC。
 - **双向剪贴板**：VNC 通过 RFB `ClientCutText` 把主机剪贴板推给服务端（会话监视主机剪贴板变化），收到 `ServerCutText` 时写入主机剪贴板。SPICE 主机 → 客机经 VDagent 或模拟键入，客机 → 主机经 `CLIPBOARD_GRAB` / `REQUEST` / `DATA` 写入主机剪贴板；帧头带 `CLIPBOARD_AGENT` 标志，客机没有 agent 时画布只提供粘贴按钮。一个开关（设置 → 安全）可同时关闭两类控制台的自动剪贴板同步，对已打开的会话立即生效，显式粘贴按钮不受影响。
