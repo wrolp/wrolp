@@ -1818,6 +1818,13 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   )
   const [spiceTls, setSpiceTls] = useState(connection?.spiceTls === true)
   const [spiceSharedFolder, setSpiceSharedFolder] = useState(connection?.spiceSharedFolder || '')
+  const [spiceCompression, setSpiceCompression] = useState<'auto' | 'quality' | 'balanced' | 'low'>(
+    connection?.spiceCompression === 'quality' ||
+      connection?.spiceCompression === 'balanced' ||
+      connection?.spiceCompression === 'low'
+      ? connection.spiceCompression
+      : 'auto',
+  )
   const [vncViaRemoteHost, setVncViaRemoteHost] = useState(
     connection?.vncViaRemoteHost || '127.0.0.1',
   )
@@ -2083,6 +2090,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       vncContinuousUpdates: isVnc && vncContinuousUpdates ? true : undefined,
       spiceTls: isSpice && spiceTls ? true : undefined,
       spiceSharedFolder: isSpice && spiceSharedFolder.trim() ? spiceSharedFolder.trim() : undefined,
+      spiceCompression: isSpice && spiceCompression !== 'auto' ? spiceCompression : undefined,
       vncViaRemoteHost:
         isDisplay && vncViaConnectionId ? vncViaRemoteHost.trim() || '127.0.0.1' : undefined,
     }
@@ -2711,6 +2719,26 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                   />
                   <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
                     {t('spiceSharedFolderHelp')}
+                  </div>
+                </div>
+              )}
+              {kind === 'spice' && (
+                <div className="form-group">
+                  <label>{t('spiceCompression')}</label>
+                  <select
+                    className="form-select"
+                    value={spiceCompression}
+                    onChange={(e) =>
+                      setSpiceCompression(e.target.value as 'auto' | 'quality' | 'balanced' | 'low')
+                    }
+                  >
+                    <option value="auto">{t('spiceCompressionAuto')}</option>
+                    <option value="quality">{t('spiceCompressionQuality')}</option>
+                    <option value="balanced">{t('spiceCompressionBalanced')}</option>
+                    <option value="low">{t('spiceCompressionLow')}</option>
+                  </select>
+                  <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
+                    {t('spiceCompressionHelp')}
                   </div>
                 </div>
               )}

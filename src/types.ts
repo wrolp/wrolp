@@ -54,6 +54,9 @@ export interface ConnectionConfig {
   /** SPICE: local directory exposed to the guest as a read-only WebDAV
    *  folder (needs spice-webdavd / the Spice Folder in the guest). */
   spiceSharedFolder?: string
+  /** SPICE: image quality / bandwidth trade-off ("quality" = uncompressed,
+   *  "balanced" = lossless LZ, "low" = lossy QUIC). Absent = server default. */
+  spiceCompression?: string
 }
 
 /** SPICE connection parameters sent to `connectSpice`. */
@@ -74,6 +77,8 @@ export interface SpiceConfig {
   /** Local directory served as a read-only WebDAV folder over the webdav
    *  channel. */
   sharedFolder?: string
+  /** Preferred image compression: "quality" | "balanced" | "low". */
+  compression?: string
 }
 
 /**

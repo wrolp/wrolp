@@ -150,6 +150,11 @@ const MSG_DISPLAY_SURFACE_DESTROY: u16 = 315;
 
 // Client → server, display channel
 const MSGC_DISPLAY_INIT: u16 = 101;
+/// Ask the server to use a specific image compression. Only valid after the
+/// server advertised `SPICE_DISPLAY_CAP_PREF_COMPRESSION`.
+const MSGC_DISPLAY_PREFERRED_COMPRESSION: u16 = 103;
+/// Display channel capabilities are ordinal bit indexes (`spice/protocol.h`).
+const DISPLAY_CAP_PREF_COMPRESSION: u32 = 1 << 6;
 
 // Server → client, inputs channel. `KEY_MODIFIERS` is the guest reporting its
 // *applied* modifier state: the one message that proves inbound key events are
@@ -304,6 +309,37 @@ impl SpiceTransport {
 // Channel plumbing
 // ---------------------------------------------------------------------------
 
+/// The channel caps from a SpiceLinkReply, or empty when the caps section is
+/// malformed (the caller then simply declines cap-gated features).
+fn parse_reply_caps(reply: &[u8]) -> Vec<u32> {
+  const PUBKEY_LEN: usize = 1024 / 8 + 34;
+  let head = 4 + PUBKEY_LEN;
+  if reply.len() < head + 12 {
+    return Vec::new();
+  }
+  let word =
+    |at: usize| u32::from_le_bytes([reply[at], reply[at + 1], reply[at + 2], reply[at + 3]]);
+  let common = word(head) as usize;
+  let channel = word(head + 4) as usize;
+  let total = common.saturating_add(channel);
+  if total == 0 || total > 256 {
+    return Vec::new();
+  }
+  // caps_offset is normally sizeof(SpiceLinkReply); fall back to that layout
+  // if a server reports something the reply cannot satisfy.
+  let reported = word(head + 8) as usize;
+  let default = head + 12;
+  let offset = if reported >= default && reported + total * 4 <= reply.len() {
+    reported
+  } else {
+    default
+  };
+  if offset + total * 4 > reply.len() {
+    return Vec::new();
+  }
+  (common..total).map(|i| word(offset + i * 4)).collect()
+}
+
 pub(crate) struct Channel {
   stream: Box<dyn RfbStream>,
   /// Bytes read from the socket that do not yet form a whole message.
@@ -315,6 +351,9 @@ pub(crate) struct Channel {
   /// what the server counts.
   msg_count: u64,
   last_ack: u64,
+  /// Channel capabilities the server advertised in its link reply (empty when
+  /// the reply's caps section could not be read).
+  server_caps: Vec<u32>,
 }
 
 impl Channel {
@@ -383,11 +422,14 @@ impl Channel {
         "SPICE channel {channel_type}: link refused (error {error}); the server may require TLS"
       ));
     }
-    // SpiceLinkReply: error(4) + pub_key[162] + caps…
+    // SpiceLinkReply: error(4) + pub_key[162] + num_common_caps +
+    // num_channel_caps + caps_offset, then the caps bitmaps (common caps
+    // first, this channel's caps after them).
     const PUBKEY_LEN: usize = 1024 / 8 + 34; // SPICE_TICKET_PUBKEY_BYTES
     if reply.len() < 4 + PUBKEY_LEN {
       return Err("SPICE link reply carries no ticket key".into());
     }
+    let server_caps = parse_reply_caps(&reply);
 
     // AUTH selection: pick SPICE (1).
     stream
@@ -433,7 +475,15 @@ impl Channel {
       ack_window: 0,
       msg_count: 0,
       last_ack: 0,
+      server_caps,
     })
+  }
+
+  fn has_cap(&self, bit: u32) -> bool {
+    self
+      .server_caps
+      .get((bit / 32) as usize)
+      .is_some_and(|word| word & (1 << (bit % 32)) != 0)
   }
 
   pub(crate) async fn write_msg(&mut self, msg_type: u16, payload: &[u8]) -> Result<(), String> {
@@ -791,6 +841,46 @@ pub(crate) fn parse_playback_mute(payload: &[u8]) -> bool {
   payload.first().is_some_and(|b| *b != 0)
 }
 
+/// Map the connection editor's image-quality choice onto the wire
+/// `image_compression` enum. `None` keeps the server's default.
+pub(crate) fn compression_preference(choice: &str) -> Option<u8> {
+  match choice {
+    // Raw bitmaps: no server-side compression, best fidelity, most traffic.
+    "quality" => Some(1),
+    // Lossless LZ: smaller than raw without lossy artifacts.
+    "balanced" => Some(6),
+    // QUIC: lossy but cheap, for slow links.
+    "low" => Some(4),
+    _ => None,
+  }
+}
+
+#[cfg(test)]
+mod compression_tests {
+  use super::{compression_preference, parse_reply_caps};
+
+  #[test]
+  fn quality_choices_map_to_the_wire_enum() {
+    // Values from spice.proto image_compression.
+    assert_eq!(compression_preference("quality"), Some(1)); // OFF
+    assert_eq!(compression_preference("balanced"), Some(6)); // LZ
+    assert_eq!(compression_preference("low"), Some(4)); // QUIC
+    assert_eq!(compression_preference("auto"), None);
+    assert_eq!(compression_preference("garbage"), None);
+  }
+
+  #[test]
+  fn reply_caps_skip_the_common_bitmap() {
+    let mut reply = vec![0u8; 178 + 8];
+    reply[166..170].copy_from_slice(&1u32.to_le_bytes()); // common words
+    reply[170..174].copy_from_slice(&1u32.to_le_bytes()); // channel words
+    reply[174..178].copy_from_slice(&178u32.to_le_bytes()); // caps offset
+    reply[178..182].copy_from_slice(&(1u32 << 0).to_le_bytes()); // AUTH_SELECTION
+    reply[182..186].copy_from_slice(&(1u32 << 6).to_le_bytes()); // PREF_COMPRESSION
+    assert_eq!(parse_reply_caps(&reply), vec![1 << 6]);
+  }
+}
+
 impl SpiceClient {
   pub async fn connect(transport: SpiceTransport, ticket: Option<&str>) -> Result<Self, String> {
     let mut main = Channel::open(&transport, CHANNEL_MAIN, 0, ticket).await?;
@@ -1013,6 +1103,20 @@ impl SpiceClient {
   /// Hand the webdav channel (shared folder) to its own task.
   pub(crate) fn take_webdav_channel(&mut self) -> Option<Channel> {
     self.webdav_channel.take()
+  }
+
+  /// Ask the server to use `compression` for image updates (`spice.proto`
+  /// `image_compression`: OFF = 1, QUIC = 4, LZ = 6). Refused when the server
+  /// did not advertise the capability — an unknown client message is not worth
+  /// risking on an older server.
+  pub async fn set_preferred_compression(&mut self, compression: u8) -> Result<(), String> {
+    if !self.display.has_cap(DISPLAY_CAP_PREF_COMPRESSION) {
+      return Err("server does not support preferred image compression".to_string());
+    }
+    self
+      .display
+      .write_msg(MSGC_DISPLAY_PREFERRED_COMPRESSION, &[compression])
+      .await
   }
 
   /// Keep one image for later `FROM_CACHE` references, within the cache size we
@@ -2512,6 +2616,7 @@ mod channel_tests {
         ack_window: 0,
         msg_count: 0,
         last_ack: 0,
+        server_caps: Vec::new(),
       }
     }
   }

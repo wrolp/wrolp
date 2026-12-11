@@ -272,6 +272,13 @@ const en = {
   spiceSharedFolder: 'Shared folder',
   spiceSharedFolderHelp:
     'Expose a local directory to the guest as a read-only WebDAV folder. The guest needs spice-webdavd (or a file manager with Spice Folder support). Leave empty to share nothing.',
+  spiceCompression: 'Image quality',
+  spiceCompressionHelp:
+    'Trade picture fidelity for bandwidth. “Automatic” lets the server decide; the server ignores the request if it predates the capability.',
+  spiceCompressionAuto: 'Automatic (server default)',
+  spiceCompressionQuality: 'Best quality — no compression',
+  spiceCompressionBalanced: 'Balanced — lossless LZ',
+  spiceCompressionLow: 'Low bandwidth — QUIC (lossy)',
   vncViaNone: 'No tunnel — direct connection',
   vncViaHint:
     'Runs the VNC stream inside this SSH connection’s direct-tcpip channel. Useful when the VNC server only listens on the jump host’s loopback (e.g. TigerVNC -localhost=1).',

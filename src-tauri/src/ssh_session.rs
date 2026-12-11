@@ -123,6 +123,10 @@ pub struct ConnectionConfig {
   /// folder (served over the SPICE webdav channel).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub spice_shared_folder: Option<String>,
+  /// SPICE only: image quality / bandwidth trade-off ("quality", "balanced",
+  /// "low"). Absent keeps the server default.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub spice_compression: Option<String>,
 }
 
 /// A saved SSH local-port-forwarding tunnel definition attached to a
@@ -226,6 +230,9 @@ pub struct PersistedConnection {
   /// SPICE only: shared folder (see `ConnectionConfig`).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub spice_shared_folder: Option<String>,
+  /// SPICE only: image quality preference (see `ConnectionConfig`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub spice_compression: Option<String>,
 }
 
 /// Envelope written to `connections.json`. Version history:
@@ -291,6 +298,7 @@ impl PersistedConnection {
       vnc_continuous_updates: c.vnc_continuous_updates,
       spice_tls: c.spice_tls,
       spice_shared_folder: c.spice_shared_folder.clone(),
+      spice_compression: c.spice_compression.clone(),
     })
   }
 }
@@ -336,6 +344,7 @@ impl ConnectionConfig {
       vnc_continuous_updates: p.vnc_continuous_updates,
       spice_tls: p.spice_tls,
       spice_shared_folder: p.spice_shared_folder.clone(),
+      spice_compression: p.spice_compression.clone(),
     })
   }
 }
@@ -1653,6 +1662,7 @@ mod kind_inference_tests {
       vnc_continuous_updates: None,
       spice_tls: None,
       spice_shared_folder: None,
+      spice_compression: None,
     }
   }
 

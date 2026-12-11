@@ -45,6 +45,10 @@ pub struct SpiceConfig {
   /// the SPICE webdav channel.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub shared_folder: Option<String>,
+  /// Image quality / bandwidth trade-off: "quality" (no compression),
+  /// "balanced" (lossless LZ) or "low" (lossy QUIC). Absent = server default.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub compression: Option<String>,
 }
 
 fn default_spice_port() -> u16 {
@@ -173,7 +177,7 @@ pub async fn connect_spice(
   };
 
   spice_diag(&app, tab_id, format!("connecting {host_identity}"));
-  let client = match SpiceClient::connect(transport, ticket).await {
+  let mut client = match SpiceClient::connect(transport, ticket).await {
     Ok(c) => c,
     Err(e) => {
       spice_diag(&app, tab_id, format!("connect FAILED: {e}"));
@@ -194,6 +198,24 @@ pub async fn connect_spice(
     }
   };
   spice_diag(&app, tab_id, "session ready, awaiting first frame");
+
+  // Image quality: OFF / LZ / QUIC. The server ignores the request unless it
+  // advertised the capability, and an old server may not know the message at
+  // all, so a refusal is only a diagnostic line.
+  if let Some(pref) = cfg
+    .compression
+    .as_deref()
+    .and_then(crate::spice_client::compression_preference)
+  {
+    match client.set_preferred_compression(pref).await {
+      Ok(()) => spice_diag(&app, tab_id, format!("preferred image compression {pref}")),
+      Err(e) => spice_diag(
+        &app,
+        tab_id,
+        format!("compression preference not applied: {e}"),
+      ),
+    }
+  }
 
   let width = client.width().max(1);
   let height = client.height().max(1);

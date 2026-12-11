@@ -270,6 +270,13 @@ const zh: Partial<Record<TranslationKey, string>> = {
   spiceSharedFolder: '共享文件夹',
   spiceSharedFolderHelp:
     '把本机目录以只读 WebDAV 方式共享给客户机；客户机需安装 spice-webdavd（或文件管理器支持 Spice Folder）。留空则不共享。',
+  spiceCompression: '画质 / 带宽',
+  spiceCompressionHelp:
+    '在画面保真度与带宽之间取舍。「自动」交给服务端决定;若服务端不支持该能力,请求会被忽略。',
+  spiceCompressionAuto: '自动（服务端默认）',
+  spiceCompressionQuality: '最高画质 — 不压缩',
+  spiceCompressionBalanced: '均衡 — 无损 LZ',
+  spiceCompressionLow: '低带宽 — QUIC（有损）',
   vncViaNone: '不使用隧道 — 直连',
   vncViaHint:
     'VNC 数据经该 SSH 连接的 direct-tcpip 通道传输。适用于 VNC 服务只监听跳板机回环地址的情况（如 TigerVNC -localhost=1），无需另开本地端口。',

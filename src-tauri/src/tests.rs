@@ -76,6 +76,7 @@ fn conn(id: &str, name: &str) -> ConnectionConfig {
     vnc_continuous_updates: None,
     spice_tls: None,
     spice_shared_folder: None,
+    spice_compression: None,
   }
 }
 
@@ -142,6 +143,7 @@ async fn console_fields_roundtrip_to_disk() {
   c.kind = Some("spice".into());
   c.spice_tls = Some(true);
   c.spice_shared_folder = Some("/srv/share".into());
+  c.spice_compression = Some("low".into());
   commands::save_connection(app.state(), c)
     .await
     .expect("save");
@@ -150,6 +152,7 @@ async fn console_fields_roundtrip_to_disk() {
   assert_eq!(conns.len(), 1);
   assert_eq!(conns[0].spice_tls, Some(true));
   assert_eq!(conns[0].spice_shared_folder.as_deref(), Some("/srv/share"));
+  assert_eq!(conns[0].spice_compression.as_deref(), Some("low"));
 }
 
 #[tokio::test]

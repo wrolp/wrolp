@@ -34,6 +34,8 @@ export interface MockConnection {
   tunnels?: TunnelConfig[]
   /** VNC: read-only console. */
   vncViewOnly?: boolean
+  /** SPICE: preferred image compression, forwarded to `connect_spice`. */
+  spiceCompression?: 'quality' | 'balanced' | 'low'
 }
 
 export interface TauriMockOptions {

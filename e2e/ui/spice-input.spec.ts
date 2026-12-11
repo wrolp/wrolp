@@ -73,6 +73,23 @@ test('a SPICE tab connects and sends scancodes and pointer events', async ({ pag
   )
 })
 
+test('the image-quality choice reaches connect_spice', async ({ page }) => {
+  await installTauriMock(page, {
+    connections: [{ ...SPICE_CONN, spiceCompression: 'low' }],
+  })
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+
+  await expect
+    .poll(async () => (await invokedCommands(page)).filter((c) => c === 'connect_spice').length)
+    .toBe(1)
+  const cfg = (await invokedCalls(page)).find((c) => c.cmd === 'connect_spice')?.args.cfg as Record<
+    string,
+    unknown
+  >
+  expect(cfg.compression).toBe('low')
+})
+
 test('a guest without the agent gets a paste button for the host clipboard', async ({ page }) => {
   // The frame header's CLIPBOARD_AGENT flag is clear (the mock never sets it),
   // so the canvas offers the explicit button instead of relying on a shortcut.
