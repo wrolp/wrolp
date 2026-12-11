@@ -4,13 +4,17 @@
 //! deliberately small subset of the full spec:
 //!
 //! - **Protocol**: RFB 3.8 (falls back gracefully to 3.3).
-//! - **Authentication**: None (1), VNC Auth (2), VeNCrypt 0.2 (with a nested
-//!   VNC Auth). VeNCrypt 0.3 and 1.0 are not implemented — a server that
+//! - **Authentication**: None (1), VNC Auth (2), VeNCrypt 0.2. VeNCrypt
+//!   supports the X509Vnc (TLS + VNC Auth) and X509None (TLS only) sub-types
+//!   plus the legacy plain VNC Auth sub-type; certificate chains are accepted
+//!   as-is (self-signed servers are the norm) and the fingerprint is logged.
+//!   Anonymous TLS sub-types and 0.3/1.0 are not implemented — a server that
 //!   offers *only* those will surface a clear error.
-//! - **Encodings we **implement**: Raw (0), CopyRect (1), Tight (7) with the
-//!   JPEG and Zlib-compressed subtypes. Everything else (Hextile, ZRLE,
-//!   CoRRE, ...) is listed in `SetEncodings` but the server must not send
-//!   it — we surface a descriptive error if it does.
+//! - **Encodings we implement**: Raw (0), CopyRect (1), Hextile (5), Tight
+//!   (7 — basic/fill/palette/JPEG sub-encodings) and the Cursor pseudo-
+//!   encoding (-239). Anything else (ZRLE, CoRRE, ...) is never announced, so
+//!   a compliant server cannot send it; a non-compliant one surfaces a
+//!   descriptive error instead of corrupting the stream.
 //! - **Pixel format**: We fix BGRA32 (32bpp, big-endian 0) up-front and
 //!   rewrite incoming frames into RGBA so the frontend canvas consumes a
 //!   single known layout.
@@ -28,7 +32,7 @@
 //! (`commands::vnc`) own the session lifecycle and push rendered frames into
 //! `AppState.video_frames`.
 
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -42,13 +46,34 @@ pub const PROTOCOL_VERSION: &str = "RFB 003.008\n";
 /// Authentication types the server may offer.
 pub const AUTH_NONE: u8 = 1;
 pub const AUTH_VNC: u8 = 2;
+/// UltraVNC RA2 (RSA-AES, 128-bit session key, whole session encrypted).
+pub const AUTH_RA2: u8 = 5;
+/// UltraVNC RA2ne (RSA-AES authentication only, session stays plain).
+pub const AUTH_RA2NE: u8 = 6;
+/// Apple Remote Desktop / macOS Screen Sharing (Diffie-Hellman + AES-128).
+pub const AUTH_DH: u8 = 30;
 pub const AUTH_VENCRYPT: u8 = 19;
+/// UltraVNC RA2_256 / RA2ne_256 (AES-256 session key).
+pub const AUTH_RA2_256: u8 = 129;
+pub const AUTH_RA2NE_256: u8 = 130;
+
+/// True for the four UltraVNC RA2 variants.
+fn is_ra2(sec_type: u8) -> bool {
+  matches!(
+    sec_type,
+    AUTH_RA2 | AUTH_RA2NE | AUTH_RA2_256 | AUTH_RA2NE_256
+  )
+}
 
 /// Server → client message types we handle.
 pub const MSG_FRAMEBUFFER_UPDATE: u8 = 0;
 pub const MSG_SET_COLOR_MAP_ENTRIES: u8 = 1;
 pub const MSG_BELL: u8 = 2;
 pub const MSG_SERVER_CUT_TEXT: u8 = 3;
+/// Sent when the server stops honouring Continuous Updates.
+pub const MSG_END_OF_CONTINUOUS_UPDATES: u8 = 150;
+/// ServerFence (same wire type as ClientFence, opposite direction).
+pub const MSG_SERVER_FENCE: u8 = 248;
 
 /// Client → server message types.
 pub const C_SET_PIXEL_FORMAT: u8 = 0;
@@ -57,18 +82,35 @@ pub const C_FRAMEBUFFER_UPDATE_REQ: u8 = 3;
 pub const C_KEY_EVENT: u8 = 4;
 pub const C_POINTER_EVENT: u8 = 5;
 pub const C_CLIENT_CUT_TEXT: u8 = 6;
+pub const C_CLIENT_FENCE: u8 = 248;
 
 /// Encoding identifiers.
 pub const ENC_RAW: i32 = 0;
 pub const ENC_COPYRECT: i32 = 1;
+pub const ENC_HEXTILE: i32 = 5;
 pub const ENC_TIGHT: i32 = 7;
 /// Pseudo-encodings we *announce* but don't consume data for.
 pub const ENC_DESKTOP_RESIZE: i32 = -223;
+/// Server sends its pointer shape as a pseudo-rect (hotspot in x/y, pixels
+/// follow in the current pixel format). Never written into the framebuffer.
+pub const ENC_CURSOR: i32 = -239;
+/// Multi-monitor layout: the server sends a pseudo-rect listing its screens.
+pub const ENC_XINERAMA: i32 = -250;
+/// Continuous Updates: once enabled through a ClientFence, the server pushes
+/// framebuffer updates as they happen instead of only answering requests.
+pub const ENC_CONTINUOUS_UPDATES: i32 = -313;
 pub const ENC_LAST_RECT: i32 = -224;
 
 /// VeNCrypt sub-version we support.
 pub const VENCRYPT_MAJOR: u8 = 0;
 pub const VENCRYPT_MINOR: u8 = 2;
+
+/// VeNCrypt 0.2 sub-types we implement. X509None/X509Vnc run inside a TLS
+/// session; VncAuth is the legacy plain challenge (no TLS). The TLS variants
+/// we cannot speak (anonymous 257–259) are deliberately absent.
+pub const VENCRYPT_VNC_AUTH: u32 = 2;
+pub const VENCRYPT_X509_NONE: u32 = 260;
+pub const VENCRYPT_X509_VNC: u32 = 261;
 
 /// Default VNC TCP port.
 pub const DEFAULT_PORT: u16 = 5900;
@@ -79,15 +121,40 @@ pub const DEFAULT_PORT: u16 = 5900;
 /// boundary.
 pub const MAX_CUT_TEXT_BYTES: u32 = 4 * 1024 * 1024;
 
+/// A cursor shape from the Cursor pseudo-encoding.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CursorShape {
+  /// Hotspot inside the shape, in pixels.
+  pub hot_x: u16,
+  pub hot_y: u16,
+  pub width: u32,
+  pub height: u32,
+  /// RGBA8, row-major. Empty for a 0×0 rect (the server hiding the cursor).
+  pub rgba: Vec<u8>,
+}
+
+/// One physical screen from the Xinerama pseudo-encoding, in framebuffer
+/// coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenRect {
+  pub x: u32,
+  pub y: u32,
+  pub width: u32,
+  pub height: u32,
+}
+
 /// Outcome of one [`RfbReader::poll`] call.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PollEvent {
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PollEvent {
   /// A `FramebufferUpdate` was fully decoded into the caller's working frame.
-  Frame,
-  /// Nothing visual arrived (Bell, colour-map entries) — continue polling.
-  Idle,
+  pub frame: bool,
+  /// A cursor shape arrived with (or between) frame updates.
+  pub cursor: Option<CursorShape>,
   /// The server put text on its clipboard (`ServerCutText`).
-  CutText(String),
+  pub cut_text: Option<String>,
+  /// The Xinerama screen layout arrived with a frame update.
+  pub screens: Option<Vec<ScreenRect>>,
 }
 
 /// Wire form of a FramebufferUpdateRequest (shared by the handshake, which
@@ -314,6 +381,379 @@ enum HandshakeStage {
 pub trait RfbStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> RfbStream for T {}
 
+/// Placeholder stream held only while the socket is being wrapped in TLS
+/// (`std::mem::replace` cannot leave a hole).
+struct NullIo;
+
+impl AsyncRead for NullIo {
+  fn poll_read(
+    self: std::pin::Pin<&mut Self>,
+    _cx: &mut std::task::Context<'_>,
+    _buf: &mut tokio::io::ReadBuf<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    std::task::Poll::Ready(Ok(()))
+  }
+}
+
+impl AsyncWrite for NullIo {
+  fn poll_write(
+    self: std::pin::Pin<&mut Self>,
+    _cx: &mut std::task::Context<'_>,
+    buf: &[u8],
+  ) -> std::task::Poll<std::io::Result<usize>> {
+    std::task::Poll::Ready(Ok(buf.len()))
+  }
+  fn poll_flush(
+    self: std::pin::Pin<&mut Self>,
+    _cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    std::task::Poll::Ready(Ok(()))
+  }
+  fn poll_shutdown(
+    self: std::pin::Pin<&mut Self>,
+    _cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    std::task::Poll::Ready(Ok(()))
+  }
+}
+
+/// Accepts any TLS certificate, logging its SHA-256 fingerprint. VNC servers
+/// almost always use self-signed certificates and a saved-connection trust
+/// store does not exist yet; this guards against passive sniffing only.
+#[derive(Debug)]
+struct AcceptAnyCert;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+  fn verify_server_cert(
+    &self,
+    end_entity: &rustls::pki_types::CertificateDer<'_>,
+    _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+    _server_name: &rustls::pki_types::ServerName<'_>,
+    _ocsp_response: &[u8],
+    _now: rustls::pki_types::UnixTime,
+  ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(end_entity.as_ref());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    eprintln!("[vnc] TLS certificate SHA-256 {hex} (chain not validated)");
+    Ok(rustls::client::danger::ServerCertVerified::assertion())
+  }
+
+  fn verify_tls12_signature(
+    &self,
+    message: &[u8],
+    cert: &rustls::pki_types::CertificateDer<'_>,
+    dss: &rustls::DigitallySignedStruct,
+  ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+    rustls::crypto::verify_tls12_signature(
+      message,
+      cert,
+      dss,
+      &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+    )
+  }
+
+  fn verify_tls13_signature(
+    &self,
+    message: &[u8],
+    cert: &rustls::pki_types::CertificateDer<'_>,
+    dss: &rustls::DigitallySignedStruct,
+  ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+    rustls::crypto::verify_tls13_signature(
+      message,
+      cert,
+      dss,
+      &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+    )
+  }
+
+  fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+    rustls::crypto::aws_lc_rs::default_provider()
+      .signature_verification_algorithms
+      .supported_schemes()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AES-EAX framed transport (UltraVNC RA2)
+// ---------------------------------------------------------------------------
+
+/// AES-EAX cipher in either session-key size.
+enum EaxCipher {
+  Aes128(Box<eax::Eax<aes::Aes128>>),
+  Aes256(Box<eax::Eax<aes::Aes256>>),
+}
+
+impl EaxCipher {
+  fn new(key_bits: usize, key: &[u8]) -> Result<Self, String> {
+    use eax::KeyInit;
+    match key_bits {
+      128 => Ok(Self::Aes128(Box::new(
+        eax::Eax::<aes::Aes128>::new_from_slice(&key[..16])
+          .map_err(|e| format!("RA2 EAX key rejected: {e}"))?,
+      ))),
+      256 => Ok(Self::Aes256(Box::new(
+        eax::Eax::<aes::Aes256>::new_from_slice(&key[..32])
+          .map_err(|e| format!("RA2 EAX key rejected: {e}"))?,
+      ))),
+      other => Err(format!("Unsupported RA2 AES key size {other}")),
+    }
+  }
+
+  fn encrypt(&mut self, nonce: &[u8; 16], aad: &[u8], data: &mut [u8]) -> Result<[u8; 16], String> {
+    use eax::AeadInPlace;
+    let nonce = eax::Nonce::clone_from_slice(nonce);
+    let tag = match self {
+      EaxCipher::Aes128(c) => c.encrypt_in_place_detached(&nonce, aad, data),
+      EaxCipher::Aes256(c) => c.encrypt_in_place_detached(&nonce, aad, data),
+    }
+    .map_err(|_| "RA2 EAX encrypt failed".to_string())?;
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&tag);
+    Ok(out)
+  }
+
+  fn decrypt(
+    &mut self,
+    nonce: &[u8; 16],
+    aad: &[u8],
+    data: &mut [u8],
+    tag: &[u8; 16],
+  ) -> Result<(), String> {
+    use eax::AeadInPlace;
+    let nonce = eax::Nonce::clone_from_slice(nonce);
+    let tag = eax::Tag::clone_from_slice(tag);
+    match self {
+      EaxCipher::Aes128(c) => c.decrypt_in_place_detached(&nonce, aad, data, &tag),
+      EaxCipher::Aes256(c) => c.decrypt_in_place_detached(&nonce, aad, data, &tag),
+    }
+    .map_err(|_| "RA2 EAX authentication failed (corrupted message)".to_string())
+  }
+}
+
+/// One EAX frame: `u16 length || ciphertext || 16-byte tag`. The length header
+/// is the AAD; the nonce is a 16-byte little-endian counter starting at zero,
+/// incremented once per message (TigerVNC `rdr/AESInStream`).
+struct EaxFrameIo<S> {
+  inner: S,
+  read_cipher: EaxCipher,
+  write_cipher: EaxCipher,
+  read_ctr: [u8; 16],
+  write_ctr: [u8; 16],
+  header: [u8; 2],
+  header_pos: usize,
+  body: Vec<u8>,
+  body_target: usize,
+  plain: Vec<u8>,
+  plain_pos: usize,
+  pending: Vec<u8>,
+  pending_pos: usize,
+}
+
+impl<S> EaxFrameIo<S> {
+  fn new(inner: S, read_key: &[u8], write_key: &[u8], key_bits: usize) -> Result<Self, String> {
+    Ok(Self {
+      inner,
+      read_cipher: EaxCipher::new(key_bits, read_key)?,
+      write_cipher: EaxCipher::new(key_bits, write_key)?,
+      read_ctr: [0u8; 16],
+      write_ctr: [0u8; 16],
+      header: [0u8; 2],
+      header_pos: 0,
+      body: Vec::new(),
+      body_target: 0,
+      plain: Vec::new(),
+      plain_pos: 0,
+      pending: Vec::new(),
+      pending_pos: 0,
+    })
+  }
+
+  fn into_inner(self) -> S {
+    self.inner
+  }
+}
+
+/// Increment a 128-bit little-endian counter (the EAX nonce).
+fn bump_eax_ctr(ctr: &mut [u8; 16]) {
+  for byte in ctr.iter_mut() {
+    *byte = byte.wrapping_add(1);
+    if *byte != 0 {
+      break;
+    }
+  }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for EaxFrameIo<S> {
+  fn poll_read(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &mut tokio::io::ReadBuf<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    use std::task::Poll;
+    let this = self.get_mut();
+    loop {
+      if this.plain_pos < this.plain.len() {
+        let n = (this.plain.len() - this.plain_pos).min(buf.remaining());
+        let chunk = this.plain[this.plain_pos..this.plain_pos + n].to_vec();
+        buf.put_slice(&chunk);
+        this.plain_pos += n;
+        return Poll::Ready(Ok(()));
+      }
+      // Frame header (2 bytes, big-endian length).
+      while this.header_pos < 2 {
+        let mut tmp = [0u8; 1];
+        let mut rb = tokio::io::ReadBuf::new(&mut tmp);
+        match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+          Poll::Ready(Ok(())) if rb.filled().is_empty() => return Poll::Ready(Ok(())), // clean EOF
+          Poll::Ready(Ok(())) => {
+            this.header[this.header_pos] = tmp[0];
+            this.header_pos += 1;
+          }
+          Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+          Poll::Pending => return Poll::Pending,
+        }
+      }
+      if this.body_target == 0 {
+        let len = u16::from_be_bytes(this.header) as usize;
+        if len > 8 * 1024 * 1024 {
+          return Poll::Ready(Err(std::io::Error::other("RA2 frame is too large")));
+        }
+        this.body_target = len + 16;
+        this.body.clear();
+      }
+      while this.body.len() < this.body_target {
+        let want = (this.body_target - this.body.len()).min(4096);
+        let mut tmp = [0u8; 4096];
+        let mut rb = tokio::io::ReadBuf::new(&mut tmp[..want]);
+        match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+          Poll::Ready(Ok(())) => {
+            let got = rb.filled().len();
+            if got == 0 {
+              return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "RA2 stream ended mid-frame",
+              )));
+            }
+            this.body.extend_from_slice(&tmp[..got]);
+          }
+          Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+          Poll::Pending => return Poll::Pending,
+        }
+      }
+      let payload_len = this.body_target - 16;
+      let mut tag = [0u8; 16];
+      tag.copy_from_slice(&this.body[payload_len..payload_len + 16]);
+      let nonce = this.read_ctr;
+      let aad = this.header;
+      let decrypted = {
+        let data = &mut this.body[..payload_len];
+        this.read_cipher.decrypt(&nonce, &aad, data, &tag)
+      };
+      if let Err(e) = decrypted {
+        return Poll::Ready(Err(std::io::Error::other(e)));
+      }
+      bump_eax_ctr(&mut this.read_ctr);
+      this.plain.clear();
+      this.plain.extend_from_slice(&this.body[..payload_len]);
+      this.plain_pos = 0;
+      this.header_pos = 0;
+      this.body_target = 0;
+      this.body.clear();
+      // Loop: hand the plaintext to the caller (a zero-length frame just
+      // continues with the next one).
+    }
+  }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for EaxFrameIo<S> {
+  fn poll_write(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    data: &[u8],
+  ) -> std::task::Poll<std::io::Result<usize>> {
+    use std::task::Poll;
+    let this = self.get_mut();
+    // Finish anything left over from the previous write first.
+    while this.pending_pos < this.pending.len() {
+      let chunk = this.pending[this.pending_pos..].to_vec();
+      match std::pin::Pin::new(&mut this.inner).poll_write(cx, &chunk) {
+        Poll::Ready(Ok(0)) => {
+          return Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::WriteZero)))
+        }
+        Poll::Ready(Ok(n)) => this.pending_pos += n,
+        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+        Poll::Pending => return Poll::Pending,
+      }
+    }
+    this.pending.clear();
+    this.pending_pos = 0;
+    if data.is_empty() {
+      return Poll::Ready(Ok(0));
+    }
+    // Split into <=8 KiB messages (TigerVNC's AESOutStream cap).
+    for chunk in data.chunks(8192) {
+      let header = (chunk.len() as u16).to_be_bytes();
+      let mut enc = chunk.to_vec();
+      let nonce = this.write_ctr;
+      let tag = match this.write_cipher.encrypt(&nonce, &header, &mut enc) {
+        Ok(tag) => tag,
+        Err(e) => return Poll::Ready(Err(std::io::Error::other(e))),
+      };
+      bump_eax_ctr(&mut this.write_ctr);
+      this.pending.extend_from_slice(&header);
+      this.pending.extend_from_slice(&enc);
+      this.pending.extend_from_slice(&tag);
+    }
+    while this.pending_pos < this.pending.len() {
+      let chunk = this.pending[this.pending_pos..].to_vec();
+      match std::pin::Pin::new(&mut this.inner).poll_write(cx, &chunk) {
+        Poll::Ready(Ok(0)) => {
+          return Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::WriteZero)))
+        }
+        Poll::Ready(Ok(n)) => this.pending_pos += n,
+        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+        Poll::Pending => return Poll::Ready(Ok(data.len())), // buffered; flushed later
+      }
+    }
+    Poll::Ready(Ok(data.len()))
+  }
+
+  fn poll_flush(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    use std::task::Poll;
+    let this = self.get_mut();
+    while this.pending_pos < this.pending.len() {
+      let chunk = this.pending[this.pending_pos..].to_vec();
+      match std::pin::Pin::new(&mut this.inner).poll_write(cx, &chunk) {
+        Poll::Ready(Ok(0)) => {
+          return Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::WriteZero)))
+        }
+        Poll::Ready(Ok(n)) => this.pending_pos += n,
+        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+        Poll::Pending => return Poll::Pending,
+      }
+    }
+    this.pending.clear();
+    this.pending_pos = 0;
+    std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+  }
+
+  fn poll_shutdown(
+    mut self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    use std::task::Poll;
+    match self.as_mut().poll_flush(cx) {
+      Poll::Ready(Ok(())) => {}
+      other => return other,
+    }
+    std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+  }
+}
+
 pub struct RfbClient {
   stream: Box<dyn RfbStream>,
   /// Current handshake stage — used in error messages.
@@ -321,6 +761,8 @@ pub struct RfbClient {
   /// Remote framebuffer dimensions, set by ServerInit.
   width: u32,
   height: u32,
+  /// Pixel format we request via SetPixelFormat; decode paths follow it.
+  pixel_format: PixelFormat,
   /// When true the connection is half-established but waiting for the
   /// background loop to consume a pending SecurityResult / ServerInit.
   connected: bool,
@@ -337,6 +779,19 @@ pub struct RfbReader {
   stream: tokio::io::ReadHalf<Box<dyn RfbStream>>,
   width: u32,
   height: u32,
+  /// Pixel format the server encodes rects in (we always request BGRA32 or
+  /// RGB565 via SetPixelFormat before this half exists).
+  pixel_format: PixelFormat,
+  /// Tight's session-long zlib streams. Stream 0 carries basic (and the
+  /// TightVNC gradient filter), stream 1 carries palette indexes; 2 and 3 are
+  /// decode state the spec reserves. The streams persist across rects — the
+  /// server never re-sends the zlib header unless its reset bit is set.
+  tight_zlib: [TightZlib; 4],
+  /// Cursor shape decoded inside the current FramebufferUpdate, handed out by
+  /// `poll` as part of its outcome instead of being drawn into the frame.
+  pending_cursor: Option<CursorShape>,
+  /// Xinerama layout decoded inside the current FramebufferUpdate.
+  pending_screens: Option<Vec<ScreenRect>>,
 }
 
 /// Write half of an established session: keyboard, pointer and update
@@ -380,6 +835,62 @@ impl PixelFormat {
       green_shift: 8,
       blue_shift: 0,
     }
+  }
+
+  /// RGB565 (16bpp, little-endian). Half the bytes of BGRA32 per pixel at the
+  /// cost of banded colours — the "reduce quality on a slow link" choice.
+  pub fn rgb565() -> Self {
+    Self {
+      bits_per_pixel: 16,
+      depth: 16,
+      big_endian_flag: 0,
+      true_colour_flag: 1,
+      red_max: 0x1f,
+      green_max: 0x3f,
+      blue_max: 0x1f,
+      red_shift: 11,
+      green_shift: 5,
+      blue_shift: 0,
+    }
+  }
+
+  /// Bytes per pixel on the wire.
+  pub fn bytes_per_pixel(&self) -> usize {
+    (self.bits_per_pixel / 8).max(1) as usize
+  }
+
+  /// Decode one wire pixel into RGBA8 using the format's channel layout.
+  pub fn pixel_to_rgba(&self, bytes: &[u8]) -> [u8; 4] {
+    let v: u32 = match self.bytes_per_pixel() {
+      1 => bytes[0] as u32,
+      2 => {
+        if self.big_endian_flag != 0 {
+          u16::from_be_bytes([bytes[0], bytes[1]]) as u32
+        } else {
+          u16::from_le_bytes([bytes[0], bytes[1]]) as u32
+        }
+      }
+      _ => {
+        if self.big_endian_flag != 0 {
+          u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        } else {
+          u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        }
+      }
+    };
+    let scale = |shift: u8, max: u16| -> u8 {
+      if max == 0 {
+        return 0;
+      }
+      let c = (v >> shift) & max as u32;
+      ((c * 255 + max as u32 / 2) / max as u32) as u8
+    };
+    [
+      scale(self.red_shift, self.red_max),
+      scale(self.green_shift, self.green_max),
+      scale(self.blue_shift, self.blue_max),
+      0xff,
+    ]
   }
 
   /// Read a PixelFormat from 16 raw bytes (RFB wire layout).
@@ -427,6 +938,8 @@ pub enum AuthMode {
   None,
   Vnc,
   VeNCrypt,
+  /// Prefer UltraVNC RA2 (RSA-AES), then the Apple DH type.
+  Ra2,
 }
 
 impl AuthMode {
@@ -435,6 +948,7 @@ impl AuthMode {
       "none" => AuthMode::None,
       "vnc" | "vncauth" | "password" => AuthMode::Vnc,
       "vencrypt" | "tls" => AuthMode::VeNCrypt,
+      "ra2" | "ultravnc" => AuthMode::Ra2,
       _ => AuthMode::None,
     }
   }
@@ -461,6 +975,8 @@ impl RfbClient {
     port: u16,
     auth: AuthMode,
     password: Option<&str>,
+    username: Option<&str>,
+    color_depth: u32,
   ) -> Result<Self, String> {
     let addr = format!("{}:{}", host, port);
     let stream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
@@ -473,27 +989,38 @@ impl RfbClient {
     if let Err(e) = stream.set_nodelay(true) {
       eprintln!("[vnc] set_nodelay on {addr} failed: {e} (input may lag)");
     }
-    Self::connect_over(stream, auth, password).await
+    Self::connect_over(stream, auth, password, username, color_depth).await
   }
 
   /// Complete the RFB handshake over an already-open transport — used when
   /// the socket arrives as an SSH `direct-tcpip` channel (VNC via tunnel).
+  ///
+  /// `color_depth` picks the pixel format: 16 requests RGB565 (half the wire
+  /// bytes), anything else keeps the BGRA32 default.
   pub async fn connect_over<S>(
     stream: S,
     auth: AuthMode,
     password: Option<&str>,
+    username: Option<&str>,
+    color_depth: u32,
   ) -> Result<Self, String>
   where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
   {
+    let pixel_format = if color_depth == 16 {
+      PixelFormat::rgb565()
+    } else {
+      PixelFormat::bgra32()
+    };
     let mut client = Self {
       stream: Box::new(stream),
       stage: HandshakeStage::Protocol,
       width: 0,
       height: 0,
+      pixel_format,
       connected: false,
     };
-    client.do_handshake(auth, password).await?;
+    client.do_handshake(auth, password, username).await?;
     client.connected = true;
     Ok(client)
   }
@@ -506,6 +1033,26 @@ impl RfbClient {
     self.height
   }
 
+  /// Ask the server to enable Continuous Updates (RFB pseudo-encoding -313).
+  ///
+  /// Opt-in per connection: servers that predate the fence message (248) may
+  /// treat it as an unknown client message and drop the link. The update
+  /// request loop keeps running, so a server that ignores the fence behaves
+  /// exactly as before.
+  pub async fn enable_continuous_updates(&mut self) -> Result<(), String> {
+    let mut pkt = [0u8; 10];
+    pkt[0] = C_CLIENT_FENCE;
+    // pkt[1..4] = padding, pkt[4..8] = flags (0)
+    pkt[8] = 1; // payload length
+    pkt[9] = 1; // enable Continuous Updates
+    self
+      .stream
+      .write_all(&pkt)
+      .await
+      .map_err(|e| format!("VNC send ClientFence failed: {e}"))?;
+    Ok(())
+  }
+
   /// Split an established session: frames decode on the read half while a
   /// separate task pumps input on the write half. This is what makes input
   /// safe — reads must never compete with writes in one `select!`.
@@ -516,13 +1063,22 @@ impl RfbClient {
         stream: read,
         width: self.width,
         height: self.height,
+        pixel_format: self.pixel_format,
+        tight_zlib: Default::default(),
+        pending_cursor: None,
+        pending_screens: None,
       },
       RfbWriter { stream: write },
     )
   }
 
   /// Full RFB handshake. Exposed for testing — callers prefer `connect`.
-  async fn do_handshake(&mut self, auth: AuthMode, password: Option<&str>) -> Result<(), String> {
+  async fn do_handshake(
+    &mut self,
+    auth: AuthMode,
+    password: Option<&str>,
+    username: Option<&str>,
+  ) -> Result<(), String> {
     // 1. Protocol version exchange.
     self.stage = HandshakeStage::Protocol;
     self
@@ -577,6 +1133,10 @@ impl RfbClient {
       self.do_vencrypt_handshake(password).await?;
     } else if chosen == AUTH_VNC {
       self.do_vnc_auth(password).await?;
+    } else if is_ra2(chosen) {
+      self.do_ra2_auth(password, username, chosen).await?;
+    } else if chosen == AUTH_DH {
+      self.do_ard_auth(password, username).await?;
     }
     // AUTH_NONE → no further auth round-trip before SecurityResult.
 
@@ -636,7 +1196,7 @@ impl RfbClient {
     }
 
     // 7. Announce our pixel format + encodings, then ask for a full redraw.
-    self.send_set_pixel_format(PixelFormat::bgra32()).await?;
+    self.send_set_pixel_format(self.pixel_format).await?;
     self.send_set_encodings().await?;
     let pkt = framebuffer_update_request_packet(0, 0, self.width, self.height, false);
     self
@@ -653,31 +1213,54 @@ impl RfbClient {
 
   /// VeNCrypt 0.2 sub-handshake. Server sends a list of *inner* auth types
   /// inside VeNCrypt; we search for VNC Auth (2) and reject everything else.
+  /// VeNCrypt 0.2 negotiation (TigerVNC `CSecurityVeNCrypt` as the reference).
+  ///
+  /// The server speaks first: `major u8, minor u8`. The client echoes its
+  /// version (0.2) or declines with 0.0; the server then sends a 1-byte accept
+  /// flag, a 1-byte count and that many **u32 big-endian** sub-types. The
+  /// client picks one with a u32. TLS sub-types (257–262) follow with a
+  /// 1-byte readiness flag and a TLS handshake before their inner auth:
+  ///
+  /// - 261 X509Vnc: TLS + VNC Auth challenge.
+  /// - 260 X509None: TLS only.
+  /// - 2 VncAuth: legacy plain VeNCrypt sub-type (no TLS).
+  ///
+  /// Anonymous TLS variants (257 TLSNone / 258 TLSVnc / 259 TLSPlain) are not
+  /// supported: rustls cannot speak anonymous cipher suites.
   async fn do_vencrypt_handshake(&mut self, password: Option<&str>) -> Result<(), String> {
     self.stage = HandshakeStage::VeNCryptNegotiate;
-    // Client sends VeNCryptInit: major, minor, 16 zero padding bytes.
-    let mut init = [0u8; 18];
-    init[0] = VENCRYPT_MAJOR;
-    init[1] = VENCRYPT_MINOR;
-    self
-      .stream
-      .write_all(&init)
-      .await
-      .map_err(|e| format!("VNC send VeNCryptInit failed: {e}"))?;
-
-    let mut resp = [0u8; 2];
+    let mut ver = [0u8; 2];
     read_exact_with_timeout(
       &mut self.stream,
-      &mut resp,
+      &mut ver,
       HANDSHAKE_STEP_TIMEOUT,
-      "VeNCrypt version response",
+      "VeNCrypt server version",
     )
     .await?;
-    if resp[0] != VENCRYPT_MAJOR || resp[1] != VENCRYPT_MINOR {
+    if ver[0] != VENCRYPT_MAJOR || ver[1] < VENCRYPT_MINOR {
+      // 0.0 tells the server we cannot agree, then bail out.
+      let _ = self.stream.write_all(&[0, 0]).await;
       return Err(format!(
-        "Unsupported VeNCrypt version from server: {}.{}",
-        resp[0], resp[1]
+        "Unsupported VeNCrypt version from server: {}.{} (need 0.2)",
+        ver[0], ver[1]
       ));
+    }
+    self
+      .stream
+      .write_all(&[VENCRYPT_MAJOR, VENCRYPT_MINOR])
+      .await
+      .map_err(|e| format!("VNC send VeNCrypt version failed: {e}"))?;
+
+    let mut result = [0u8; 1];
+    read_exact_with_timeout(
+      &mut self.stream,
+      &mut result,
+      HANDSHAKE_STEP_TIMEOUT,
+      "VeNCrypt version result",
+    )
+    .await?;
+    if result[0] != 0 {
+      return Err("VeNCrypt server rejected version 0.2".to_string());
     }
 
     let mut count = [0u8];
@@ -685,37 +1268,404 @@ impl RfbClient {
       &mut self.stream,
       &mut count,
       HANDSHAKE_STEP_TIMEOUT,
-      "VeNCrypt auth count",
+      "VeNCrypt sub-type count",
     )
     .await?;
-    let mut auth_types = vec![0u8; count[0] as usize];
+    let n = count[0] as usize;
+    if n == 0 {
+      return Err("VeNCrypt server offered no sub-types".to_string());
+    }
+    let mut raw = vec![0u8; n * 4];
     read_exact_with_timeout(
       &mut self.stream,
-      &mut auth_types,
+      &mut raw,
       HANDSHAKE_STEP_TIMEOUT,
-      "VeNCrypt auth list",
+      "VeNCrypt sub-type list",
     )
     .await?;
-
-    // We only know how to do VNC Auth inside VeNCrypt. The VeNCrypt spec lets
-    // servers offer TLS-based auth types (≥ 33) but we don't implement them.
-    let found = auth_types
+    let offered: Vec<u32> = raw
+      .as_chunks::<4>()
+      .0
       .iter()
-      .position(|&t| t == AUTH_VNC)
-      .ok_or_else(|| {
-        format!(
-          "VeNCrypt server offered no supported auth type (got {:?}; we need VNC Auth = 2)",
-          auth_types
-        )
-      })?;
+      .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+      .collect();
+
+    // Prefer encrypted transports over the legacy plain challenge.
+    let chosen = [
+      VENCRYPT_X509_VNC,
+      VENCRYPT_X509_NONE,
+      VENCRYPT_VNC_AUTH,
+    ]
+    .into_iter()
+    .find(|t| offered.contains(t))
+    .ok_or_else(|| {
+      let list: Vec<String> = offered.iter().map(|t| t.to_string()).collect();
+      format!(
+        "VeNCrypt server offered no supported sub-type (got [{}]; supported: X509Vnc=261, X509None=260, VncAuth=2)",
+        list.join(", ")
+      )
+    })?;
     self
       .stream
-      .write_all(&[auth_types[found]])
+      .write_all(&chosen.to_be_bytes())
       .await
-      .map_err(|e| format!("VNC send VeNCrypt auth selection failed: {e}"))?;
+      .map_err(|e| format!("VNC send VeNCrypt sub-type failed: {e}"))?;
 
-    // Now do a normal VNC Auth challenge-response inside VeNCrypt.
-    self.do_vnc_auth(password).await?;
+    match chosen {
+      VENCRYPT_X509_VNC => {
+        self.start_vencrypt_tls().await?;
+        // Inside TLS the server runs the standard VNC Auth challenge.
+        self.do_vnc_auth(password).await?;
+      }
+      VENCRYPT_X509_NONE => {
+        self.start_vencrypt_tls().await?;
+        // X509None has no inner credentials; ClientInit follows directly.
+      }
+      VENCRYPT_VNC_AUTH => self.do_vnc_auth(password).await?,
+      _ => unreachable!("only supported sub-types are selected"),
+    }
+    Ok(())
+  }
+
+  /// Wrap the current socket in TLS for an X509 VeNCrypt sub-type.
+  ///
+  /// The certificate chain is **not** validated: VNC servers overwhelmingly
+  /// use self-signed certificates, and there is no trust store to tie them
+  /// to a saved connection yet. The SHA-256 fingerprint is logged so an
+  /// unexpected certificate is at least visible in the dev terminal; this
+  /// protects against passive sniffing, not against an active MITM.
+  async fn start_vencrypt_tls(&mut self) -> Result<(), String> {
+    // The server signals TLS readiness with one byte (0 = it failed).
+    let mut ready = [0u8; 1];
+    read_exact_with_timeout(
+      &mut self.stream,
+      &mut ready,
+      HANDSHAKE_STEP_TIMEOUT,
+      "VeNCrypt TLS ready",
+    )
+    .await?;
+    if ready[0] == 0 {
+      return Err("VeNCrypt server failed to initialise TLS".to_string());
+    }
+
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+      .with_safe_default_protocol_versions()
+      .map_err(|e| format!("VeNCrypt TLS config failed: {e}"))?
+      .dangerous()
+      .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAnyCert))
+      .with_no_client_auth();
+    config.enable_sni = false;
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let domain = rustls::pki_types::ServerName::try_from("vnc")
+      .map_err(|e| format!("VeNCrypt TLS server name failed: {e}"))?;
+
+    let raw = std::mem::replace(&mut self.stream, Box::new(NullIo));
+    let tls = connector
+      .connect(domain, raw)
+      .await
+      .map_err(|e| format!("VeNCrypt TLS handshake failed: {e}"))?;
+    self.stream = Box::new(tls);
+    Ok(())
+  }
+
+  /// UltraVNC RA2 / RA2_256 / RA2ne / RA2ne_256 — the RSA-AES exchange from
+  /// TigerVNC's `CSecurityRSAAES`:
+  ///
+  /// 1. server RSA public key (u32 bits, then N and E as big-endian blocks),
+  /// 2. client RSA key pair of the same size (sent as N || E),
+  /// 3. client random * key_size, RSA-encrypted (PKCS#1 v1.5),
+  /// 4. server random, RSA-decrypted with the client key,
+  /// 5. AES-EAX keys derived with SHA-1 (128-bit) / SHA-256 (256-bit),
+  /// 6. key fingerprints both ways, then the credentials.
+  ///
+  /// RA2 / RA2_256 keep the EAX wrapper for the rest of the session (the
+  /// SecurityResult included); RA2ne / RA2ne_256 fall back to the plaintext
+  /// stream after the credentials.
+  async fn do_ra2_auth(
+    &mut self,
+    password: Option<&str>,
+    username: Option<&str>,
+    sec_type: u8,
+  ) -> Result<(), String> {
+    use rsa::traits::PublicKeyParts as _;
+    self.stage = HandshakeStage::Auth;
+    let key_bits: usize = match sec_type {
+      AUTH_RA2_256 | AUTH_RA2NE_256 => 256,
+      _ => 128,
+    };
+    let all_encrypted = matches!(sec_type, AUTH_RA2 | AUTH_RA2_256);
+
+    let mut head = [0u8; 4];
+    read_exact_with_timeout(
+      &mut self.stream,
+      &mut head,
+      HANDSHAKE_STEP_TIMEOUT,
+      "RA2 server key size",
+    )
+    .await?;
+    let server_bits = u32::from_be_bytes(head) as usize;
+    if !(1024..=8192).contains(&server_bits) {
+      return Err(format!(
+        "RA2 server RSA key size {server_bits} is out of range"
+      ));
+    }
+    let mod_len = server_bits.div_ceil(8);
+    let mut server_n = vec![0u8; mod_len];
+    let mut server_e = vec![0u8; mod_len];
+    read_exact_with_timeout(
+      &mut self.stream,
+      &mut server_n,
+      HANDSHAKE_STEP_TIMEOUT,
+      "RA2 server modulus",
+    )
+    .await?;
+    read_exact_with_timeout(
+      &mut self.stream,
+      &mut server_e,
+      HANDSHAKE_STEP_TIMEOUT,
+      "RA2 server exponent",
+    )
+    .await?;
+    let server_pub = rsa::PublicKey::new(
+      rsa::BoxedUint::from_be_slice(&server_n, (mod_len as u32) * 8)
+        .map_err(|e| format!("RA2 server modulus invalid: {e}"))?,
+      rsa::BoxedUint::from_be_slice(&server_e, (mod_len as u32) * 8)
+        .map_err(|e| format!("RA2 server exponent invalid: {e}"))?,
+    )
+    .map_err(|e| format!("RA2 server key invalid: {e}"))?;
+
+    let mut rng = rand10::rngs::SysRng;
+    let client_priv = rsa::PrivateKey::new(&mut rng, server_bits)
+      .map_err(|e| format!("RA2 client key generation failed: {e}"))?;
+    let client_pub = client_priv.to_public_key();
+    let client_n = left_pad(&client_pub.n_bytes(), mod_len);
+    let client_e = left_pad(&client_pub.e().to_be_bytes_trimmed_vartime(), mod_len);
+    let mut out = Vec::with_capacity(4 + mod_len * 2);
+    out.extend_from_slice(&(server_bits as u32).to_be_bytes());
+    out.extend_from_slice(&client_n);
+    out.extend_from_slice(&client_e);
+    self
+      .stream
+      .write_all(&out)
+      .await
+      .map_err(|e| format!("VNC send RA2 client key failed: {e}"))?;
+
+    let mut client_random = vec![0u8; key_bits / 8];
+    getrandom::fill(&mut client_random).map_err(|e| format!("RA2 random failed: {e}"))?;
+    let encrypted = server_pub
+      .encrypt(&mut rng, rsa::Pkcs1v15Encrypt, &client_random)
+      .map_err(|e| format!("RA2 random encryption failed: {e}"))?;
+    let mut pkt = Vec::with_capacity(2 + encrypted.len());
+    pkt.extend_from_slice(&(encrypted.len() as u16).to_be_bytes());
+    pkt.extend_from_slice(&encrypted);
+    self
+      .stream
+      .write_all(&pkt)
+      .await
+      .map_err(|e| format!("VNC send RA2 random failed: {e}"))?;
+
+    let mut len = [0u8; 2];
+    read_exact_with_timeout(
+      &mut self.stream,
+      &mut len,
+      HANDSHAKE_STEP_TIMEOUT,
+      "RA2 server random length",
+    )
+    .await?;
+    let ct_len = u16::from_be_bytes(len) as usize;
+    if ct_len == 0 || ct_len > mod_len {
+      return Err(format!("RA2 server random length {ct_len} is invalid"));
+    }
+    let mut ciphertext = vec![0u8; ct_len];
+    read_exact_with_timeout(
+      &mut self.stream,
+      &mut ciphertext,
+      HANDSHAKE_STEP_TIMEOUT,
+      "RA2 server random",
+    )
+    .await?;
+    let server_random = client_priv
+      .decrypt(rsa::Pkcs1v15Encrypt, &ciphertext)
+      .map_err(|e| format!("RA2 server random decryption failed: {e}"))?;
+    if server_random.len() != key_bits / 8 {
+      return Err(format!(
+        "RA2 server random is {} bytes, expected {}",
+        server_random.len(),
+        key_bits / 8
+      ));
+    }
+
+    let (read_key, write_key) = ra2_session_keys(key_bits, &client_random, &server_random);
+    let mut eax = EaxFrameIo::new(
+      std::mem::replace(&mut self.stream, Box::new(NullIo)),
+      &read_key,
+      &write_key,
+      key_bits,
+    )?;
+
+    let client_hash = ra2_key_hash(
+      key_bits,
+      server_bits,
+      &client_n,
+      &client_e,
+      server_bits,
+      &server_n,
+      &server_e,
+    );
+    eax
+      .write_all(&client_hash)
+      .await
+      .map_err(|e| format!("VNC send RA2 key hash failed: {e}"))?;
+    eax
+      .flush()
+      .await
+      .map_err(|e| format!("VNC flush RA2 key hash failed: {e}"))?;
+    let mut server_hash = vec![0u8; client_hash.len()];
+    eax
+      .read_exact(&mut server_hash)
+      .await
+      .map_err(|e| format!("VNC read RA2 key hash failed: {e}"))?;
+    let expected = ra2_key_hash(
+      key_bits,
+      server_bits,
+      &server_n,
+      &server_e,
+      server_bits,
+      &client_n,
+      &client_e,
+    );
+    if server_hash != expected {
+      return Err("RA2 server key verification failed".to_string());
+    }
+
+    let mut subtype = [0u8; 1];
+    eax
+      .read_exact(&mut subtype)
+      .await
+      .map_err(|e| format!("VNC read RA2 subtype failed: {e}"))?;
+    let user = username.unwrap_or("");
+    let pass = password.unwrap_or("");
+    let mut creds = Vec::new();
+    match subtype[0] {
+      1 => {
+        // RA2UserPass
+        if user.len() > 255 {
+          return Err("RA2 username is too long".to_string());
+        }
+        creds.push(user.len() as u8);
+        creds.extend_from_slice(user.as_bytes());
+      }
+      2 => creds.push(0), // RA2Pass: empty username field
+      other => return Err(format!("Unknown RA2 credential subtype {other}")),
+    }
+    if pass.len() > 255 {
+      return Err("RA2 password is too long".to_string());
+    }
+    creds.push(pass.len() as u8);
+    creds.extend_from_slice(pass.as_bytes());
+    eax
+      .write_all(&creds)
+      .await
+      .map_err(|e| format!("VNC send RA2 credentials failed: {e}"))?;
+    eax
+      .flush()
+      .await
+      .map_err(|e| format!("VNC flush RA2 credentials failed: {e}"))?;
+
+    self.stream = if all_encrypted {
+      Box::new(eax)
+    } else {
+      eax.into_inner()
+    };
+    Ok(())
+  }
+
+  /// Apple Remote Desktop (security type 30, macOS Screen Sharing):
+  /// Diffie-Hellman over the server-supplied prime, MD5 of the shared secret
+  /// as an AES-128 key, and the credentials encrypted with AES-128-ECB.
+  async fn do_ard_auth(
+    &mut self,
+    password: Option<&str>,
+    username: Option<&str>,
+  ) -> Result<(), String> {
+    use aes::cipher::{BlockEncrypt, KeyInit as _};
+    use md5::{Digest as _, Md5};
+    use num_bigint::BigUint;
+    use num_traits::Zero as _;
+
+    self.stage = HandshakeStage::Auth;
+    let mut head = [0u8; 4];
+    read_exact_with_timeout(
+      &mut self.stream,
+      &mut head,
+      HANDSHAKE_STEP_TIMEOUT,
+      "ARD DH header",
+    )
+    .await?;
+    let generator = u16::from_be_bytes([head[0], head[1]]) as u64;
+    let key_len = u16::from_be_bytes([head[2], head[3]]) as usize;
+    if !(128..=1024).contains(&key_len) {
+      return Err(format!("ARD key length {key_len} is out of range"));
+    }
+    let mut prime_bytes = vec![0u8; key_len];
+    let mut server_pub_bytes = vec![0u8; key_len];
+    read_exact_with_timeout(
+      &mut self.stream,
+      &mut prime_bytes,
+      HANDSHAKE_STEP_TIMEOUT,
+      "ARD DH prime",
+    )
+    .await?;
+    read_exact_with_timeout(
+      &mut self.stream,
+      &mut server_pub_bytes,
+      HANDSHAKE_STEP_TIMEOUT,
+      "ARD DH public key",
+    )
+    .await?;
+    let prime = BigUint::from_bytes_be(&prime_bytes);
+    if prime.is_zero() {
+      return Err("ARD server sent a zero modulus".to_string());
+    }
+    let server_pub = BigUint::from_bytes_be(&server_pub_bytes);
+    let generator = BigUint::from(generator);
+
+    let mut secret_bytes = vec![0u8; key_len];
+    getrandom::fill(&mut secret_bytes).map_err(|e| format!("ARD random failed: {e}"))?;
+    secret_bytes[0] |= 1; // never the (useless) zero exponent
+    let secret = BigUint::from_bytes_be(&secret_bytes);
+    let shared = server_pub.modpow(&secret, &prime);
+    let client_pub = generator.modpow(&secret, &prime);
+
+    let shared_bytes = left_pad(&shared.to_bytes_be(), key_len);
+    let key: [u8; 16] = Md5::digest(&shared_bytes).into();
+
+    let user = username.unwrap_or("");
+    let pass = password.unwrap_or("");
+    if user.len() >= 64 {
+      return Err("ARD username is too long (64-byte field)".to_string());
+    }
+    if pass.len() >= 64 {
+      return Err("ARD password is too long (64-byte field)".to_string());
+    }
+    let mut creds = [0u8; 128];
+    creds[..user.len()].copy_from_slice(user.as_bytes());
+    creds[64..64 + pass.len()].copy_from_slice(pass.as_bytes());
+    let cipher =
+      aes::Aes128::new_from_slice(&key).map_err(|e| format!("ARD AES key rejected: {e}"))?;
+    for block in creds.as_chunks_mut::<16>().0 {
+      cipher.encrypt_block(block.as_mut_slice().into());
+    }
+
+    let mut out = Vec::with_capacity(128 + key_len);
+    out.extend_from_slice(&creds);
+    out.extend_from_slice(&left_pad(&client_pub.to_bytes_be(), key_len));
+    self
+      .stream
+      .write_all(&out)
+      .await
+      .map_err(|e| format!("VNC send ARD credentials failed: {e}"))?;
     Ok(())
   }
 
@@ -760,11 +1710,21 @@ impl RfbClient {
   }
 
   async fn send_set_encodings(&mut self) -> Result<(), String> {
-    // Raw + CopyRect only. Tight's control-byte/filter handling is not yet
-    // reliable enough against TigerVNC (it desynchronises the stream), and a
-    // desync corrupts every later rect — a plain frame beats a broken one.
-    // Revisit when the Tight decoder has test coverage.
-    let encs: [i32; 3] = [ENC_RAW, ENC_COPYRECT, ENC_LAST_RECT];
+    // Bandwidth preference order; servers pick the first one they support.
+    // Tight and Hextile carry the bulk of the traffic; Raw is the universal
+    // fallback and CopyRect the text-scroll optimisation. Cursor is a
+    // pseudo-encoding: the server sends its pointer shape as a pseudo-rect
+    // instead of drawing it into the framebuffer.
+    let encs: [i32; 8] = [
+      ENC_TIGHT,
+      ENC_HEXTILE,
+      ENC_RAW,
+      ENC_COPYRECT,
+      ENC_CURSOR,
+      ENC_XINERAMA,
+      ENC_CONTINUOUS_UPDATES,
+      ENC_LAST_RECT,
+    ];
     let n = encs.len() as u16;
     let mut pkt = Vec::with_capacity(4 + n as usize * 4);
     pkt.push(C_SET_ENCODINGS);
@@ -860,9 +1820,9 @@ impl RfbReader {
   // --- Server → Client frame consumption ---
 
   /// Read and fully decode the next server message. Rects are applied to the
-  /// persistent full-frame buffer. `ServerCutText` comes back as
-  /// [`PollEvent::CutText`] for the caller to put on the host clipboard;
-  /// Bell / colour-map messages are consumed silently.
+  /// persistent full-frame buffer. `ServerCutText` and a Cursor pseudo-rect
+  /// come back as fields of the returned event; Bell / colour-map messages are
+  /// consumed silently.
   pub async fn poll(&mut self, full_frame: &mut FullFrame) -> Result<PollEvent, String> {
     let mut msg_type = [0u8];
     // No timeout here — the server can sit idle for minutes (e.g. a display
@@ -878,13 +1838,39 @@ impl RfbReader {
     match msg_type[0] {
       MSG_FRAMEBUFFER_UPDATE => {
         self.consume_framebuffer_update(full_frame).await?;
-        Ok(PollEvent::Frame)
+        Ok(PollEvent {
+          frame: true,
+          cursor: self.pending_cursor.take(),
+          cut_text: None,
+          screens: self.pending_screens.take(),
+        })
       }
-      MSG_BELL => Ok(PollEvent::Idle),
-      MSG_SERVER_CUT_TEXT => Ok(PollEvent::CutText(self.consume_server_cut_text().await?)),
+      MSG_BELL => Ok(PollEvent::default()),
+      MSG_SERVER_CUT_TEXT => Ok(PollEvent {
+        cut_text: Some(self.consume_server_cut_text().await?),
+        ..PollEvent::default()
+      }),
       MSG_SET_COLOR_MAP_ENTRIES => {
         self.consume_color_map().await?;
-        Ok(PollEvent::Idle)
+        Ok(PollEvent::default())
+      }
+      // Continuous Updates ended: updates are request-driven again (the
+      // session loop never stopped requesting, so nothing else to do).
+      MSG_END_OF_CONTINUOUS_UPDATES => Ok(PollEvent::default()),
+      // ServerFence (CU acknowledgement / sync marker): flags + payload.
+      MSG_SERVER_FENCE => {
+        let mut head = [0u8; 8];
+        read_exact(&mut self.stream, &mut head)
+          .await
+          .map_err(|e| format!("VNC read ServerFence header failed: {e}"))?;
+        let len = head[7] as usize;
+        if len > 0 {
+          let mut payload = vec![0u8; len];
+          read_exact(&mut self.stream, &mut payload)
+            .await
+            .map_err(|e| format!("VNC read ServerFence payload failed: {e}"))?;
+        }
+        Ok(PollEvent::default())
       }
       other => Err(format!("Unknown VNC server message type 0x{other:02x}")),
     }
@@ -984,6 +1970,59 @@ impl RfbReader {
         Ok(())
       }
       ENC_TIGHT => self.decode_tight(x, y, w, h, full_frame).await,
+      ENC_HEXTILE => self.decode_hextile(x, y, w, h, full_frame).await,
+      ENC_CURSOR => {
+        // Cursor pseudo-rect: hotspot in (x, y), pixels in the current pixel
+        // format. A 0×0 rect means "hide the cursor" and carries no pixels.
+        if w == 0 || h == 0 {
+          self.pending_cursor = Some(CursorShape::default());
+          return Ok(());
+        }
+        let px = (w * h) as usize;
+        let bpp = self.pixel_format.bytes_per_pixel();
+        let mut buf = vec![0u8; px * bpp];
+        read_exact(&mut self.stream, &mut buf)
+          .await
+          .map_err(|e| format!("VNC read Cursor pixels failed: {e}"))?;
+        let mut rgba = Vec::with_capacity(px * 4);
+        for p in buf.chunks_exact(bpp) {
+          rgba.extend_from_slice(&self.pixel_format.pixel_to_rgba(p));
+        }
+        self.pending_cursor = Some(CursorShape {
+          hot_x: x as u16,
+          hot_y: y as u16,
+          width: w,
+          height: h,
+          rgba,
+        });
+        Ok(())
+      }
+      ENC_XINERAMA => {
+        // Pseudo-rect: u32 screen count, then count × (x, y, w, h) as u16 BE.
+        let mut cnt = [0u8; 4];
+        read_exact(&mut self.stream, &mut cnt)
+          .await
+          .map_err(|e| format!("VNC read Xinerama count failed: {e}"))?;
+        let n = u32::from_be_bytes(cnt);
+        if n > 64 {
+          return Err(format!("VNC Xinerama advertised {n} screens — refusing"));
+        }
+        let mut screens = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+          let mut b = [0u8; 8];
+          read_exact(&mut self.stream, &mut b)
+            .await
+            .map_err(|e| format!("VNC read Xinerama screen failed: {e}"))?;
+          screens.push(ScreenRect {
+            x: u16::from_be_bytes([b[0], b[1]]) as u32,
+            y: u16::from_be_bytes([b[2], b[3]]) as u32,
+            width: u16::from_be_bytes([b[4], b[5]]) as u32,
+            height: u16::from_be_bytes([b[6], b[7]]) as u32,
+          });
+        }
+        self.pending_screens = Some(screens);
+        Ok(())
+      }
       ENC_DESKTOP_RESIZE => {
         let mut sz = [0u8; 4];
         read_exact(&mut self.stream, &mut sz)
@@ -1024,19 +2063,35 @@ impl RfbReader {
     h: u32,
     full_frame: &mut FullFrame,
   ) -> Result<(), String> {
-    // Server should have honoured our SetPixelFormat(BGRA32), so Raw rects are
-    // always 4 bytes/pixel in BGRA order — we convert in-place when writing
-    // to our RGBA framebuffer.
+    // Rect pixels are in the format we requested via SetPixelFormat.
     let px_count = (w * h) as usize;
-    let expected = px_count * 4;
-    let mut buf = vec![0u8; expected];
+    let bpp = self.pixel_format.bytes_per_pixel();
+    let mut buf = vec![0u8; px_count * bpp];
     read_exact(&mut self.stream, &mut buf)
       .await
       .map_err(|e| format!("VNC read Raw payload failed: {e}"))?;
-    blit_bgra32_to_rgba(full_frame, x, y, w, h, &buf);
+    let mut rgba = Vec::with_capacity(px_count * 4);
+    for px in buf.chunks_exact(bpp) {
+      rgba.extend_from_slice(&self.pixel_format.pixel_to_rgba(px));
+    }
+    blit_rgba_rect(full_frame, x, y, w, h, &rgba);
     Ok(())
   }
 
+  /// Tight (encoding 7).
+  ///
+  /// Rect body starts with a control byte: bits 3-0 sub-encoding, bits 6-4
+  /// compression level, bit 7 "reset the zlib streams". Then:
+  ///   0 basic:       filter id (0 = copy; 1/2 are TightVNC extensions) then
+  ///                  w*h*4 bytes of BGRA — raw at level 0, 7-bit-length-
+  ///                  prefixed zlib data otherwise
+  ///   1 fill:        one 3-byte RGB colour for the whole rect
+  ///   2..=8 palette: 2^n BGRA colours, then zlib-packed index bits (MSB
+  ///                  first, each row padded to a byte boundary)
+  ///   9 JPEG:        7-bit-length-prefixed JPEG scan (TightVNC extension)
+  ///
+  /// The zlib streams persist across rects — the server keeps them open — so
+  /// they live on the reader; only the control byte's reset bit recreates them.
   async fn decode_tight(
     &mut self,
     x: u32,
@@ -1045,165 +2100,213 @@ impl RfbReader {
     h: u32,
     full_frame: &mut FullFrame,
   ) -> Result<(), String> {
-    // Tight sub-header:
-    //   bits 0-3: sub-encoding
-    //   bit 4: fill-flag  (if set, entire rect is a single color)
-    //   bit 5: filter-flag (Tight-only, if set, follow with filter type byte)
-    let mut sub_hdr = [0u8; 1];
-    read_exact(&mut self.stream, &mut sub_hdr)
+    let mut ctrl = [0u8; 1];
+    read_exact(&mut self.stream, &mut ctrl)
       .await
-      .map_err(|e| format!("VNC read Tight sub-header failed: {e}"))?;
-    let hdr = sub_hdr[0];
-    let sub_type = hdr & 0x0f;
-    let fill = (hdr & 0x10) != 0;
-    let _filter = (hdr & 0x20) != 0;
+      .map_err(|e| format!("VNC read Tight control byte failed: {e}"))?;
+    let ctrl = ctrl[0];
+    let sub = ctrl & 0x0f;
+    let level = (ctrl >> 4) & 0x07;
+    if ctrl & 0x80 != 0 {
+      for stream in &mut self.tight_zlib {
+        stream.reset();
+      }
+    }
 
     let rect_px = (w * h) as usize;
-    let expected_rgba = rect_px * 4;
-
-    if fill {
-      // Single color repeated across the whole rect — 3 bytes (RGB).
-      let mut rgb = [0u8; 3];
-      read_exact(&mut self.stream, &mut rgb)
-        .await
-        .map_err(|e| format!("VNC read Tight fill failed: {e}"))?;
-      for row in 0..h {
-        let off = ((y + row) * full_frame.width + x) as usize * 4;
-        for col in 0..w {
-          let p = off + col as usize * 4;
-          full_frame.rgba[p] = rgb[0];
-          full_frame.rgba[p + 1] = rgb[1];
-          full_frame.rgba[p + 2] = rgb[2];
-          full_frame.rgba[p + 3] = 0xff;
-        }
-      }
-      return Ok(());
-    }
-
-    let mut rgba = Vec::with_capacity(expected_rgba);
-    match sub_type {
+    match sub {
       0 => {
-        // Raw RGB (server pixel format, but we expect BGRA32 thanks to our
-        // SetPixelFormat call). 32bpp means 4 bytes per pixel.
-        let raw_len = rect_px * 4;
-        let mut raw = vec![0u8; raw_len];
-        read_exact(&mut self.stream, &mut raw)
+        // Basic compression. The filter id is always present; only the copy
+        // filter is emitted by the servers we target.
+        let mut filter = [0u8; 1];
+        read_exact(&mut self.stream, &mut filter)
           .await
-          .map_err(|e| format!("VNC read Tight RawRGB failed: {e}"))?;
-        for i in 0..rect_px {
-          let s = i * 4;
-          rgba.extend_from_slice(&[raw[s + 2], raw[s + 1], raw[s], 0xff]); // BGRA→RGBA
+          .map_err(|e| format!("VNC read Tight filter id failed: {e}"))?;
+        if filter[0] != 0 {
+          return Err(format!(
+            "Unsupported Tight filter {} on a {}x{} rect",
+            filter[0], w, h
+          ));
         }
+        let bpp = self.pixel_format.bytes_per_pixel();
+        let raw = self.read_tight_data(0, level, rect_px * bpp).await?;
+        let mut rgba = Vec::with_capacity(rect_px * 4);
+        for px in raw.chunks_exact(bpp) {
+          rgba.extend_from_slice(&self.pixel_format.pixel_to_rgba(px));
+        }
+        blit_rgba_rect(full_frame, x, y, w, h, &rgba);
+        Ok(())
       }
       1 => {
-        // Basic Zlib: length (RLE 7-bit) + Zlib-compressed bytes.
-        let compressed = read_tight_zlib(&mut self.stream).await?;
-        let decompressed = zlib_decompress(&compressed)
-          .map_err(|e| format!("VNC Tight Zlib decompress failed: {e}"))?;
-        if decompressed.len() != expected_rgba {
-          return Err(format!(
-            "VNC Tight BasicZlib size mismatch: expected {expected_rgba}, got {}",
-            decompressed.len()
-          ));
-        }
-        // Zlib payload is already BGRA32. Convert in-place.
-        for i in 0..rect_px {
-          let s = i * 4;
-          rgba.extend_from_slice(&[
-            decompressed[s + 2],
-            decompressed[s + 1],
-            decompressed[s],
-            0xff,
-          ]);
-        }
-      }
-      2 => {
-        // Tight proper: filtered + sub-sampled + Zlib. The filter byte was
-        // already consumed above (header bit 5 means "filter present"); we
-        // skip the sub-sampling / palette variants (they are rare in BMCs)
-        // and expect "gradient filter + Zlib" which is the standard path.
-        let mut _filter_byte = [0u8];
-        read_exact(&mut self.stream, &mut _filter_byte)
+        // Solid fill: one colour in RGB byte order for the whole rect.
+        let mut rgb = [0u8; 3];
+        read_exact(&mut self.stream, &mut rgb)
           .await
-          .map_err(|e| format!("VNC read Tight filter byte failed: {e}"))?;
-        let compressed = read_tight_zlib(&mut self.stream).await?;
-        let decompressed = zlib_decompress(&compressed)
-          .map_err(|e| format!("VNC Tight gradient decompress failed: {e}"))?;
-        // Gradient filter: each row starts with a pixel, subsequent pixels
-        // are the *difference* from the previous pixel + the difference of
-        // the pixel above. We reconstruct from top-left.
-        let stride = w as usize * 4;
-        if decompressed.len() != expected_rgba {
-          return Err(format!(
-            "VNC Tight gradient size mismatch: expected {expected_rgba}, got {}",
-            decompressed.len()
-          ));
+          .map_err(|e| format!("VNC read Tight fill colour failed: {e}"))?;
+        fill_rgba_rect(full_frame, x, y, w, h, [rgb[0], rgb[1], rgb[2], 0xff]);
+        Ok(())
+      }
+      2..=8 => {
+        // Palette: 2^n colours in pixel order (BGRA), then zlib-packed indexes
+        // read MSB first and padded per row.
+        let bits = sub as usize;
+        let ncolors = 1usize << bits;
+        let bpp = self.pixel_format.bytes_per_pixel();
+        let mut palette = Vec::with_capacity(ncolors * 4);
+        for _ in 0..ncolors {
+          let mut px = vec![0u8; bpp];
+          read_exact(&mut self.stream, &mut px)
+            .await
+            .map_err(|e| format!("VNC read Tight palette failed: {e}"))?;
+          palette.extend_from_slice(&self.pixel_format.pixel_to_rgba(&px));
         }
-        let mut row_prev = vec![0u8; stride];
-        let mut row_out = vec![0u8; stride];
+        let row_bytes = (w as usize * bits).div_ceil(8);
+        let indexes = self.read_tight_data(1, level, row_bytes * h as usize).await?;
+        let mut rgba = Vec::with_capacity(rect_px * 4);
         for row in 0..h as usize {
-          let row_src = &decompressed[row * stride..row * stride + stride];
-          // First pixel of row: the actual RGB value.
-          row_out[0] = row_src[0];
-          row_out[1] = row_src[1];
-          row_out[2] = row_src[2];
-          row_out[3] = 0xff;
-          // Subsequent pixels: `delta = src[c] + row_prev[c] + row_out[c-1]`
-          // where src[] carries the R, G, B deltas for the current channel.
-          // (See Tight protocol — the filter byte tells us whether channels
-          // are interwoven; 0 means "plain" / no filter on this packet. We
-          // accept anything by just accumulating, matching the gradient
-          // delta form.)
-          for col in 1..w as usize {
-            // R
-            let delta = row_src[col * 4];
-            let from_left = row_out[(col - 1) * 4];
-            let from_top = row_prev[col * 4];
-            row_out[col * 4] = delta.wrapping_add(from_left).wrapping_add(from_top);
-            // G
-            let delta = row_src[col * 4 + 1];
-            let from_left = row_out[(col - 1) * 4 + 1];
-            let from_top = row_prev[col * 4 + 1];
-            row_out[col * 4 + 1] = delta.wrapping_add(from_left).wrapping_add(from_top);
-            // B
-            let delta = row_src[col * 4 + 2];
-            let from_left = row_out[(col - 1) * 4 + 2];
-            let from_top = row_prev[col * 4 + 2];
-            row_out[col * 4 + 2] = delta.wrapping_add(from_left).wrapping_add(from_top);
-            row_out[col * 4 + 3] = 0xff;
+          let row_bits = &indexes[row * row_bytes..(row + 1) * row_bytes];
+          let mut pos = 0usize;
+          for _ in 0..w {
+            let mut value = 0usize;
+            for bit in 0..bits {
+              let p = pos + bit;
+              let on = (row_bits[p >> 3] >> (7 - (p & 7))) & 1;
+              value = (value << 1) | on as usize;
+            }
+            pos += bits;
+            let c = value * 4;
+            rgba.extend_from_slice(&palette[c..c + 4]);
           }
-          rgba.extend_from_slice(&row_out);
-          row_prev.copy_from_slice(&row_out);
         }
+        blit_rgba_rect(full_frame, x, y, w, h, &rgba);
+        Ok(())
       }
-      4 => {
-        // JPEG sub-type. Length (RLE 7-bit) + JPEG bytes.
-        let compressed = read_tight_zlib(&mut self.stream).await?;
-        let decoded =
-          jpeg_decode(&compressed).map_err(|e| format!("VNC JPEG decode failed: {e}"))?;
-        if decoded.len() != expected_rgba {
+      9 => {
+        // JPEG (TightVNC extension): 7-bit length + JPEG scan, no zlib stream.
+        let jpeg = read_tight_zlib(&mut self.stream).await?;
+        let rgba = jpeg_decode(&jpeg).map_err(|e| format!("VNC Tight JPEG decode failed: {e}"))?;
+        if rgba.len() != rect_px * 4 {
           return Err(format!(
-            "VNC JPEG size mismatch: expected {expected_rgba}, got {}",
-            decoded.len()
+            "VNC Tight JPEG size mismatch: expected {} bytes, got {}",
+            rect_px * 4,
+            rgba.len()
           ));
         }
-        rgba = decoded;
+        blit_rgba_rect(full_frame, x, y, w, h, &rgba);
+        Ok(())
       }
-      other => {
-        // Unknown Tight sub-encoding — consume the bytes (length-prefixed
-        // like BasicZlib) so we don't lose stream sync, then surface an error.
-        let _skipped = read_tight_zlib(&mut self.stream).await?;
-        return Err(format!("Unsupported Tight sub-encoding {other}"));
-      }
+      other => Err(format!(
+        "Unsupported Tight sub-encoding {other} (TightVNC gradient/palette filters are not implemented)"
+      )),
     }
+  }
 
-    // Now blit the decoded RGBA into our framebuffer at (x, y).
-    let _stride_px = (w * h) as usize;
-    for row in 0..h as usize {
-      let src_off = row * w as usize * 4;
-      let dst_off = ((y as usize + row) * full_frame.width as usize + x as usize) * 4;
-      full_frame.rgba[dst_off..dst_off + w as usize * 4]
-        .copy_from_slice(&rgba[src_off..src_off + w as usize * 4]);
+  /// Read one Tight sub-rect payload: raw at compression level 0, otherwise a
+  /// 7-bit length-prefixed blob inflated through the session's zlib stream.
+  async fn read_tight_data(
+    &mut self,
+    stream_id: usize,
+    level: u8,
+    expected: usize,
+  ) -> Result<Vec<u8>, String> {
+    if level == 0 {
+      let mut buf = vec![0u8; expected];
+      read_exact(&mut self.stream, &mut buf)
+        .await
+        .map_err(|e| format!("VNC read Tight raw payload failed: {e}"))?;
+      return Ok(buf);
+    }
+    let compressed = read_tight_zlib(&mut self.stream).await?;
+    self.tight_zlib[stream_id].decode(&compressed, expected)
+  }
+
+  /// Hextile (encoding 5): 16×16 tiles, each carrying a flags byte.
+  /// Background/foreground colours persist across tiles until re-specified.
+  async fn decode_hextile(
+    &mut self,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    full_frame: &mut FullFrame,
+  ) -> Result<(), String> {
+    let bpp = self.pixel_format.bytes_per_pixel();
+    let mut bg = [0u8; 4];
+    let mut fg = [0u8; 4];
+    let mut ty = 0u32;
+    while ty < h {
+      let th = 16.min(h - ty);
+      let mut tx = 0u32;
+      while tx < w {
+        let tw = 16.min(w - tx);
+        let mut flags = [0u8; 1];
+        read_exact(&mut self.stream, &mut flags)
+          .await
+          .map_err(|e| format!("VNC read Hextile tile flags failed: {e}"))?;
+        let flags = flags[0];
+        if flags & 1 != 0 {
+          // Raw tile: w*h pixels in the negotiated pixel format.
+          let px = (tw * th) as usize;
+          let mut raw = vec![0u8; px * bpp];
+          read_exact(&mut self.stream, &mut raw)
+            .await
+            .map_err(|e| format!("VNC read Hextile raw tile failed: {e}"))?;
+          let mut rgba = Vec::with_capacity(px * 4);
+          for chunk in raw.chunks_exact(bpp) {
+            rgba.extend_from_slice(&self.pixel_format.pixel_to_rgba(chunk));
+          }
+          blit_rgba_rect(full_frame, x + tx, y + ty, tw, th, &rgba);
+        } else {
+          if flags & 2 != 0 {
+            let mut c = vec![0u8; bpp];
+            read_exact(&mut self.stream, &mut c)
+              .await
+              .map_err(|e| format!("VNC read Hextile background failed: {e}"))?;
+            bg = self.pixel_format.pixel_to_rgba(&c);
+          }
+          if flags & 4 != 0 {
+            let mut c = vec![0u8; bpp];
+            read_exact(&mut self.stream, &mut c)
+              .await
+              .map_err(|e| format!("VNC read Hextile foreground failed: {e}"))?;
+            fg = self.pixel_format.pixel_to_rgba(&c);
+          }
+          fill_rgba_rect(full_frame, x + tx, y + ty, tw, th, bg);
+          if flags & 8 != 0 {
+            let mut count = [0u8; 1];
+            read_exact(&mut self.stream, &mut count)
+              .await
+              .map_err(|e| format!("VNC read Hextile subrect count failed: {e}"))?;
+            for _ in 0..count[0] {
+              let color = if flags & 16 != 0 {
+                let mut c = vec![0u8; bpp];
+                read_exact(&mut self.stream, &mut c)
+                  .await
+                  .map_err(|e| format!("VNC read Hextile subrect colour failed: {e}"))?;
+                self.pixel_format.pixel_to_rgba(&c)
+              } else {
+                fg
+              };
+              let mut xywh = [0u8; 2];
+              read_exact(&mut self.stream, &mut xywh)
+                .await
+                .map_err(|e| format!("VNC read Hextile subrect header failed: {e}"))?;
+              let sx = (xywh[0] >> 4) as u32;
+              let sy = (xywh[0] & 0x0f) as u32;
+              let sw = ((xywh[1] >> 4) + 1) as u32;
+              let sh = ((xywh[1] & 0x0f) + 1) as u32;
+              // Clip to the tile — some servers overrun by a pixel or two.
+              let cw = sw.min(tw.saturating_sub(sx));
+              let ch = sh.min(th.saturating_sub(sy));
+              if cw > 0 && ch > 0 {
+                fill_rgba_rect(full_frame, x + tx + sx, y + ty + sy, cw, ch, color);
+              }
+            }
+          }
+        }
+        tx += tw;
+      }
+      ty += th;
     }
     Ok(())
   }
@@ -1225,47 +2328,27 @@ impl RfbReader {
 /// Fallback order is: preferred → next-best → None (always a safe last resort,
 /// since servers *always* support it in the RFB 3.3 fallback case).
 fn pick_auth(offered: &[u8], preferred: AuthMode) -> Result<u8, String> {
-  match preferred {
-    AuthMode::None => {
-      if offered.contains(&AUTH_NONE) {
-        Ok(AUTH_NONE)
-      } else if offered.contains(&AUTH_VNC) {
-        Ok(AUTH_VNC)
-      } else if offered.contains(&AUTH_VENCRYPT) {
-        Ok(AUTH_VENCRYPT)
-      } else {
-        Err(format!(
-          "VNC server offers no supported auth type (got {offered:?})"
-        ))
-      }
-    }
-    AuthMode::Vnc => {
-      if offered.contains(&AUTH_VNC) {
-        Ok(AUTH_VNC)
-      } else if offered.contains(&AUTH_VENCRYPT) {
-        Ok(AUTH_VENCRYPT)
-      } else if offered.contains(&AUTH_NONE) {
-        Ok(AUTH_NONE)
-      } else {
-        Err(format!(
-          "VNC server offers no supported auth type (got {offered:?})"
-        ))
-      }
-    }
-    AuthMode::VeNCrypt => {
-      if offered.contains(&AUTH_VENCRYPT) {
-        Ok(AUTH_VENCRYPT)
-      } else if offered.contains(&AUTH_VNC) {
-        Ok(AUTH_VNC)
-      } else if offered.contains(&AUTH_NONE) {
-        Ok(AUTH_NONE)
-      } else {
-        Err(format!(
-          "VNC server offers no supported auth type (got {offered:?})"
-        ))
-      }
-    }
+  // RA2 family, strongest first: AES-256 whole-session, AES-256 auth-only,
+  // AES-128 whole-session, AES-128 auth-only.
+  const RA2_ORDER: [u8; 4] = [AUTH_RA2_256, AUTH_RA2NE_256, AUTH_RA2, AUTH_RA2NE];
+  let mut order: Vec<u8> = match preferred {
+    AuthMode::None => vec![AUTH_NONE, AUTH_VNC, AUTH_VENCRYPT],
+    AuthMode::Vnc => vec![AUTH_VNC, AUTH_VENCRYPT, AUTH_NONE],
+    AuthMode::VeNCrypt => vec![AUTH_VENCRYPT, AUTH_VNC, AUTH_NONE],
+    AuthMode::Ra2 => RA2_ORDER.to_vec(),
+  };
+  if preferred == AuthMode::Ra2 {
+    order.extend_from_slice(&[AUTH_VNC, AUTH_VENCRYPT, AUTH_NONE]);
+  } else {
+    order.extend_from_slice(&RA2_ORDER);
   }
+  // Apple DH (macOS Screen Sharing) is a last resort: it needs the macOS
+  // account name and only matters when nothing else was offered.
+  order.push(AUTH_DH);
+  order
+    .into_iter()
+    .find(|t| offered.contains(t))
+    .ok_or_else(|| format!("VNC server offers no supported auth type (got {offered:?})"))
 }
 
 /// DES-based VNC Auth response — self-contained ECB implementation, no
@@ -1512,14 +2595,151 @@ fn des_p_permute(v: u64) -> u64 {
   out
 }
 
-fn zlib_decompress(compressed: &[u8]) -> Result<Vec<u8>, String> {
-  use flate2::read::ZlibDecoder;
-  let mut dec = ZlibDecoder::new(compressed);
-  let mut out = Vec::with_capacity(compressed.len() * 4);
-  dec
-    .read_to_end(&mut out)
-    .map_err(|e| format!("zlib decompress: {e}"))?;
-  Ok(out)
+/// Left-pad a big-endian integer to `len` bytes. Values longer than `len`
+/// are truncated to the low bytes (only broken servers would send that).
+fn left_pad(bytes: &[u8], len: usize) -> Vec<u8> {
+  if bytes.len() >= len {
+    return bytes[bytes.len() - len..].to_vec();
+  }
+  let mut out = vec![0u8; len];
+  out[len - bytes.len()..].copy_from_slice(bytes);
+  out
+}
+
+/// RA2 AES-EAX keys: read = SHA(client || server), write = SHA(server || client).
+fn ra2_session_keys(
+  key_bits: usize,
+  client_random: &[u8],
+  server_random: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+  let key_len = key_bits / 8;
+  if key_bits == 128 {
+    use sha1::{Digest, Sha1};
+    let mut read = Sha1::new();
+    read.update(client_random);
+    read.update(server_random);
+    let read = read.finalize()[..key_len].to_vec();
+    let mut write = Sha1::new();
+    write.update(server_random);
+    write.update(client_random);
+    (read, write.finalize()[..key_len].to_vec())
+  } else {
+    use sha2::{Digest, Sha256};
+    let mut read = Sha256::new();
+    read.update(client_random);
+    read.update(server_random);
+    let read = read.finalize()[..key_len].to_vec();
+    let mut write = Sha256::new();
+    write.update(server_random);
+    write.update(client_random);
+    (read, write.finalize()[..key_len].to_vec())
+  }
+}
+
+/// RA2 key fingerprint: SHA over `len1 || n1 || e1 || len2 || n2 || e2`.
+fn ra2_key_hash(
+  key_bits: usize,
+  first_bits: usize,
+  first_n: &[u8],
+  first_e: &[u8],
+  second_bits: usize,
+  second_n: &[u8],
+  second_e: &[u8],
+) -> Vec<u8> {
+  let mut input = Vec::with_capacity(8 + first_n.len() + first_e.len() + second_n.len());
+  input.extend_from_slice(&(first_bits as u32).to_be_bytes());
+  input.extend_from_slice(first_n);
+  input.extend_from_slice(first_e);
+  input.extend_from_slice(&(second_bits as u32).to_be_bytes());
+  input.extend_from_slice(second_n);
+  input.extend_from_slice(second_e);
+  if key_bits == 128 {
+    use sha1::{Digest, Sha1};
+    Sha1::digest(&input).to_vec()
+  } else {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(&input).to_vec()
+  }
+}
+
+/// Copy a w×h RGBA rect into the framebuffer at (x, y).
+fn blit_rgba_rect(frame: &mut FullFrame, x: u32, y: u32, w: u32, h: u32, rgba: &[u8]) {
+  for row in 0..h as usize {
+    let src = row * w as usize * 4;
+    let dst = ((y as usize + row) * frame.width as usize + x as usize) * 4;
+    frame.rgba[dst..dst + w as usize * 4].copy_from_slice(&rgba[src..src + w as usize * 4]);
+  }
+}
+
+/// Fill a w×h rect with one RGBA colour.
+fn fill_rgba_rect(frame: &mut FullFrame, x: u32, y: u32, w: u32, h: u32, rgba: [u8; 4]) {
+  for row in 0..h as usize {
+    let off = ((y as usize + row) * frame.width as usize + x as usize) * 4;
+    for col in 0..w as usize {
+      frame.rgba[off + col * 4..off + col * 4 + 4].copy_from_slice(&rgba);
+    }
+  }
+}
+
+/// One of Tight's four session-long zlib inflaters. The inflate dictionary
+/// persists across rects; the server only re-sends a zlib header when its
+/// control byte carries the reset bit.
+struct TightZlib {
+  dec: flate2::Decompress,
+}
+
+impl Default for TightZlib {
+  fn default() -> Self {
+    Self {
+      dec: flate2::Decompress::new(true),
+    }
+  }
+}
+
+impl TightZlib {
+  fn reset(&mut self) {
+    self.dec.reset(true);
+  }
+
+  /// Feed one rect's compressed bytes and produce exactly `out_len` bytes.
+  ///
+  /// The whole input is consumed — the Z_SYNC_FLUSH trailer included — even
+  /// after the output is complete, or the next rect would start mid-block.
+  fn decode(&mut self, input: &[u8], out_len: usize) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; out_len];
+    let mut scratch = [0u8; 1];
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    while in_pos < input.len() {
+      let before_in = self.dec.total_in() as usize;
+      let before_out = self.dec.total_out() as usize;
+      let dst: &mut [u8] = if out_pos < out_len {
+        &mut out[out_pos..]
+      } else {
+        &mut scratch[..]
+      };
+      let status = self
+        .dec
+        .decompress(&input[in_pos..], dst, flate2::FlushDecompress::Sync)
+        .map_err(|e| format!("VNC Tight zlib inflate failed: {e}"))?;
+      let consumed = self.dec.total_in() as usize - before_in;
+      let produced = self.dec.total_out() as usize - before_out;
+      in_pos += consumed;
+      out_pos += produced;
+      if out_pos > out_len {
+        return Err("VNC Tight zlib produced more bytes than the rect holds".into());
+      }
+      if status == flate2::Status::StreamEnd || (consumed == 0 && produced == 0) {
+        break;
+      }
+    }
+    if out_pos != out_len {
+      return Err(format!(
+        "VNC Tight zlib produced {out_pos} bytes, rect needs {out_len} (stream desync)"
+      ));
+    }
+    Ok(out)
+  }
 }
 
 /// Decode a JPEG stream to RGBA8, returning its own dimensions (JPEG scans
@@ -1579,21 +2799,6 @@ where
       .map_err(|e| format!("VNC read Tight body failed: {e}"))?;
   }
   Ok(buf)
-}
-
-fn blit_bgra32_to_rgba(frame: &mut FullFrame, x: u32, y: u32, w: u32, h: u32, bgra: &[u8]) {
-  for row in 0..h as usize {
-    let dst_row = ((y as usize + row) * frame.width as usize + x as usize) * 4;
-    let src_row = row * w as usize * 4;
-    for col in 0..w as usize {
-      let d = dst_row + col * 4;
-      let s = src_row + col * 4;
-      frame.rgba[d] = bgra[s + 2]; // R
-      frame.rgba[d + 1] = bgra[s + 1]; // G
-      frame.rgba[d + 2] = bgra[s]; // B
-      frame.rgba[d + 3] = 0xff; // A (fully opaque)
-    }
-  }
 }
 
 fn copy_rect(frame: &mut FullFrame, x: u32, y: u32, w: u32, h: u32, sx: u32, sy: u32) {
@@ -1793,20 +2998,27 @@ mod tests {
     // Server only offers None, user wants VNC — we fall back to None rather
     // than fail silently.
     assert_eq!(pick_auth(&[1], AuthMode::Vnc).unwrap(), 1);
-    // Server has nothing we know → error.
-    assert!(pick_auth(&[3, 5], AuthMode::None).is_err());
+    // Server has nothing we know → error (3 = an old RealVNC type, 16 = Tight).
+    assert!(pick_auth(&[3, 16], AuthMode::None).is_err());
+    // RA2 variants are picked strongest-first, and auto mode falls back to
+    // them when nothing else is offered.
+    assert_eq!(pick_auth(&[5, 6, 129, 130], AuthMode::None).unwrap(), 129);
+    assert_eq!(pick_auth(&[5, 6], AuthMode::Ra2).unwrap(), 5);
+    assert_eq!(pick_auth(&[6], AuthMode::None).unwrap(), 6);
+    // macOS Screen Sharing (Apple DH) is the last resort.
+    assert_eq!(pick_auth(&[30], AuthMode::Vnc).unwrap(), 30);
+    assert_eq!(pick_auth(&[2, 30], AuthMode::Ra2).unwrap(), 2);
   }
 
   #[test]
-  fn blit_bgra32_to_rgba_ok() {
-    let mut frame = FullFrame::blank(2, 2);
-    // BGRA pixels: (B=10,G=20,R=30,A=255), (B=40,G=50,R=60,A=255), ...
-    let bgra = [
-      10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
-    ];
-    blit_bgra32_to_rgba(&mut frame, 0, 0, 2, 2, &bgra);
-    assert_eq!(frame.rgba[0..4], [30, 20, 10, 255]);
-    assert_eq!(frame.rgba[4..8], [60, 50, 40, 255]);
+  fn pixel_format_converts_bgra32_and_rgb565() {
+    let bgra = PixelFormat::bgra32();
+    assert_eq!(bgra.pixel_to_rgba(&[10, 20, 30, 255]), [30, 20, 10, 255]);
+    let rgb565 = PixelFormat::rgb565();
+    // Pure red = 0xF800, little-endian bytes [0x00, 0xF8].
+    assert_eq!(rgb565.pixel_to_rgba(&[0x00, 0xf8]), [255, 0, 0, 255]);
+    // Pure green = 0x07E0.
+    assert_eq!(rgb565.pixel_to_rgba(&[0xe0, 0x07]), [0, 255, 0, 255]);
   }
 
   #[test]
@@ -1883,6 +3095,10 @@ mod cut_text_tests {
         stream: read,
         width: 8,
         height: 8,
+        pixel_format: PixelFormat::bgra32(),
+        tight_zlib: Default::default(),
+        pending_cursor: None,
+        pending_screens: None,
       },
       write,
     )
@@ -1903,12 +3119,15 @@ mod cut_text_tests {
     let mut frame = FullFrame::blank(8, 8);
     assert_eq!(
       reader.poll(&mut frame).await.unwrap(),
-      PollEvent::CutText(text.to_string())
+      PollEvent {
+        cut_text: Some(text.to_string()),
+        ..PollEvent::default()
+      }
     );
 
     // A Bell right after must parse cleanly — proving no bytes were eaten.
     server.write_all(&[MSG_BELL]).await.unwrap();
-    assert_eq!(reader.poll(&mut frame).await.unwrap(), PollEvent::Idle);
+    assert_eq!(reader.poll(&mut frame).await.unwrap(), PollEvent::default());
   }
 
   #[tokio::test]
@@ -1925,7 +3144,10 @@ mod cut_text_tests {
     let mut frame = FullFrame::blank(8, 8);
     assert_eq!(
       reader.poll(&mut frame).await.unwrap(),
-      PollEvent::CutText("é test".to_string())
+      PollEvent {
+        cut_text: Some("é test".to_string()),
+        ..PollEvent::default()
+      }
     );
   }
 
@@ -1943,5 +3165,635 @@ mod cut_text_tests {
     assert_eq!(&buf[1..4], &[0, 0, 0]);
     assert_eq!(&buf[4..8], &2u32.to_be_bytes());
     assert_eq!(&buf[8..10], b"hi");
+  }
+}
+
+#[cfg(test)]
+mod encoding_tests {
+  use super::*;
+
+  type Rect = (u16, u16, u16, u16, i32, Vec<u8>);
+
+  fn update_packet(rects: &[Rect]) -> Vec<u8> {
+    let mut pkt = vec![MSG_FRAMEBUFFER_UPDATE, 0];
+    pkt.extend_from_slice(&(rects.len() as u16).to_be_bytes());
+    for (x, y, w, h, enc, payload) in rects {
+      for v in [x, y, w, h] {
+        pkt.extend_from_slice(&v.to_be_bytes());
+      }
+      pkt.extend_from_slice(&enc.to_be_bytes());
+      pkt.extend_from_slice(payload);
+    }
+    pkt
+  }
+
+  fn make_reader(stream: Box<dyn RfbStream>, w: u32, h: u32) -> RfbReader {
+    make_reader_fmt(stream, w, h, PixelFormat::bgra32())
+  }
+
+  fn make_reader_fmt(stream: Box<dyn RfbStream>, w: u32, h: u32, pf: PixelFormat) -> RfbReader {
+    let (read, _write) = tokio::io::split(stream);
+    RfbReader {
+      stream: read,
+      width: w,
+      height: h,
+      pixel_format: pf,
+      tight_zlib: Default::default(),
+      pending_cursor: None,
+      pending_screens: None,
+    }
+  }
+
+  /// 16bpp RGB565 Raw: half the wire bytes per pixel, channels expanded
+  /// through the negotiated pixel format.
+  #[tokio::test]
+  async fn raw_rgb565_decodes() {
+    let (client, mut server) = tokio::io::duplex(1024);
+    let mut reader = make_reader_fmt(Box::new(client), 2, 1, PixelFormat::rgb565());
+    // Pure red 0xF800 and pure green 0x07E0, little-endian on the wire.
+    let payload = vec![0x00, 0xf8, 0xe0, 0x07];
+    feed(
+      &mut server,
+      &update_packet(&[(0, 0, 2, 1, ENC_RAW, payload)]),
+    )
+    .await;
+    let mut frame = FullFrame::blank(2, 1);
+    reader.poll(&mut frame).await.unwrap();
+    assert_eq!(px(&frame, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&frame, 1, 0), [0, 255, 0, 255]);
+  }
+
+  async fn feed(server: &mut tokio::io::DuplexStream, pkt: &[u8]) {
+    server.write_all(pkt).await.unwrap();
+  }
+
+  fn px(frame: &FullFrame, x: u32, y: u32) -> [u8; 4] {
+    let off = ((y * frame.width + x) as usize) * 4;
+    [
+      frame.rgba[off],
+      frame.rgba[off + 1],
+      frame.rgba[off + 2],
+      frame.rgba[off + 3],
+    ]
+  }
+
+  /// Hextile: one raw 16×16 tile plus one background/subrect tile.
+  #[tokio::test]
+  async fn hextile_raw_and_subrect_tiles_decode() {
+    let (client, mut server) = tokio::io::duplex(4096);
+    let mut reader = make_reader(Box::new(client), 32, 16);
+
+    // Tile 1 (left, raw): solid red in BGRA.
+    let mut payload = vec![1u8];
+    payload.extend(std::iter::repeat_n([0u8, 0, 255, 0], 16 * 16).flatten());
+    // Tile 2 (right): bg blue, then one green 1×1 subrect at (0, 0).
+    payload.push(2 | 8 | 16); // BackgroundSpecified | AnySubrects | SubrectsColoured
+    payload.extend_from_slice(&[255, 0, 0, 0]); // bg = blue (BGRA)
+    payload.push(1); // one subrect
+    payload.extend_from_slice(&[0, 255, 0, 0]); // subrect colour = green
+    payload.extend_from_slice(&[0x00, 0x00]); // x=0 y=0, w=1 h=1
+
+    feed(
+      &mut server,
+      &update_packet(&[(0, 0, 32, 16, ENC_HEXTILE, payload)]),
+    )
+    .await;
+    let mut frame = FullFrame::blank(32, 16);
+    let event = reader.poll(&mut frame).await.unwrap();
+    assert!(event.frame);
+    assert_eq!(px(&frame, 0, 0), [255, 0, 0, 255]); // red tile
+    assert_eq!(px(&frame, 15, 15), [255, 0, 0, 255]);
+    assert_eq!(px(&frame, 16, 0), [0, 255, 0, 255]); // green subrect
+    assert_eq!(px(&frame, 17, 0), [0, 0, 255, 255]); // blue background
+    assert_eq!(px(&frame, 31, 15), [0, 0, 255, 255]);
+  }
+
+  /// Tight fill sub-encoding: one RGB colour for the whole rect.
+  #[tokio::test]
+  async fn tight_fill_decodes() {
+    let (client, mut server) = tokio::io::duplex(1024);
+    let mut reader = make_reader(Box::new(client), 4, 4);
+
+    let payload = vec![0x01, 10, 20, 30]; // ctrl: fill; then RGB
+    feed(
+      &mut server,
+      &update_packet(&[(0, 0, 4, 4, ENC_TIGHT, payload)]),
+    )
+    .await;
+    let mut frame = FullFrame::blank(4, 4);
+    let event = reader.poll(&mut frame).await.unwrap();
+    assert!(event.frame);
+    assert_eq!(px(&frame, 0, 0), [10, 20, 30, 255]);
+    assert_eq!(px(&frame, 3, 3), [10, 20, 30, 255]);
+  }
+
+  /// The zlib half on its own: two sync-flushed chunks through one inflater.
+  #[test]
+  fn tight_zlib_stream_decodes_interleaved_chunks() {
+    use flate2::{Compress, Compression, FlushCompress};
+
+    fn deflate_chunk(enc: &mut Compress, data: &[u8]) -> Vec<u8> {
+      let mut out = Vec::new();
+      let mut in_pos = 0usize;
+      let mut buf = [0u8; 4096];
+      loop {
+        let before_in = enc.total_in() as usize;
+        let before_out = enc.total_out() as usize;
+        enc
+          .compress(&data[in_pos..], &mut buf, FlushCompress::Sync)
+          .unwrap();
+        let consumed = enc.total_in() as usize - before_in;
+        let produced = enc.total_out() as usize - before_out;
+        in_pos += consumed;
+        out.extend_from_slice(&buf[..produced]);
+        // A sync flush ends with a byte-aligned marker. Once the output buffer
+        // was not filled to the brim the flush is complete — calling compress
+        // again with no input would append another empty marker forever.
+        if produced < buf.len() {
+          break;
+        }
+      }
+      out
+    }
+
+    let mut enc = Compress::new(Compression::default(), true);
+    let a = deflate_chunk(&mut enc, &[1u8; 64]);
+    let b = deflate_chunk(&mut enc, &[2u8; 64]);
+    assert!(!a.is_empty() && !b.is_empty());
+    let mut z = TightZlib::default();
+    assert_eq!(z.decode(&a, 64).unwrap(), vec![1u8; 64]);
+    assert_eq!(z.decode(&b, 64).unwrap(), vec![2u8; 64]);
+  }
+
+  /// Tight basic + zlib, two rects sharing one persistent stream. This is the
+  /// exact path the old decoder got wrong (it inflated each rect as a fresh
+  /// zlib stream, which desyncs on the second rect).
+  #[tokio::test]
+  async fn tight_basic_zlib_keeps_the_stream_across_rects() {
+    use flate2::{Compress, Compression, FlushCompress};
+
+    fn deflate_chunk(enc: &mut Compress, data: &[u8]) -> Vec<u8> {
+      let mut out = Vec::new();
+      let mut in_pos = 0usize;
+      let mut buf = [0u8; 4096];
+      loop {
+        let before_in = enc.total_in() as usize;
+        let before_out = enc.total_out() as usize;
+        enc
+          .compress(&data[in_pos..], &mut buf, FlushCompress::Sync)
+          .unwrap();
+        let consumed = enc.total_in() as usize - before_in;
+        let produced = enc.total_out() as usize - before_out;
+        in_pos += consumed;
+        out.extend_from_slice(&buf[..produced]);
+        if produced < buf.len() {
+          break;
+        }
+      }
+      out
+    }
+
+    fn tight_len(mut n: usize) -> Vec<u8> {
+      let mut out = vec![];
+      loop {
+        let mut b = (n & 0x7f) as u8;
+        n >>= 7;
+        if n > 0 {
+          b |= 0x80;
+        }
+        out.push(b);
+        if n == 0 {
+          return out;
+        }
+      }
+    }
+
+    let (client, mut server) = tokio::io::duplex(65536);
+    let mut reader = make_reader(Box::new(client), 8, 4);
+
+    let red: Vec<u8> = std::iter::repeat_n([0u8, 0, 255, 0], 4 * 4)
+      .flatten()
+      .collect();
+    let green: Vec<u8> = std::iter::repeat_n([0u8, 255, 0, 0], 4 * 4)
+      .flatten()
+      .collect();
+
+    let mut enc = Compress::new(Compression::default(), true);
+    let chunk1 = deflate_chunk(&mut enc, &red);
+    let chunk2 = deflate_chunk(&mut enc, &green);
+
+    let mut p1 = vec![0x10, 0x00]; // ctrl: level 1, basic; filter 0 (copy)
+    p1.extend_from_slice(&tight_len(chunk1.len()));
+    p1.extend_from_slice(&chunk1);
+    let mut p2 = vec![0x10, 0x00];
+    p2.extend_from_slice(&tight_len(chunk2.len()));
+    p2.extend_from_slice(&chunk2);
+
+    feed(
+      &mut server,
+      &update_packet(&[(0, 0, 4, 4, ENC_TIGHT, p1), (4, 0, 4, 4, ENC_TIGHT, p2)]),
+    )
+    .await;
+
+    let mut frame = FullFrame::blank(8, 4);
+    let event = reader.poll(&mut frame).await.unwrap();
+    assert!(event.frame);
+    assert_eq!(px(&frame, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&frame, 3, 3), [255, 0, 0, 255]);
+    assert_eq!(px(&frame, 4, 0), [0, 255, 0, 255]);
+    assert_eq!(px(&frame, 7, 3), [0, 255, 0, 255]);
+  }
+
+  /// Tight palette: 4 colours, unpacked indexes, MSB first, row-padded.
+  #[tokio::test]
+  async fn tight_palette_unpacks_indexes() {
+    let (client, mut server) = tokio::io::duplex(1024);
+    let mut reader = make_reader(Box::new(client), 4, 2);
+
+    let mut payload = vec![0x02]; // ctrl: palette with 4 colours, level 0
+                                  // Palette in BGRA: red, green, blue, white.
+    payload.extend_from_slice(&[0, 0, 255, 0]);
+    payload.extend_from_slice(&[0, 255, 0, 0]);
+    payload.extend_from_slice(&[255, 0, 0, 0]);
+    payload.extend_from_slice(&[255, 255, 255, 0]);
+    // Row 0 indexes 0,1,2,3 -> 0b00_01_10_11 = 0x1B (one byte per row).
+    // Row 1 indexes 3,2,1,0 -> 0b11_10_01_00 = 0xE4.
+    payload.extend_from_slice(&[0x1b, 0xe4]);
+
+    feed(
+      &mut server,
+      &update_packet(&[(0, 0, 4, 2, ENC_TIGHT, payload)]),
+    )
+    .await;
+    let mut frame = FullFrame::blank(4, 2);
+    reader.poll(&mut frame).await.unwrap();
+    assert_eq!(px(&frame, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&frame, 1, 0), [0, 255, 0, 255]);
+    assert_eq!(px(&frame, 2, 0), [0, 0, 255, 255]);
+    assert_eq!(px(&frame, 3, 0), [255, 255, 255, 255]);
+    assert_eq!(px(&frame, 0, 1), [255, 255, 255, 255]);
+    assert_eq!(px(&frame, 3, 1), [255, 0, 0, 255]);
+  }
+
+  /// Cursor pseudo-rect: decoded into the event, never drawn into the frame.
+  #[tokio::test]
+  async fn cursor_pseudo_rect_is_surfaced_not_drawn() {
+    let (client, mut server) = tokio::io::duplex(1024);
+    let mut reader = make_reader(Box::new(client), 8, 8);
+
+    // 2×2 cursor, hotspot (1, 1), all magenta in BGRA.
+    let mut payload = Vec::new();
+    payload.extend(std::iter::repeat_n([255u8, 0, 255, 0], 4).flatten());
+    feed(
+      &mut server,
+      &update_packet(&[(1, 1, 2, 2, ENC_CURSOR, payload)]),
+    )
+    .await;
+
+    let mut frame = FullFrame::blank(8, 8);
+    let event = reader.poll(&mut frame).await.unwrap();
+    assert!(event.frame);
+    let cursor = event.cursor.expect("cursor shape");
+    assert_eq!((cursor.hot_x, cursor.hot_y), (1, 1));
+    assert_eq!((cursor.width, cursor.height), (2, 2));
+    assert_eq!(&cursor.rgba[0..4], &[255, 0, 255, 255]);
+    assert_eq!(px(&frame, 1, 1), [0, 0, 0, 255]); // untouched blank frame
+  }
+
+  /// Xinerama pseudo-rect: u32 count followed by 8-byte screen records.
+  #[tokio::test]
+  async fn xinerama_pseudo_rect_lists_screens() {
+    let (client, mut server) = tokio::io::duplex(1024);
+    let mut reader = make_reader(Box::new(client), 8, 8);
+    let mut payload = 2u32.to_be_bytes().to_vec();
+    for [x, y, w, h] in [[0u16, 0, 800, 600], [800, 0, 1024, 768]] {
+      for v in [x, y, w, h] {
+        payload.extend_from_slice(&v.to_be_bytes());
+      }
+    }
+    feed(
+      &mut server,
+      &update_packet(&[(0, 0, 0, 0, ENC_XINERAMA, payload)]),
+    )
+    .await;
+    let mut frame = FullFrame::blank(8, 8);
+    let event = reader.poll(&mut frame).await.unwrap();
+    assert!(event.frame);
+    assert_eq!(
+      event.screens,
+      Some(vec![
+        ScreenRect {
+          x: 0,
+          y: 0,
+          width: 800,
+          height: 600
+        },
+        ScreenRect {
+          x: 800,
+          y: 0,
+          width: 1024,
+          height: 768
+        }
+      ])
+    );
+  }
+}
+
+#[cfg(test)]
+mod vencrypt_tests {
+  use super::*;
+
+  /// The VeNCrypt 0.2 wire flow: the server sends its version first, the
+  /// client echoes it, reads the 1-byte accept flag, then a 1-byte count and
+  /// **u32** sub-types, and answers with a u32. The old implementation sent a
+  /// client-first init, skipped the accept flag and parsed 1-byte sub-types —
+  /// none of which any conforming server accepts.
+  #[tokio::test]
+  async fn vencrypt_02_negotiates_vnc_auth() {
+    let (client, mut server) = tokio::io::duplex(4096);
+    let mut rfbc = RfbClient {
+      stream: Box::new(client),
+      stage: HandshakeStage::Protocol,
+      width: 0,
+      height: 0,
+      pixel_format: PixelFormat::bgra32(),
+      connected: false,
+    };
+
+    let server_task = tokio::spawn(async move {
+      server.write_all(&[0, 2]).await.unwrap(); // server version 0.2
+      let mut echo = [0u8; 2];
+      server.read_exact(&mut echo).await.unwrap();
+      assert_eq!(echo, [0, 2]);
+      server.write_all(&[0]).await.unwrap(); // version accepted
+      server.write_all(&[1]).await.unwrap(); // one sub-type
+      server.write_all(&2u32.to_be_bytes()).await.unwrap(); // VncAuth
+      let mut chosen = [0u8; 4];
+      server.read_exact(&mut chosen).await.unwrap();
+      assert_eq!(u32::from_be_bytes(chosen), 2);
+      let challenge: [u8; 16] = std::array::from_fn(|i| (i + 1) as u8);
+      server.write_all(&challenge).await.unwrap();
+      let mut response = [0u8; 16];
+      server.read_exact(&mut response).await.unwrap();
+      server.write_all(&0u32.to_be_bytes()).await.unwrap(); // SecurityResult
+      response
+    });
+
+    rfbc.do_vencrypt_handshake(Some("ubuntu")).await.unwrap();
+    let response = server_task.await.unwrap();
+    let hex: String = response.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, "915c219135ca68fb88f7a7e08e197cc6");
+  }
+
+  #[tokio::test]
+  async fn vencrypt_declines_an_old_server_version() {
+    let (client, mut server) = tokio::io::duplex(1024);
+    let mut rfbc = RfbClient {
+      stream: Box::new(client),
+      stage: HandshakeStage::Protocol,
+      width: 0,
+      height: 0,
+      pixel_format: PixelFormat::bgra32(),
+      connected: false,
+    };
+    let server_task = tokio::spawn(async move {
+      server.write_all(&[0, 1]).await.unwrap(); // server 0.1
+      let mut decline = [0u8; 2];
+      server.read_exact(&mut decline).await.unwrap();
+      assert_eq!(decline, [0, 0]);
+    });
+    let err = rfbc.do_vencrypt_handshake(None).await.unwrap_err();
+    assert!(err.contains("Unsupported VeNCrypt version"), "{err}");
+    server_task.await.unwrap();
+  }
+
+  /// X509Vnc end to end: real TLS handshake over the duplex with a
+  /// self-signed certificate (accepted by the fingerprint-only verifier),
+  /// then the VNC Auth challenge inside TLS.
+  #[tokio::test]
+  async fn vencrypt_x509_vnc_runs_tls_then_vnc_auth() {
+    use std::sync::Arc;
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+    let key_der =
+      rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+      rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+    let (client, mut server) = tokio::io::duplex(65536);
+    let mut rfbc = RfbClient {
+      stream: Box::new(client),
+      stage: HandshakeStage::Protocol,
+      width: 0,
+      height: 0,
+      pixel_format: PixelFormat::bgra32(),
+      connected: false,
+    };
+
+    let server_task = tokio::spawn(async move {
+      server.write_all(&[0, 2]).await.unwrap();
+      let mut echo = [0u8; 2];
+      server.read_exact(&mut echo).await.unwrap();
+      assert_eq!(echo, [0, 2]);
+      server.write_all(&[0]).await.unwrap(); // version OK
+      server.write_all(&[1]).await.unwrap(); // one sub-type
+      server
+        .write_all(&VENCRYPT_X509_VNC.to_be_bytes())
+        .await
+        .unwrap();
+      let mut chosen = [0u8; 4];
+      server.read_exact(&mut chosen).await.unwrap();
+      assert_eq!(u32::from_be_bytes(chosen), VENCRYPT_X509_VNC);
+      server.write_all(&[1]).await.unwrap(); // TLS ready
+
+      let mut tls = acceptor.accept(server).await.unwrap();
+      let challenge: [u8; 16] = std::array::from_fn(|i| (i + 1) as u8);
+      tls.write_all(&challenge).await.unwrap();
+      let mut response = [0u8; 16];
+      tls.read_exact(&mut response).await.unwrap();
+      tls.write_all(&0u32.to_be_bytes()).await.unwrap(); // SecurityResult
+      response
+    });
+
+    rfbc.do_vencrypt_handshake(Some("ubuntu")).await.unwrap();
+    let response = server_task.await.unwrap();
+    let hex: String = response.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, "915c219135ca68fb88f7a7e08e197cc6");
+  }
+}
+
+#[cfg(test)]
+mod ard_ra2_tests {
+  use super::*;
+
+  fn hex_bytes(s: &str) -> Vec<u8> {
+    let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    (0..s.len())
+      .step_by(2)
+      .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+      .collect()
+  }
+
+  fn client_with(stream: tokio::io::DuplexStream) -> RfbClient {
+    RfbClient {
+      stream: Box::new(stream),
+      stage: HandshakeStage::Protocol,
+      width: 0,
+      height: 0,
+      pixel_format: PixelFormat::bgra32(),
+      connected: false,
+    }
+  }
+
+  /// Apple ARD (DH type 30): the server-side check derives the same MD5 key
+  /// from the client's public value and decrypts the AES-128-ECB credentials.
+  #[tokio::test]
+  async fn ard_dh_exchanges_credentials() {
+    use aes::cipher::{BlockDecrypt, KeyInit as _};
+    use md5::{Digest as _, Md5};
+    use num_bigint::BigUint;
+
+    // RFC 2409 1024-bit MODP group 2 prime, 128 bytes.
+    let prime = hex_bytes(
+      "FFFFFFFF FFFFFFFF C90FDAA2 2168C234 C4C6628B 80DC1CD1 29024E08 8A67CC74 \
+       020BBEA6 3B139B22 514A0879 8E3404DD EF9519B3 CD3A431B 302B0A6D F25F1437 \
+       4FE1356D 6D51C245 E485B576 625E7EC6 F44C42E9 A637ED6B 0BFF5CB6 F406B7ED \
+       EE386BFB 5A899FA5 AE9F2411 7C4B1FE6 49286651 ECE65381 FFFFFFFF FFFFFFFF",
+    );
+    assert_eq!(prime.len(), 128);
+
+    let (client, mut server) = tokio::io::duplex(8192);
+    let mut rfbc = client_with(client);
+    let server_task = tokio::spawn(async move {
+      let p = BigUint::from_bytes_be(&prime);
+      let g = BigUint::from(2u32);
+      let x = BigUint::from_bytes_be(&[0x11u8; 16]);
+      let server_pub = g.modpow(&x, &p);
+      server.write_all(&2u16.to_be_bytes()).await.unwrap();
+      server
+        .write_all(&(prime.len() as u16).to_be_bytes())
+        .await
+        .unwrap();
+      server.write_all(&prime).await.unwrap();
+      server
+        .write_all(&left_pad(&server_pub.to_bytes_be(), 128))
+        .await
+        .unwrap();
+
+      let mut creds = [0u8; 128];
+      server.read_exact(&mut creds).await.unwrap();
+      let mut client_pub = [0u8; 128];
+      server.read_exact(&mut client_pub).await.unwrap();
+      let shared = BigUint::from_bytes_be(&client_pub).modpow(&x, &p);
+      let key: [u8; 16] = Md5::digest(left_pad(&shared.to_bytes_be(), 128)).into();
+      let cipher = aes::Aes128::new_from_slice(&key).unwrap();
+      for block in creds.as_chunks_mut::<16>().0 {
+        cipher.decrypt_block(block.as_mut_slice().into());
+      }
+      (creds[..5].to_vec(), creds[64..70].to_vec())
+    });
+
+    rfbc
+      .do_ard_auth(Some("secret"), Some("alice"))
+      .await
+      .unwrap();
+    let (user, pass) = server_task.await.unwrap();
+    assert_eq!(&user, b"alice");
+    assert_eq!(&pass, b"secret");
+  }
+
+  /// UltraVNC RA2_256: full RSA-AES handshake plus the credentials over the
+  /// EAX stream. The simulated server verifies the client key hash and
+  /// decrypts the credentials through the same framing.
+  #[tokio::test]
+  async fn ra2_256_exchanges_credentials_over_eax() {
+    use rsa::traits::PublicKeyParts as _;
+
+    let mut rng = rand10::rngs::SysRng;
+    let server_priv = rsa::PrivateKey::new(&mut rng, 1024).unwrap();
+    let server_pub = server_priv.to_public_key();
+    let mod_len = server_pub.size();
+    let server_n = left_pad(&server_pub.n_bytes(), mod_len);
+    let server_e = left_pad(&server_pub.e().to_be_bytes_trimmed_vartime(), mod_len);
+
+    let (client, mut server) = tokio::io::duplex(65536);
+    let mut rfbc = client_with(client);
+    let server_task = tokio::spawn(async move {
+      server.write_all(&1024u32.to_be_bytes()).await.unwrap();
+      server.write_all(&server_n).await.unwrap();
+      server.write_all(&server_e).await.unwrap();
+
+      let mut head = [0u8; 4];
+      server.read_exact(&mut head).await.unwrap();
+      assert_eq!(u32::from_be_bytes(head), 1024);
+      let mut cn = vec![0u8; 128];
+      let mut ce = vec![0u8; 128];
+      server.read_exact(&mut cn).await.unwrap();
+      server.read_exact(&mut ce).await.unwrap();
+      let client_pub = rsa::PublicKey::new(
+        rsa::BoxedUint::from_be_slice(&cn, 1024).unwrap(),
+        rsa::BoxedUint::from_be_slice(&ce, 1024).unwrap(),
+      )
+      .unwrap();
+
+      let mut l = [0u8; 2];
+      server.read_exact(&mut l).await.unwrap();
+      let mut ct = vec![0u8; u16::from_be_bytes(l) as usize];
+      server.read_exact(&mut ct).await.unwrap();
+      let client_random = server_priv.decrypt(rsa::Pkcs1v15Encrypt, &ct).unwrap();
+
+      let mut server_random = vec![0u8; 32];
+      getrandom::fill(&mut server_random).unwrap();
+      let reply = client_pub
+        .encrypt(&mut rng, rsa::Pkcs1v15Encrypt, &server_random)
+        .unwrap();
+      server
+        .write_all(&(reply.len() as u16).to_be_bytes())
+        .await
+        .unwrap();
+      server.write_all(&reply).await.unwrap();
+
+      // Server side of the EAX stream: read = client write, write = client read.
+      let (client_read_key, client_write_key) =
+        ra2_session_keys(256, &client_random, &server_random);
+      let mut eax = EaxFrameIo::new(server, &client_write_key, &client_read_key, 256).unwrap();
+
+      let mut client_hash = vec![0u8; 32];
+      eax.read_exact(&mut client_hash).await.unwrap();
+      assert_eq!(
+        client_hash,
+        ra2_key_hash(256, 1024, &cn, &ce, 1024, &server_n, &server_e)
+      );
+
+      let server_hash = ra2_key_hash(256, 1024, &server_n, &server_e, 1024, &cn, &ce);
+      eax.write_all(&server_hash).await.unwrap();
+      eax.write_all(&[1u8]).await.unwrap(); // RA2UserPass
+
+      let mut ulen = [0u8; 1];
+      eax.read_exact(&mut ulen).await.unwrap();
+      let mut user = vec![0u8; ulen[0] as usize];
+      eax.read_exact(&mut user).await.unwrap();
+      let mut plen = [0u8; 1];
+      eax.read_exact(&mut plen).await.unwrap();
+      let mut pass = vec![0u8; plen[0] as usize];
+      eax.read_exact(&mut pass).await.unwrap();
+      (user, pass)
+    });
+
+    rfbc
+      .do_ra2_auth(Some("hunter2"), Some("bob"), AUTH_RA2_256)
+      .await
+      .unwrap();
+    let (user, pass) = server_task.await.unwrap();
+    assert_eq!(user, b"bob");
+    assert_eq!(pass, b"hunter2");
   }
 }

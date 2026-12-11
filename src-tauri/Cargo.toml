@@ -73,6 +73,18 @@ hmac = "0.12"
 aes = "0.8"
 # RFB (VNC) client: Zlib decompression for Tight encoding.
 flate2 = "1"
+# RFB (VNC) client: VeNCrypt X509 sub-types wrap the socket in TLS.
+rustls = "0.23"
+tokio-rustls = "0.26"
+# RFB (VNC) client: UltraVNC RA2/RA2_256 (RSA key exchange reuses the `rsa`
+# dependency above + AES-EAX framed session) and Apple ARD (DH type 30,
+# MD5-derived AES-128 credentials).
+eax = "0.5"
+num-bigint = "0.5"
+num-traits = "0.2"
+md-5 = "0.10"
+# Random bytes for the RA2 client RSA key and the ARD Diffie-Hellman secret.
+getrandom = "0.3"
 # JPEG decoding for Tight encoding JPEG subtype.
 jpeg-decoder = "0.1"
 # DES for VNC Auth challenge-response — implemented in-tree (see
