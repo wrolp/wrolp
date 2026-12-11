@@ -12,6 +12,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type { TerminalComponentProps } from '../components/terminal/types'
+import type { ConnectionConfig } from '../types'
 
 /**
  * Everything the float window needs about the session it adopts, but cannot read
@@ -34,6 +35,9 @@ export interface FloatTerminalContext {
   localCwd?: string
   localShellType?: string
   localDistro?: string
+  /** VNC / SPICE panes: the saved connection, so the float window opens its own
+   *  canvas session (console sessions are not handed over like terminals). */
+  consoleConfig?: ConnectionConfig
 }
 
 /** Payload of `float-window-closed`, emitted by the backend when a float dies. */

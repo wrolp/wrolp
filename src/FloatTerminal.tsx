@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type MouseEvent as ReactMouseEvent } 
 import { emit, listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { TerminalComponent } from './components/Terminal'
+import { VncCanvas } from './components/VncCanvas'
 import AiChatPanel from './components/AiChatPanel'
 import { Titlebar } from './components/Titlebar'
 import { Icon } from './components/Icon'
@@ -225,6 +226,7 @@ export function FloatTerminal({ tabId }: { tabId: number }) {
   }, [recording, tabId])
 
   const title = context?.title ?? `#${tabId}`
+  const isConsole = context?.tabType === 'vnc' || context?.tabType === 'spice'
   const canReconnect = status === 'disconnected' || status === 'error'
 
   return (
@@ -234,7 +236,24 @@ export function FloatTerminal({ tabId }: { tabId: number }) {
       <Titlebar workspace={<span className="float-tb-title">{title}</span>} />
       <div className="float-body">
         <div className="float-term">
-          {ready && (
+          {ready && isConsole && (
+            // Console panes are canvas sessions, not handed-over terminals: the
+            // float opens its own VNC/SPICE connection from the saved config
+            // (the main window closes its session when the pane is pruned).
+            <VncCanvas
+              tabId={tabId}
+              kind={context?.tabType === 'spice' ? 'spice' : 'vnc'}
+              config={context?.consoleConfig ?? null}
+              reconnectTrigger={reconnectTrigger}
+              onStatusChange={(next, errorMessage) => {
+                setStatus(next)
+                void emit('float-window-status', { tabId, status: next, errorMessage }).catch(
+                  () => {},
+                )
+              }}
+            />
+          )}
+          {ready && !isConsole && (
             <TerminalComponent
               tabId={tabId}
               isActive
@@ -266,7 +285,7 @@ export function FloatTerminal({ tabId }: { tabId: number }) {
             />
           )}
         </div>
-        {aiOpen && (
+        {aiOpen && !isConsole && (
           <>
             {/* The seam: without it the AI column could not be widened, which is
                 worse in a float window than in the main one — there is no other
@@ -340,16 +359,18 @@ export function FloatTerminal({ tabId }: { tabId: number }) {
           </span>
         )}
         <div className="float-actions">
-          <button
-            type="button"
-            className={`float-btn${recording ? ' is-rec' : ''}`}
-            aria-pressed={recording}
-            title={t('statusRecording')}
-            onClick={() => void toggleRecording()}
-          >
-            <span className="dot rec" />
-            <span>{t('statusRecording')}</span>
-          </button>
+          {!isConsole && (
+            <button
+              type="button"
+              className={`float-btn${recording ? ' is-rec' : ''}`}
+              aria-pressed={recording}
+              title={t('statusRecording')}
+              onClick={() => void toggleRecording()}
+            >
+              <span className="dot rec" />
+              <span>{t('statusRecording')}</span>
+            </button>
+          )}
           <button
             type="button"
             className="float-btn"
@@ -360,15 +381,17 @@ export function FloatTerminal({ tabId }: { tabId: number }) {
             <Icon name="refresh" size={12} />
             <span>{t('reconnect')}</span>
           </button>
-          <button
-            type="button"
-            className={`float-btn${aiOpen ? ' is-on' : ''}`}
-            aria-pressed={aiOpen}
-            title={t('aiChatTitle')}
-            onClick={() => setAiOpen((open) => !open)}
-          >
-            <span>{t('aiChatTitle')}</span>
-          </button>
+          {!isConsole && (
+            <button
+              type="button"
+              className={`float-btn${aiOpen ? ' is-on' : ''}`}
+              aria-pressed={aiOpen}
+              title={t('aiChatTitle')}
+              onClick={() => setAiOpen((open) => !open)}
+            >
+              <span>{t('aiChatTitle')}</span>
+            </button>
+          )}
         </div>
       </div>
     </div>

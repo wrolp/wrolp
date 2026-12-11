@@ -252,3 +252,37 @@ test('the seam stops at a usable terminal width, and only there', async ({ page 
     .poll(async () => (await page.locator('.float-term').boundingBox())!.width)
     .toBeGreaterThanOrEqual(115)
 })
+
+test('a floated VNC pane boots its own canvas session', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await installTauriMock(page, {
+    pollVideo: { width: 400, height: 300 },
+    // What the main window leaves behind for a console pane: the saved
+    // connection is what lets the float open its own VNC session.
+    floatContext: {
+      title: 'Lab BMC',
+      tabType: 'vnc',
+      host: '192.168.1.50',
+      consoleConfig: {
+        id: 'v1',
+        name: 'Lab BMC',
+        host: '192.168.1.50',
+        port: 5900,
+        username: '',
+        kind: 'vnc',
+      },
+    },
+  })
+  await page.goto('/?float=terminal&tab=7')
+
+  await expect(page.locator('.float-window-root')).toBeVisible()
+  // A canvas, not a terminal grid.
+  await expect(page.locator('.vnc-canvas')).toBeVisible()
+  await expect(page.locator('.xterm-rows')).toHaveCount(0)
+  // The console session is opened here, from the handed-over config.
+  await expect
+    .poll(async () => (await calls(page, 'connect_vnc')).map((c) => Number(c.args.tabId)))
+    .toContain(7)
+  // Terminal-only controls stay out of a console window.
+  await expect(page.locator('.float-ai')).toHaveCount(0)
+})

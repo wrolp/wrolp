@@ -6186,6 +6186,7 @@ export default function App() {
           localCwd: floatTab?.localShellCwd,
           localShellType: floatTab?.localShellType,
           localDistro: floatTab?.localShellDistro,
+          consoleConfig: floatConn,
         }).catch(() => {})
         const screen = serializeTerminal(tabId)
         if (screen) await putFloatScrollback(tabId, screen).catch(() => {})
