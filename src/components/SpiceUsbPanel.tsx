@@ -3,6 +3,7 @@ import { spiceUsbAttach, spiceUsbDetach, spiceUsbList, spiceUsbState } from '../
 import { useI18n } from '../i18n'
 import type { TranslationKey } from '../i18n/en'
 import type { SpiceUsbDevice, SpiceUsbSnapshot } from '../types'
+import { OverlayScroll } from './OverlayScroll'
 
 interface Props {
   tabId: number
@@ -202,7 +203,7 @@ export function SpiceUsbPanel({ tabId, onClose }: Props) {
       {failure && <div style={{ marginTop: 8, color: '#e6bcbc', lineHeight: 1.5 }}>{failure}</div>}
 
       {available && (
-        <div style={{ marginTop: 8, maxHeight: 240, overflowY: 'auto' }}>
+        <OverlayScroll className="spice-usb-list">
           {devices.length === 0 && !busy && (
             <div style={{ opacity: 0.7 }}>{t('spiceUsbEmpty')}</div>
           )}
@@ -213,7 +214,8 @@ export function SpiceUsbPanel({ tabId, onClose }: Props) {
                 display: 'flex',
                 alignItems: 'center',
                 gap: 8,
-                padding: '4px 0',
+                // Right gutter for the overlay thumb.
+                padding: '4px 10px 4px 0',
                 borderBottom: '1px solid rgba(255,255,255,0.06)',
               }}
             >
@@ -231,11 +233,11 @@ export function SpiceUsbPanel({ tabId, onClose }: Props) {
             </div>
           ))}
           {devices.length > 0 && (
-            <div style={{ marginTop: 6, opacity: 0.6, lineHeight: 1.5 }}>
+            <div style={{ marginTop: 6, paddingRight: 10, opacity: 0.6, lineHeight: 1.5 }}>
               {t('spiceUsbNeedsDriver')}
             </div>
           )}
-        </div>
+        </OverlayScroll>
       )}
     </div>
   )

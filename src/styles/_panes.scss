@@ -1735,6 +1735,21 @@
   }
 }
 
+// USB picker list (`SpiceUsbPanel`). The shared overlay thumb normally appears
+// on hover only; this is a transient popup, so keep the thumb visible whenever
+// the list overflows. `OverlayScroll` hides the native bar and adds drag.
+.spice-usb-list {
+  margin-top: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+
+  // Rows reserve a right-hand gutter so the overlay thumb never sits on the
+  // Connect button (the thumb is pinned to the content box's right edge).
+  .overlay-scrollbar .sidebar-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+  }
+}
+
 // Float-window console toolbar (`VncCanvas` fallback when there is no pane
 // header): a draggable pill. Its grip collapses the row to one button.
 .vnc-float-tools {

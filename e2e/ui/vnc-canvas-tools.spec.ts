@@ -337,6 +337,60 @@ test('the PNG button saves a screenshot through the backend', async ({ page }) =
   expect(args.pngBase64.startsWith('iVBOR')).toBe(true)
 })
 
+test('a long USB device list paints a visible scrollbar', async ({ page }) => {
+  const spiceConn: MockConnection = {
+    id: 's5',
+    name: 'Many USB',
+    host: '192.168.1.64',
+    port: 5900,
+    username: '',
+    kind: 'spice',
+  }
+  const devices = Array.from({ length: 12 }, (_, i) => ({
+    bus: 2,
+    address: i + 1,
+    vendorId: 0x1000 + i,
+    productId: 0x2000 + i,
+    product: `Device ${i + 1}`,
+    manufacturer: 'Vendor',
+    classCode: 0,
+    subclass: 0,
+    protocol: 0,
+    interfaceClasses: [8],
+    speed: 'full',
+  }))
+  await installTauriMock(page, {
+    connections: [spiceConn],
+    pollVideo: { width: 400, height: 300 },
+    spiceUsbAvailable: true,
+    spiceUsbDevices: devices,
+  })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+  await page.locator('.vnc-usb-btn').click()
+
+  const list = page.locator('.spice-usb-list')
+  await expect(list).toBeVisible()
+  await expect.poll(async () => list.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true)
+  // The shared overlay thumb is kept visible (not just on hover) while the
+  // list overflows.
+  const thumb = list.locator('.sidebar-scrollbar-thumb')
+  await expect(thumb).toBeVisible()
+  expect(await thumb.evaluate((el) => getComputedStyle(el).backgroundColor)).not.toBe(
+    'rgba(0, 0, 0, 0)',
+  )
+  // The rows leave a gutter on the right, so the thumb never covers a Connect
+  // button (the thumb is pinned to the content box's right edge).
+  const thumbBox = (await thumb.boundingBox())!
+  const connectBox = (await list.getByRole('button', { name: 'Connect' }).first().boundingBox())!
+  expect(thumbBox.x).toBeGreaterThanOrEqual(connectBox.x + connectBox.width)
+  await list.evaluate((el) => {
+    el.scrollTop = el.scrollHeight
+  })
+  await expect(page.getByText('Device 12')).toBeVisible()
+})
+
 test('the USB picker redirects a host device through the backend', async ({ page }) => {
   const spiceConn: MockConnection = {
     id: 's3',
