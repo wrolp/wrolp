@@ -4892,7 +4892,10 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   const [ghostSuggestGlobal, setGhostSuggestGlobal] = useState(
     () => readSetting('terminal.ghostSuggest')?.value === true,
   )
-  const ghostSuggestEnabled = ghostSuggestGlobal && !isSerial && !isBmc
+  // Serial consoles have no line editor to complete into. A BMC's SOL session
+  // does: it reaches a real shell prompt over the wire, so ghost completion
+  // applies there as well (an early-BIOS console simply never projects a line).
+  const ghostSuggestEnabled = ghostSuggestGlobal && !isSerial
   // A serial console has no shell line editor to complete into — Telnet does, so it
   // stays eligible (unlike `cd`, which needs a filesystem).
   // What a plain → takes from a multi-word suggestion: the nearest space-separated
