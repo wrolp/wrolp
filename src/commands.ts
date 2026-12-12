@@ -573,6 +573,11 @@ export async function spicePasteText(tabId: number, text: string): Promise<boole
   return await invoke<boolean>('spice_paste_text', { tabId, text })
 }
 
+/** Save a console screenshot PNG (base64 body, target chosen by the dialog). */
+export async function saveConsoleScreenshot(path: string, pngBase64: string): Promise<void> {
+  await invoke('save_console_screenshot', { path, pngBase64 })
+}
+
 /** SPICE connection diagnostics for the canvas's "connecting" hint. */
 export async function spiceDiagLines(tabId: number): Promise<string[]> {
   return await invoke<string[]>('spice_diag_lines', { tabId })

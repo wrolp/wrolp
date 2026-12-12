@@ -306,6 +306,7 @@ pub fn run() {
       commands::spice_usb_detach,
       commands::read_clipboard_text,
       commands::close_spice,
+      commands::save_console_screenshot,
       commands::open_local_shell,
       commands::local_send_input,
       commands::local_resize,

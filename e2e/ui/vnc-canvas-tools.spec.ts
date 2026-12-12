@@ -214,6 +214,36 @@ test('a read-only SPICE console shows the badge and sends no input', async ({ pa
   expect(cmds).not.toContain('spice_input')
 })
 
+test('the PNG button saves a screenshot through the backend', async ({ page }) => {
+  await installTauriMock(page, {
+    connections: [VNC_CONN],
+    pollVideo: { width: 400, height: 300 },
+    dialogPath: 'C:/tmp/console.png',
+  })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+  await expect(page.locator('.vnc-canvas')).toBeVisible()
+  await expect(page.locator('.vnc-shot-btn')).toBeVisible()
+  await expect
+    .poll(async () => (await invokedCalls(page)).filter((c) => c.cmd === 'poll_video').length)
+    .toBeGreaterThan(0)
+
+  await page.locator('.vnc-shot-btn').click()
+  await expect
+    .poll(async () => {
+      const call = (await invokedCalls(page))
+        .filter((c) => c.cmd === 'save_console_screenshot')
+        .pop()
+      return call ? call.args.path : null
+    })
+    .toBe('C:/tmp/console.png')
+  const args = (await invokedCalls(page)).filter((c) => c.cmd === 'save_console_screenshot').pop()
+    ?.args as Record<string, string>
+  // PNG magic ("\x89PNG") in base64.
+  expect(args.pngBase64.startsWith('iVBOR')).toBe(true)
+})
+
 test('the USB picker redirects a host device through the backend', async ({ page }) => {
   const spiceConn: MockConnection = {
     id: 's3',

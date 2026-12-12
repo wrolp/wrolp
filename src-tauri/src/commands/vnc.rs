@@ -780,3 +780,19 @@ pub async fn close_vnc(state: tauri::State<'_, AppState>, tab_id: u32) -> Result
   }
   Ok(())
 }
+
+/// Write a console screenshot the user picked in the frontend's save dialog.
+///
+/// The canvas captures its own framebuffer (WebGL or 2D) and hands over a PNG
+/// data URL's base64 body; only the file write lives here, so the dialog and
+/// the pixel source stay in one place.
+#[tauri::command]
+pub async fn save_console_screenshot(path: String, png_base64: String) -> Result<(), String> {
+  use base64::Engine as _;
+  let bytes = base64::engine::general_purpose::STANDARD
+    .decode(png_base64.as_bytes())
+    .map_err(|e| format!("invalid screenshot data: {e}"))?;
+  tokio::fs::write(&path, bytes)
+    .await
+    .map_err(|e| format!("could not write {path}: {e}"))
+}

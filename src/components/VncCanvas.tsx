@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import type { CSSProperties } from 'react'
 import { base64 } from 'rfc4648'
+import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { SpiceUsbPanel } from './SpiceUsbPanel'
 import {
   closeSpice,
@@ -10,6 +11,7 @@ import {
   pollSpiceFrame,
   pollVideo,
   readClipboardText,
+  saveConsoleScreenshot,
   spiceDiagLines,
   spiceInput,
   spicePasteText,
@@ -141,6 +143,9 @@ function createFrameRenderer(cv: HTMLCanvasElement, allowGl: boolean): FrameRend
         depth: false,
         stencil: false,
         premultipliedAlpha: false,
+        // Screenshots read the canvas back after compositing; without this the
+        // drawing buffer is cleared and toDataURL would be black.
+        preserveDrawingBuffer: true,
       })
     : null
   if (gl) {
@@ -251,6 +256,7 @@ export function VncCanvas({
   const [screens, setScreens] = useState<VncScreenRect[]>([])
   const [screenIndex, setScreenIndex] = useState<number | null>(null)
   const [usbOpen, setUsbOpen] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
   const screensKeyRef = useRef('')
   // Keep the last known aspect ratio during an in-place reconnect. The old
   // bitmap remains visible under the connecting hint and must not be stretched
@@ -1050,6 +1056,47 @@ export function VncCanvas({
     }
   }, [tabId, kind, eventToKeyCode, sendInput, pasteHostClipboard, viewOnly])
 
+  // --- screenshot ---
+
+  useEffect(() => {
+    if (!notice) return
+    const id = window.setTimeout(() => setNotice(null), 3000)
+    return () => window.clearTimeout(id)
+  }, [notice])
+
+  /**
+   * Copy the framebuffer into a PNG and let the user pick where to save it.
+   * The canvas keeps the full remote desktop even when the stage is cropped to
+   * one screen, so the screenshot is the whole console.
+   */
+  const takeScreenshot = useCallback(async () => {
+    const cv = canvasRef.current
+    if (!cv || !cv.width || !cv.height) return
+    const off = document.createElement('canvas')
+    off.width = cv.width
+    off.height = cv.height
+    const ctx = off.getContext('2d')
+    if (!ctx) return
+    // Blank areas are transparent in the GL drawing buffer; a screenshot
+    // should show a console, not an alpha channel.
+    ctx.fillStyle = '#000'
+    ctx.fillRect(0, 0, off.width, off.height)
+    ctx.drawImage(cv, 0, 0)
+    const target = await saveDialog({
+      title: t('consoleScreenshot'),
+      defaultPath: `console-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.png`,
+      filters: [{ name: 'PNG', extensions: ['png'] }],
+    })
+    if (!target) return
+    const body = off.toDataURL('image/png').split(',')[1] ?? ''
+    try {
+      await saveConsoleScreenshot(target as string, body)
+      setNotice(t('consoleScreenshotSaved'))
+    } catch (e) {
+      setNotice(String(e))
+    }
+  }, [t])
+
   // --- pointer handlers ---
 
   const canvasCoords = useCallback(
@@ -1323,6 +1370,25 @@ export function VncCanvas({
           {t('vncViewOnlyBadge')}
         </div>
       )}
+      {notice && (
+        <div
+          style={{
+            position: 'absolute',
+            left: 8,
+            bottom: 76,
+            zIndex: 1,
+            padding: '2px 8px',
+            fontSize: 11,
+            color: '#ddd',
+            background: 'rgba(32,32,32,0.78)',
+            border: '1px solid rgba(255,255,255,0.18)',
+            borderRadius: 4,
+            pointerEvents: 'none',
+          }}
+        >
+          {notice}
+        </div>
+      )}
       {layoutFrame && (
         // Zoom control: fit ↔ explicit factor. The percentage doubles as the
         // "actual size" button; −/+ step around the current effective scale.
@@ -1411,6 +1477,28 @@ export function VncCanvas({
               gap: 6,
             }}
           >
+            <button
+              type="button"
+              className="vnc-shot-btn"
+              title={t('consoleScreenshot')}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={(e) => {
+                e.stopPropagation()
+                void takeScreenshot()
+              }}
+              style={{
+                padding: '3px 10px',
+                fontSize: 12,
+                lineHeight: 1.6,
+                color: '#ddd',
+                background: 'rgba(32,32,32,0.78)',
+                border: '1px solid rgba(255,255,255,0.18)',
+                borderRadius: 4,
+                cursor: 'pointer',
+              }}
+            >
+              {t('consoleScreenshotShort')}
+            </button>
             {kind === 'spice' && (
               <button
                 type="button"
