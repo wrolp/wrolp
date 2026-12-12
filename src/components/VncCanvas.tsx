@@ -266,7 +266,12 @@ export function VncCanvas({
   // Float windows have no pane header: their console toolbar is a draggable
   // pill that collapses to a single grip button.
   const [floatToolsCollapsed, setFloatToolsCollapsed] = useState(false)
-  const [floatToolsPos, setFloatToolsPos] = useState<{ x: number; y: number } | null>(null)
+  // Anchored to the edge the grip was left on: `right` keeps the grip at the
+  // right end (tools to its left), `left` mirrors that on the left edge.
+  // `null` means the default top-right corner.
+  const [floatToolsPos, setFloatToolsPos] = useState<
+    { top: number; left: number } | { top: number; right: number } | null
+  >(null)
   const [floatToolsDragging, setFloatToolsDragging] = useState(false)
   const floatToolsRef = useRef<HTMLDivElement | null>(null)
   const overlayDragRef = useRef(false)
@@ -1295,20 +1300,24 @@ export function VncCanvas({
     }
   }, [panMode, overflows])
 
-  // Expanding the float toolbar makes it wider; pull a dragged pill back inside
-  // the canvas instead of letting it hang off the edge.
+  // Expanding the float toolbar makes it wider; pull the anchored box back
+  // inside the canvas so neither edge (nor the grip) can hang off it.
   useEffect(() => {
     const id = requestAnimationFrame(() => {
       const container = containerRef.current
       const el = floatToolsRef.current
       if (!container || !el) return
-      const maxX = Math.max(4, container.clientWidth - el.offsetWidth - 4)
-      const maxY = Math.max(4, container.clientHeight - el.offsetHeight - 4)
+      const maxTop = Math.max(4, container.clientHeight - el.offsetHeight - 4)
+      const maxLeft = Math.max(4, container.clientWidth - el.offsetWidth - 4)
       setFloatToolsPos((pos) => {
         if (!pos) return pos
-        const x = Math.min(pos.x, maxX)
-        const y = Math.min(pos.y, maxY)
-        return x === pos.x && y === pos.y ? pos : { x, y }
+        const top = Math.min(pos.top, maxTop)
+        if ('right' in pos) {
+          const right = Math.min(Math.max(4, container.clientWidth - 4 - el.offsetWidth), pos.right)
+          return top === pos.top && right === pos.right ? pos : { top, right }
+        }
+        const left = Math.min(maxLeft, Math.max(4, pos.left))
+        return top === pos.top && left === pos.left ? pos : { top, left }
       })
     })
     return () => cancelAnimationFrame(id)
@@ -1354,34 +1363,81 @@ export function VncCanvas({
     e.stopPropagation()
     const boxRect = box.getBoundingClientRect()
     const containerRect = container.getBoundingClientRect()
-    const originX = boxRect.left - containerRect.left
-    const originY = boxRect.top - containerRect.top
+    const grip = e.currentTarget.getBoundingClientRect()
+    const gripRect = { left: grip.left, right: grip.right, top: grip.top }
+    // A null position is the default top-right corner, i.e. right-anchored.
+    const anchoredRight = floatToolsPos === null || 'right' in floatToolsPos
+    const originTop = boxRect.top - containerRect.top
+    const originLeft = boxRect.left - containerRect.left
     const drag = { startX: e.clientX, startY: e.clientY, moved: false }
     overlayDragRef.current = true
     setFloatToolsDragging(true)
-    setFloatToolsPos({ x: originX, y: originY })
+    setFloatToolsPos(
+      anchoredRight
+        ? { top: originTop, right: containerRect.right - boxRect.right }
+        : { top: originTop, left: originLeft },
+    )
     const move = (ev: globalThis.MouseEvent) => {
       const dx = ev.clientX - drag.startX
       const dy = ev.clientY - drag.startY
       if (!drag.moved && Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true
       if (!drag.moved) return
-      const maxX = Math.max(4, container.clientWidth - box.offsetWidth - 4)
-      const maxY = Math.max(4, container.clientHeight - box.offsetHeight - 4)
-      setFloatToolsPos({
-        x: Math.min(maxX, Math.max(4, originX + dx)),
-        y: Math.min(maxY, Math.max(4, originY + dy)),
-      })
+      const maxLeft = Math.max(4, container.clientWidth - box.offsetWidth - 4)
+      const left = Math.min(maxLeft, Math.max(4, originLeft + dx))
+      const maxTop = Math.max(4, container.clientHeight - box.offsetHeight - 4)
+      const top = Math.min(maxTop, Math.max(4, originTop + dy))
+      setFloatToolsPos(
+        anchoredRight
+          ? { top, right: container.clientWidth - left - box.offsetWidth }
+          : { top, left },
+      )
     }
     const up = () => {
       overlayDragRef.current = false
       setFloatToolsDragging(false)
       window.removeEventListener('mousemove', move)
       window.removeEventListener('mouseup', up)
-      if (!drag.moved) setFloatToolsCollapsed((collapsed) => !collapsed)
+      if (drag.moved) return
+      // Toggle with the grip pinned where it was clicked: the tools open on
+      // the side with more room, so an edge grip never drags them off-screen.
+      const center = (gripRect.left + gripRect.right) / 2 - containerRect.left
+      const gripRight = center > containerRect.width / 2
+      const top = gripRect.top - containerRect.top
+      setFloatToolsPos(
+        gripRight
+          ? { top, right: containerRect.right - gripRect.right }
+          : { top, left: gripRect.left - containerRect.left },
+      )
+      setFloatToolsCollapsed((collapsed) => !collapsed)
     }
     window.addEventListener('mousemove', move)
     window.addEventListener('mouseup', up)
   }
+
+  // Grip on the right whenever the toolbar is docked to the right edge, so the
+  // tools open to its left and the grip itself stays put.
+  const floatGripRight = floatToolsPos === null || 'right' in floatToolsPos
+  const floatToolsGrip = (
+    <button
+      type="button"
+      className="vnc-float-tools-toggle"
+      title={t('consoleToolsHint')}
+      aria-expanded={!floatToolsCollapsed}
+      onMouseDown={startFloatToolsDrag}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          setFloatToolsCollapsed((collapsed) => !collapsed)
+        }
+      }}
+      style={{
+        ...(toolStyle ?? {}),
+        cursor: floatToolsDragging ? 'grabbing' : 'grab',
+      }}
+    >
+      ⋯
+    </button>
+  )
 
   const consoleToolbar = (
     <>
@@ -1737,7 +1793,8 @@ export function VncCanvas({
             createPortal(consoleToolbar, toolbarHost)
           ) : (
             // Floated windows have no pane header: the toolbar becomes a
-            // draggable pill whose grip collapses it to a single button.
+            // draggable pill whose grip collapses it. The tools open on the
+            // inside of the docked edge, so the grip stays where it was left.
             <div
               ref={floatToolsRef}
               className={`vnc-float-tools${floatToolsDragging ? ' is-dragging' : ''}`}
@@ -1745,30 +1802,20 @@ export function VncCanvas({
                 position: 'absolute',
                 zIndex: 3,
                 ...(floatToolsPos
-                  ? { left: floatToolsPos.x, top: floatToolsPos.y }
+                  ? {
+                      top: floatToolsPos.top,
+                      ...('right' in floatToolsPos
+                        ? { right: floatToolsPos.right }
+                        : { left: floatToolsPos.left }),
+                    }
                   : { top: 8, right: 8 }),
               }}
             >
-              <button
-                type="button"
-                className="vnc-float-tools-toggle"
-                title={t('consoleToolsHint')}
-                aria-expanded={!floatToolsCollapsed}
-                onMouseDown={startFloatToolsDrag}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault()
-                    setFloatToolsCollapsed((collapsed) => !collapsed)
-                  }
-                }}
-                style={{
-                  ...(toolStyle ?? {}),
-                  cursor: floatToolsDragging ? 'grabbing' : 'grab',
-                }}
-              >
-                ⋯
-              </button>
-              {!floatToolsCollapsed && (
+              {floatGripRight && !floatToolsCollapsed && (
+                <div className="vnc-float-tools-items">{consoleToolbar}</div>
+              )}
+              {floatToolsGrip}
+              {!floatGripRight && !floatToolsCollapsed && (
                 <div className="vnc-float-tools-items">{consoleToolbar}</div>
               )}
             </div>

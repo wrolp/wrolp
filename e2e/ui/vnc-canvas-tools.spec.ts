@@ -150,13 +150,23 @@ test('a floated console collapses its toolbar to one draggable button', async ({
 
   const toggle = page.locator('.vnc-float-tools-toggle')
   await expect(toggle).toBeVisible()
-  // Expanded by default: the console actions sit next to the grip.
+  // Expanded by default, docked to the right: the tools open to the LEFT of
+  // the grip, so the grip itself stays on the edge.
   await expect(page.locator('.vnc-shot-btn')).toBeVisible()
+  const containerBox = (await page.locator('.vnc-container').boundingBox())!
+  const expandedGrip = (await toggle.boundingBox())!
+  const expandedTool = (await page.locator('.vnc-shot-btn').boundingBox())!
+  expect(expandedGrip.x).toBeGreaterThan(expandedTool.x)
+  expect(containerBox.x + containerBox.width - (expandedGrip.x + expandedGrip.width)).toBeLessThan(
+    10,
+  )
 
-  // One click collapses the row to the grip button alone.
+  // One click collapses the row to the grip button alone — without moving it.
   await toggle.click()
   await expect(toggle).toHaveAttribute('aria-expanded', 'false')
   await expect(page.locator('.vnc-shot-btn')).toHaveCount(0)
+  const collapsedGrip = (await toggle.boundingBox())!
+  expect(Math.abs(collapsedGrip.x - expandedGrip.x)).toBeLessThan(4)
 
   // Dragging the grip moves it; the press does not count as a click.
   const before = (await toggle.boundingBox())!
@@ -171,10 +181,16 @@ test('a floated console collapses its toolbar to one draggable button', async ({
   expect(after.y).toBeGreaterThan(before.y + 40)
   await expect(toggle).toHaveAttribute('aria-expanded', 'false')
 
-  // Clicking again brings the actions back.
+  // Clicking again brings the actions back; the grip itself does not move and
+  // the tools open on the inside (left of it, since it is past the midpoint).
+  const beforeExpand = (await toggle.boundingBox())!
   await toggle.click()
   await expect(toggle).toHaveAttribute('aria-expanded', 'true')
   await expect(page.locator('.vnc-shot-btn')).toBeVisible()
+  const reGrip = (await toggle.boundingBox())!
+  const reTool = (await page.locator('.vnc-shot-btn').boundingBox())!
+  expect(Math.abs(reGrip.x - beforeExpand.x)).toBeLessThan(4)
+  expect(reGrip.x).toBeGreaterThan(reTool.x)
 })
 
 test('a read-only VNC console sends no input and shows the badge', async ({ page }) => {
