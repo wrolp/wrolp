@@ -8,6 +8,10 @@ import { OverlayScroll } from './OverlayScroll'
 interface Props {
   tabId: number
   onClose: () => void
+  /** Distance from the canvas top. A pane header above the canvas needs only a
+   *  few pixels; a float window's overlay toolbar sits inside it, so the panel
+   *  clears that toolbar instead. */
+  offsetTop?: number
 }
 
 const hex = (value: number) => value.toString(16).padStart(4, '0')
@@ -76,7 +80,7 @@ const buttonStyle = {
  * the redirect state because attach errors surface asynchronously (the device
  * may refuse to open until a WinUSB driver is bound).
  */
-export function SpiceUsbPanel({ tabId, onClose }: Props) {
+export function SpiceUsbPanel({ tabId, onClose, offsetTop = 44 }: Props) {
   const { t } = useI18n()
   const [snapshot, setSnapshot] = useState<SpiceUsbSnapshot | null>(null)
   const [devices, setDevices] = useState<SpiceUsbDevice[]>([])
@@ -143,7 +147,7 @@ export function SpiceUsbPanel({ tabId, onClose }: Props) {
       onMouseDown={(e) => e.stopPropagation()}
       style={{
         position: 'absolute',
-        top: 44,
+        top: offsetTop,
         right: 8,
         width: 340,
         maxWidth: '92%',

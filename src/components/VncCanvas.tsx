@@ -1774,13 +1774,23 @@ export function VncCanvas({
             </div>
           )}
           {usbOpen && kind === 'spice' && (
-            <SpiceUsbPanel tabId={tabId} onClose={() => setUsbOpen(false)} />
+            <SpiceUsbPanel
+              tabId={tabId}
+              onClose={() => setUsbOpen(false)}
+              // In the pane header the button sits above the canvas, so the
+              // panel hangs right below it; a float window's overlay toolbar
+              // is inside the canvas and must be cleared.
+              offsetTop={headerMounted ? 4 : 44}
+            />
           )}
           {!viewOnly && keysMenuOpen && (
             <div
               style={{
                 position: 'absolute',
-                top: 40,
+                // Header-mounted buttons live above the canvas, so the menu
+                // hangs just below the title bar; the float toolbar is inside
+                // the canvas and needs clearing.
+                top: headerMounted ? 4 : 40,
                 right: 8,
                 zIndex: 3,
                 display: 'flex',

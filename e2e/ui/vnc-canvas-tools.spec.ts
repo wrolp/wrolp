@@ -26,6 +26,14 @@ test('the send-keys menu pushes a chord through vnc_send_key', async ({ page }) 
   const button = page.locator('.vnc-keys-btn')
   await expect(button).toBeVisible()
   await button.click()
+  // The menu hangs directly under the pane title bar (the button lives there
+  // now), not 40px down inside the canvas.
+  const headerBox = (await page.locator('.term-pane-header').boundingBox())!
+  const menuBox = (await page
+    .locator('button', { hasText: 'Ctrl+Alt+Del' })
+    .locator('xpath=..')
+    .boundingBox())!
+  expect(menuBox.y - (headerBox.y + headerBox.height)).toBeLessThanOrEqual(8)
   await page.locator('button', { hasText: 'Ctrl+Alt+Del' }).click()
 
   // Ctrl, Alt, Del down in order; released in reverse order a beat later.
@@ -231,6 +239,14 @@ test('the send-keys menu pushes SPICE chords as scancodes', async ({ page }) => 
   const button = page.locator('.vnc-keys-btn')
   await expect(button).toBeVisible()
   await button.click()
+  // The menu hangs directly under the pane title bar (the button lives there
+  // now), not 40px down inside the canvas.
+  const headerBox = (await page.locator('.term-pane-header').boundingBox())!
+  const menuBox = (await page
+    .locator('button', { hasText: 'Ctrl+Alt+Del' })
+    .locator('xpath=..')
+    .boundingBox())!
+  expect(menuBox.y - (headerBox.y + headerBox.height)).toBeLessThanOrEqual(8)
   await page.locator('button', { hasText: 'Ctrl+Alt+Del' }).click()
 
   // Down Ctrl, Alt, Del (0x1d, 0x38, 0x153) then released in reverse order,
@@ -455,6 +471,10 @@ test('the USB picker redirects a host device through the backend', async ({ page
   await page.locator('.vnc-usb-btn').click()
   const panel = page.locator('.spice-usb-panel')
   await expect(panel).toBeVisible()
+  // Same anchoring as the keys menu: right below the pane title bar.
+  const headerBox = (await page.locator('.term-pane-header').boundingBox())!
+  const panelBox = (await panel.boundingBox())!
+  expect(panelBox.y - (headerBox.y + headerBox.height)).toBeLessThanOrEqual(8)
   await expect(panel.getByText('USB Receiver', { exact: false })).toBeVisible()
   await expect(panel.getByText('Cruzer', { exact: false })).toBeVisible()
   // Serial and interface-class labels distinguish otherwise identical rows…
