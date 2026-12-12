@@ -76,6 +76,12 @@ test('the collapsed drawer is one band tall, on whichever side it is docked', as
   expect(collapsed!.height).toBeGreaterThan(300)
 })
 
+test('the tab strip is a compact band above the panes', async ({ page }) => {
+  await boot(page)
+  const tabBar = (await page.locator('.tab-bar').boundingBox())!
+  expect(tabBar.height).toBeCloseTo(34, 0)
+})
+
 test('the disclosure control is a button that reports its state', async ({ page }) => {
   await boot(page, JSON.stringify({ bottomPanel: { visible: false, pos: 'bottom', size: 200 } }))
   // Located by class, not by name: its accessible name is the action it offers

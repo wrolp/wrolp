@@ -4,7 +4,7 @@ import { useI18n } from '../i18n'
 import type { TranslationKey } from '../i18n/en'
 
 /**
- * The 52px activity rail — v8's replacement for "stack every sidebar section
+ * The 40px activity rail — v8's replacement for "stack every sidebar section
  * vertically". Each mode owns the mode panel next to it; only one is mounted at
  * a time, which is why the collapsed/expanded plumbing the old stacked sidebar
  * needed is gone.
@@ -68,7 +68,7 @@ export function ActivityRail({
             aria-current={mode === m.mode ? 'true' : undefined}
             onClick={() => onModeChange(m.mode)}
           >
-            <Icon name={m.icon} size={18} />
+            <Icon name={m.icon} size={15} />
           </button>
         ))}
       </div>
@@ -80,7 +80,7 @@ export function ActivityRail({
           aria-label={t('titlebarSettings')}
           onClick={onSettings}
         >
-          <Icon name="settings" size={18} />
+          <Icon name="settings" size={15} />
         </button>
       </div>
     </nav>
