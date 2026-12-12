@@ -6922,7 +6922,9 @@ export default function App() {
         const newWidth = side === 'right' ? startWidth - delta : startWidth + delta
         updateLayout((l) => ({
           ...l,
-          sidebar: { ...l.sidebar, width: Math.max(160, Math.min(500, newWidth)) },
+          // No artificial min/max: the width may go as small or as wide as the
+          // window itself, and the drag is the user's call.
+          sidebar: { ...l.sidebar, width: Math.max(0, Math.min(window.innerWidth, newWidth)) },
         }))
       }
 
@@ -7042,7 +7044,8 @@ export default function App() {
           layout.inspector.side === 'right' ? fixedEdge - ev.clientX : ev.clientX - fixedEdge
         updateLayout((l) => ({
           ...l,
-          inspector: { ...l.inspector, width: Math.max(240, Math.min(640, delta)) },
+          // Same freedom as the sidebar: only the window bounds the column.
+          inspector: { ...l.inspector, width: Math.max(0, Math.min(window.innerWidth, delta)) },
         }))
       }
       const handleMouseUp = () => {
