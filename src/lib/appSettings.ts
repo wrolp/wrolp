@@ -459,14 +459,15 @@ const DEFS: SettingDef[] = [
     values: ['word', 'all'],
     group: 'terminal',
     default: 'word',
-    // How far one → takes from a multi-word suggestion. `word` (the default) types
-    // the nearest space-separated part, so `git status -sb` is walked a press at a
-    // time and a mistaken word stops the walk where it is wrong; `all` finishes the
-    // command in one press. `End` always takes the other half, so both actions stay
-    // reachable however this is set, and a list pick is always `all`.
+    // How far one → takes from a multi-word suggestion. `word` (the default)
+    // finishes the word at the caret and never starts a new argument — a flag the
+    // line does not already have cannot be appended unnoticed (BUGS.md B83);
+    // `all` finishes the command in one press. `End` always takes the other half,
+    // so both actions stay reachable however this is set, and a list pick is
+    // always `all`.
     storage: { kind: 'localStorage', key: TERMINAL_APPEARANCE_KEYS.ghostAccept },
     describe:
-      'What the right arrow applies from a ghost command suggestion: "word" the nearest space-separated part (End applies the whole tail), or "all" the whole tail at once (End applies just the next part).',
+      'What the right arrow applies from a ghost command suggestion: "word" the word at the caret (End applies the whole command), or "all" the whole command at once (End applies just the current word).',
   },
   {
     key: 'terminal.continuationSymbol',

@@ -805,16 +805,17 @@ const en = {
   // rest, Alt+/ opens the list; Tab always belongs to the shell).
   termGhostSuggest: 'Command completion',
   termGhostSuggestTitle:
-    'While you type, the likeliest command continues the line in grey after the caret — inferred from what has been run here, the persisted history, the commands you added (the command list and the command sets) and what is installed on this device. → types the nearest part of the tail, End the rest; Alt+/ opens the candidate list, where ↑↓ pick and Enter/click puts the whole command on the input line. Inserted, never run. Tab is never taken — it stays the shell’s own completion.',
+    'While you type, the likeliest command continues the line in grey after the caret — inferred from what has been run here, the persisted history, the commands you added (the command list and the command sets) and what is installed on this device. → finishes the word at the caret, End types the rest; Alt+/ opens the candidate list, where ↑↓ pick and Enter/click puts the whole command on the input line. Inserted, never run. Tab is never taken — it stays the shell’s own completion.',
   termGhostSuggestHelp:
     'On by default; the terminal’s right-click menu toggles it too. Serial consoles are left out — they have no line editor to complete into.',
   termGhostAccept: 'Right arrow applies',
-  termGhostAcceptWord: 'the nearest part (End = whole command)',
-  termGhostAcceptAll: 'the whole command (End = nearest part)',
+  termGhostAcceptWord: 'the word at the caret (End = whole command)',
+  termGhostAcceptAll: 'the whole command (End = nearest word)',
   termGhostAcceptHelp:
-    'A part is one space-separated word: `git status -sb` typed as `git s` takes `tatus`, then ` -sb`, then nothing — so a walk stops where a completion goes wrong. A pick from the candidate list always puts the whole command on the line.',
+    '→ finishes the word you are in; it never starts a new argument, so a flag the line does not already have cannot slip in unnoticed. The rest of a multi-word suggestion stays offered — End types it, and a pick from the candidate list always puts the whole command on the line.',
   ghostSuggest: 'Command candidates',
-  ghostSuggestHint: '→ next part · End whole · ↑↓ pick · Enter insert · Alt+/ list all · Esc close',
+  ghostSuggestHint:
+    '→ finish word · End whole · ↑↓ pick · Enter insert · Alt+/ list all · Esc close',
   ghostSuggestMore:
     '{count} more not shown — keep typing to narrow, or Alt+/ for the full list · {keys}',
   ghostSrcHistory: 'history',

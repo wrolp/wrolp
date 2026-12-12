@@ -764,16 +764,16 @@ const zh: Partial<Record<TranslationKey, string>> = {
   // 幽灵命令补全（→ 写入灰色尾巴最近的一段，End 写其余，Alt+/ 打开候选列表；Tab 始终归 shell）
   termGhostSuggest: '命令补全',
   termGhostSuggestTitle:
-    '输入时用灰色尾巴在光标后面接出最可能的那条命令 —— 候选来自本终端执行过的命令、跨终端历史、你自己添加的命令（命令列表与命令集），以及这台设备上装了哪些命令。→ 写入尾巴最近的一段，End 写完其余；Alt+/ 打开候选列表，↑↓ 选择，Enter/点击把整条命令放到输入行 —— 只插入，不执行。不接管 Tab，那是 shell 自己的补全。',
+    '输入时用灰色尾巴在光标后面接出最可能的那条命令 —— 候选来自本终端执行过的命令、跨终端历史、你自己添加的命令（命令列表与命令集），以及这台设备上装了哪些命令。→ 补全光标所在的一段，End 写入其余；Alt+/ 打开候选列表，↑↓ 选择，Enter/点击把整条命令放到输入行 —— 只插入，不执行。不接管 Tab，那是 shell 自己的补全。',
   termGhostSuggestHelp:
     '默认开启；终端右键菜单同样可以开关。串口会话不提供 —— 它没有可补全的行编辑器。',
   termGhostAccept: '右箭头应用',
-  termGhostAcceptWord: '最近的一段（End = 整条）',
+  termGhostAcceptWord: '光标所在的一段（End = 整条）',
   termGhostAcceptAll: '整条（End = 最近的一段）',
   termGhostAcceptHelp:
-    '一段就是空格分隔的一个词：`git s` 补 `git status -sb` 时，先取 `tatus`，再取 ` -sb`，之后就没有了 —— 补错的地方可以随时停住。从候选列表里选择则始终把整条命令放到输入行。',
+    '→ 只补全光标所在的那一段，不会自行接上下一个参数 —— 行里没有的标志不会悄悄进入命令行。多词建议的其余部分仍然保留：End 写入，从候选列表选择则始终把整条命令放到输入行。',
   ghostSuggest: '命令候选',
-  ghostSuggestHint: '→ 下一段 · End 整条 · ↑↓ 选择 · Enter 插入 · Alt+/ 列全部 · Esc 关闭',
+  ghostSuggestHint: '→ 补全本段 · End 整条 · ↑↓ 选择 · Enter 插入 · Alt+/ 列全部 · Esc 关闭',
   ghostSuggestMore: '另有 {count} 条未显示——继续输入可缩小，再按 Alt+/ 看全部 · {keys}',
   ghostSrcHistory: '历史',
   ghostSrcSnippet: '命令列表',

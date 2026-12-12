@@ -25,6 +25,7 @@ import {
   planCdAccept,
   projectInputLine,
   splitCdArg,
+  unechoedTail,
 } from '../src/components/terminal/cdSuggest.ts'
 
 let failures = 0
@@ -262,6 +263,24 @@ check('projectInputLine: an escape sequence realigns on the next read', () => {
   const moved = projectInputLine('cd lo', 'o', '\x1b[C')
   assert.equal(moved.line, null)
   assert.equal(moved.lag, '') // discard the guess, trust the buffer next time
+})
+
+check('unechoedTail: the screen may have echoed only a prefix of the lag', () => {
+  // A ghost accept injects bytes without an `onData`; when the last hand-typed
+  // key's echo lands after the accept, the lag is no longer a suffix of the row
+  // (`ls -alh` ends with `h`, the lag is `l`) — the old all-or-nothing test then
+  // appended `l` again and the history grew a character the user never sent.
+  // Not a suffix any more (an accept landed behind the lag) — reconciliation
+  // cannot shed it here, which is exactly why the injector keeps the lag in sync.
+  assert.equal(unechoedTail('ls -alh', 'l'), 'l')
+  assert.equal(unechoedTail('ls -al', 'lh'), 'h') // …but after `l` landed, only `h` is due
+  assert.equal(unechoedTail('ls -alh', 'lh'), '') // both landed
+  // A whole word: the row already ends with ` ps`, so nothing is appended twice.
+  assert.equal(unechoedTail('docker ps', ' ps'), '')
+  // Nothing echoed at all ⇒ the whole lag is still on its way.
+  assert.equal(unechoedTail('docker', ' ps'), ' ps')
+  // Unrelated row text (a repaint elsewhere) is not evidence of an echo.
+  assert.equal(unechoedTail('docker', 'ps'), 'ps')
 })
 
 check('isHistoryRecall: only ↑/↓, in every encoding a shell sends them', () => {

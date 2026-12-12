@@ -254,10 +254,24 @@ export function isHistoryRecall(data: string): boolean {
  * The part of `lag` the buffer has NOT caught up with yet — the tail of what was
  * typed and sent but still has no echo on screen. Callers that need the line "as
  * the user typed it" (the command history, for one) append this to `live`.
+ *
+ * The screen may have echoed only a PREFIX of the lag, because the echo of the
+ * last key can land after its own keystroke and there is no further keystroke to
+ * reconcile it — an accept (`→`/`End`, a `cd` pick) injects bytes without an
+ * `onData` at all. Shed exactly that prefix: appending the whole lag again made
+ * the recorded command grow a fragment the user never sent (`ls -al`, `→`, Enter
+ * was saved as `ls -alhl`; BUGS.md B83).
  */
 export function unechoedTail(live: string | null, lag: string): string {
   if (!lag || live === null) return ''
-  return live.endsWith(lag) ? '' : lag
+  // A long lag (a paste) is either fully echoed or not on screen at all; scanning
+  // every split would be quadratic, and the callers cannot represent the remainder
+  // better than "append it whole" anyway.
+  if (lag.length > 64) return live.endsWith(lag) ? '' : lag
+  for (let k = Math.min(lag.length, live.length); k > 0; k--) {
+    if (live.endsWith(lag.slice(0, k))) return lag.slice(k)
+  }
+  return lag
 }
 
 /**

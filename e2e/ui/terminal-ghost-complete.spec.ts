@@ -224,9 +224,11 @@ test('the tail starts one cell right of the last glyph typed, not on top of it',
   expect(Math.abs(box!.x - endsAt!)).toBeLessThan(1.5)
 })
 
-test('→ walks the tail a space-separated part at a time, End finishes it', async ({ page }) => {
-  // The default `word` mode: one command is applied over several presses, so a
-  // completion that goes wrong can be stopped where it goes wrong.
+test('→ finishes the word at the caret, End finishes the command', async ({ page }) => {
+  // The default `word` mode. `→` never starts a new argument: at `git status` the
+  // remaining ` -sb` is a flag the user did not type, and taking it on a bare →
+  // puts a command they never asked for one Enter away from the history
+  // (BUGS.md B83: `ls -alh` was recorded as `ls -alh -`).
   await openTerminal(page)
   await page.keyboard.type('git s', { delay: 60 })
   await expect(ghost(page)).toHaveText('tatus -sb')
@@ -235,7 +237,12 @@ test('→ walks the tail a space-separated part at a time, End finishes it', asy
   let bytes = await sentInput(page)
   expect(bytes[bytes.length - 1]).toBe('tatus')
   await expect(page.locator('.xterm-rows')).toContainText(`${PROMPT}git status`)
-  // The rest of the tail stays offered, so the walk can carry on or stop.
+  // The rest stays offered, but a new argument is only taken by End (or the list).
+  await expect(ghost(page)).toHaveText(' -sb')
+
+  await page.keyboard.press('ArrowRight')
+  expect(await sentInput(page)).toContain('\x1b[C')
+  await expect(page.locator('.xterm-rows')).toContainText(`${PROMPT}git status`)
   await expect(ghost(page)).toHaveText(' -sb')
 
   await page.keyboard.press('End')
@@ -244,7 +251,7 @@ test('→ walks the tail a space-separated part at a time, End finishes it', asy
   await expect(page.locator('.xterm-rows')).toContainText(`${PROMPT}git status -sb`)
   await expect(ghost(page)).toHaveText('')
 
-  // Nothing left to apply: the third → is the shell's own cursor move.
+  // Nothing left to apply: the next → is the shell's own cursor move.
   await page.keyboard.press('ArrowRight')
   expect(await sentInput(page)).toContain('\x1b[C')
   // Inserted, never run — no press above put an Enter on the wire.
@@ -802,7 +809,7 @@ test('a partial accept leaves the tail glued to the text, not adrift to its righ
   // The drift the user saw: each → pushed the tail another cell or two further
   // right, because the accept counted the already-echoed characters it had just
   // typed as "still on the way" on top of the bytes it injected. The deficit has
-  // to be measured off the buffer, so this holds after one press and after three.
+  // to be measured off the buffer, right after a press.
   await openTerminal(page, {
     commandSnippets: [
       {
@@ -815,24 +822,21 @@ test('a partial accept leaves the tail glued to the text, not adrift to its righ
     ],
   })
   await page.keyboard.type('git s', { delay: 60 })
-  for (let press = 1; press <= 3; press++) {
-    await page.keyboard.press('ArrowRight')
-    await page.waitForTimeout(300)
-    const tail = await ghost(page).innerText()
-    if (!tail) {
-      // Only the third press can leave nothing: the command is complete.
-      expect(press, `the walk ended early, on press ${press}`).toBe(3)
-      break
-    }
-    const line = await renderedLine(page)
-    const endsAt = await glyphRight(page, line, line.length - 1)
-    const box = await ghost(page).boundingBox()
-    expect(endsAt, `the row after press ${press}`).not.toBeNull()
-    expect(box, `the tail after press ${press}`).not.toBeNull()
-    // Measured against where the echoed text ends, not against the cell arithmetic
-    // that placed it — a drift of even one cell is a whole character of gap here.
-    expect(Math.abs(box!.x - endsAt!), `press ${press} of ${tail}`).toBeLessThan(1.5)
-  }
+  await page.keyboard.press('ArrowRight')
+  await page.waitForTimeout(300)
+  // → finished the word; the rest of the suggestion is still on offer for End.
+  await expect(ghost(page)).toHaveText(' -sb --porcelain')
+  const line = await renderedLine(page)
+  const endsAt = await glyphRight(page, line, line.length - 1)
+  const box = await ghost(page).boundingBox()
+  expect(endsAt).not.toBeNull()
+  expect(box).not.toBeNull()
+  // Measured against where the echoed text ends, not against the cell arithmetic
+  // that placed it — a drift of even one cell is a whole character of gap here.
+  expect(Math.abs(box!.x - endsAt!)).toBeLessThan(1.5)
+
+  await page.keyboard.press('End')
+  await page.waitForTimeout(300)
   await expect(page.locator('.xterm-rows')).toContainText(`${PROMPT}git status -sb --porcelain`)
   await expect(ghost(page)).toHaveText('')
 })

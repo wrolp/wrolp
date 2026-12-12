@@ -396,3 +396,40 @@ test('a stale command repainted on another row cannot absorb the next command', 
   expect(await recorded(page)).toEqual(['yarn tauri dev|localShell|localhost'])
   expect(await committed(page)).toEqual([])
 })
+
+test('the word a ghost accept typed is recorded once, not with the stale typed tail', async ({
+  page,
+}) => {
+  // User-reported (BMC, 2026-12-12): `ls -al` + → + Enter landed in `command_history`
+  // as `ls -alhl` — a character never sent. The accept injects bytes without an
+  // `onData`, so the tail of the last hand-typed key was still "not yet echoed"
+  // when Enter read the line, and the projection glued it on again.
+  await installTauriMock(page, {
+    localTerminals: [BASH_ENTRY],
+    pollOutputChunks: [[PROMPT]],
+    commandHistory: [{ command: 'ls -alh', tabType: 'localShell', host: 'localhost', usedAtMs: 1 }],
+  })
+  await page.goto('/')
+  await page.locator('.conn-item.local-term-item').filter({ hasText: BASH_ENTRY.name }).click()
+  await page.waitForSelector('.xterm-helper-textarea', { state: 'attached' })
+  await expect
+    .poll(async () => (await invokedCalls(page)).filter((c) => c.cmd === 'open_local_shell').length)
+    .toBeGreaterThanOrEqual(1)
+  await page.waitForTimeout(400)
+  await installManualOutput(page)
+  await page.locator('.xterm-screen').click()
+
+  await page.keyboard.type('ls -a', { delay: 30 })
+  await page.evaluate(() => window.__queueOutput('ls -a'))
+  await expect(page.locator('.xterm-rows')).toContainText('ls -a')
+
+  // The last hand-typed key is not echoed yet when → types its part of the tail.
+  await page.keyboard.type('l', { delay: 30 })
+  await page.keyboard.press('ArrowRight')
+  // Release the echo of BOTH bytes — the accept is only visible on the row now.
+  await page.evaluate(() => window.__queueOutput('lh'))
+  await expect(page.locator('.xterm-rows')).toContainText('ls -alh')
+
+  await page.keyboard.press('Enter')
+  await expect.poll(() => recorded(page)).toEqual(['ls -alh|localShell|localhost'])
+})

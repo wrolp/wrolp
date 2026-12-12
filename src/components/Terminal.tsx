@@ -4519,6 +4519,11 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     // Injected bytes never pass through `onData`, so the hand-typed text no longer
     // describes the line — retire the welded-row guard for this line.
     typedSinceSubmitRef.current = null
+    // They ARE typed text as the shell sees it, though: carry them in the
+    // not-yet-echoed tail so the command history records the accepted line. Left
+    // out, the tail stays stale and `unechoedTail` glues its old fragment onto the
+    // recorded command (`ls -al`, →, Enter was saved as `ls -alhl`).
+    typedLagRef.current = applyKeystroke(typedLagRef.current, bytes) ?? ''
     sendRawToSession(bytes)
     // Bypassing `onData` means the "awaiting echo" gate was never raised; do it
     // explicitly or the stream highlighter holds the echo's tail back (issue #26).
@@ -4871,11 +4876,11 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
 
   // ---- ghost command completion --------------------------------------------
   // What has been typed stays on the line and the likeliest continuation appears
-  // after the caret in grey; → types the nearest part of it (a whole word, so a
-  // multi-word command is walked a press at a time) and End the rest. `Alt`+`/` opens
-  // the alternatives as a list under the caret, where ↑/↓ pick and Enter/click puts
-  // the whole command on the line. `Tab` is never taken by this overlay — it stays
-  // the shell's own completion, including readline's "Display all N possibilities".
+  // after the caret in grey; → finishes the word at the caret (it never starts a
+  // new argument) and End types the rest. `Alt`+`/` opens the alternatives as a
+  // list under the caret, where ↑/↓ pick and Enter/click puts the whole command on
+  // the line. `Tab` is never taken by this overlay — it stays the shell's own
+  // completion, including readline's "Display all N possibilities".
   // Nothing is ever *run*: every accept is bytes the
   // user could have typed themselves, so the shell's line editor stays
   // authoritative (same rule the `cd` dropdown follows).
@@ -4951,6 +4956,12 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
    */
   const ghostTail = (st: GhostState) =>
     st.line ? (ghostRemainder(st.line, st.items[st.active]?.command ?? '') ?? '') : ''
+
+  /** Is the visible tail a whole new argument rather than the rest of this word? */
+  const startsNewArgument = (st: GhostState) => {
+    const rest = ghostRemainder(st.line, st.items[st.active]?.command ?? '')
+    return !!rest && /^\s/.test(rest)
+  }
 
   /**
    * Re-match the projected input line. Called on every keystroke, so a stale
@@ -5260,6 +5271,12 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
         // a case-different candidate has no tail to show, so it never takes the
         // key either — nothing visible means nothing for the user to expect.
         if (!ghostTail(st)) return false
+        // `word` finishes the word at the caret. A remainder that starts with
+        // blanks would start a NEW argument — a flag the user never typed, one
+        // Enter away from the history (`ls -alh` + ` -` ran as `ls -alh -`). The
+        // tail stays visible; `End` and the list still take the whole thing, so
+        // the walk to the next argument remains available, just not on a bare →.
+        if (near === 'word' && startsNewArgument(st)) return false
         acceptGhost(st.active, near)
         return true
       case 'End':
