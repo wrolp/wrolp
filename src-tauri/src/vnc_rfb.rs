@@ -821,6 +821,10 @@ pub struct RfbReader {
   pending_cursor: Option<CursorShape>,
   /// Xinerama layout decoded inside the current FramebufferUpdate.
   pending_screens: Option<Vec<ScreenRect>>,
+  /// `SetColourMapEntries` palette for indexed (`true_colour_flag == 0`)
+  /// pixel formats; index i maps to `colour_map[i - colour_map_first]`.
+  colour_map: Vec<[u8; 3]>,
+  colour_map_first: u16,
 }
 
 /// Write half of an established session: keyboard, pointer and update
@@ -1099,6 +1103,8 @@ impl RfbClient {
         tight_zlib: Default::default(),
         pending_cursor: None,
         pending_screens: None,
+        colour_map: Vec::new(),
+        colour_map_first: 0,
       },
       RfbWriter { stream: write },
     )
@@ -2133,18 +2139,64 @@ impl RfbReader {
   }
 
   async fn consume_color_map(&mut self) -> Result<(), String> {
-    let mut header = [0u8; 6];
+    // The message type byte was already consumed by `poll`; what remains is
+    // padding(1) + first colour(2) + colour count(2), then the RGB triples.
+    let mut header = [0u8; 5];
     read_exact(&mut self.stream, &mut header)
       .await
       .map_err(|e| format!("VNC read color map header failed: {e}"))?;
-    let count = u16::from_be_bytes([header[4], header[5]]) as usize;
+    let first = u16::from_be_bytes([header[1], header[2]]);
+    let count = u16::from_be_bytes([header[3], header[4]]) as usize;
     let mut body = vec![0u8; count * 3];
     if !body.is_empty() {
       read_exact(&mut self.stream, &mut body)
         .await
         .map_err(|e| format!("VNC read color map body failed: {e}"))?;
     }
+    // Keep the palette so indexed pixel formats can be decoded; a server that
+    // sends several chunks extends the map from `first`.
+    if self.colour_map_first != first || self.colour_map.len() < first as usize {
+      self.colour_map_first = first;
+      self.colour_map.clear();
+    }
+    let start = first as usize - self.colour_map_first as usize;
+    if self.colour_map.len() < start + count {
+      self.colour_map.resize(start + count, [0, 0, 0]);
+    }
+    for (i, rgb) in body.chunks_exact(3).enumerate() {
+      self.colour_map[start + i] = [rgb[0], rgb[1], rgb[2]];
+    }
     Ok(())
+  }
+
+  /// Decode one wire pixel. Indexed formats use the server's colour map;
+  /// true-colour formats go through the pixel format's channel shifts.
+  fn pixel_rgba(&self, bytes: &[u8]) -> [u8; 4] {
+    if self.pixel_format.true_colour_flag != 0 {
+      return self.pixel_format.pixel_to_rgba(bytes);
+    }
+    let raw: u32 = match self.pixel_format.bytes_per_pixel() {
+      1 => bytes[0] as u32,
+      2 => {
+        if self.pixel_format.big_endian_flag != 0 {
+          u16::from_be_bytes([bytes[0], bytes[1]]) as u32
+        } else {
+          u16::from_le_bytes([bytes[0], bytes[1]]) as u32
+        }
+      }
+      _ => {
+        if self.pixel_format.big_endian_flag != 0 {
+          u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        } else {
+          u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        }
+      }
+    };
+    let index = raw.saturating_sub(self.colour_map_first as u32) as usize;
+    match self.colour_map.get(index) {
+      Some(rgb) => [rgb[0], rgb[1], rgb[2], 0xff],
+      None => [0, 0, 0, 0xff],
+    }
   }
 
   // --- Encoding decoders ---
@@ -2187,7 +2239,7 @@ impl RfbReader {
           .map_err(|e| format!("VNC read Cursor pixels failed: {e}"))?;
         let mut rgba = Vec::with_capacity(px * 4);
         for p in buf.chunks_exact(bpp) {
-          rgba.extend_from_slice(&self.pixel_format.pixel_to_rgba(p));
+          rgba.extend_from_slice(&self.pixel_rgba(p));
         }
         self.pending_cursor = Some(CursorShape {
           hot_x: x as u16,
@@ -2273,7 +2325,7 @@ impl RfbReader {
       .map_err(|e| format!("VNC read Raw payload failed: {e}"))?;
     let mut rgba = Vec::with_capacity(px_count * 4);
     for px in buf.chunks_exact(bpp) {
-      rgba.extend_from_slice(&self.pixel_format.pixel_to_rgba(px));
+      rgba.extend_from_slice(&self.pixel_rgba(px));
     }
     blit_rgba_rect(full_frame, x, y, w, h, &rgba);
     Ok(())
@@ -2333,7 +2385,7 @@ impl RfbReader {
         let raw = self.read_tight_data(0, level, rect_px * bpp).await?;
         let mut rgba = Vec::with_capacity(rect_px * 4);
         for px in raw.chunks_exact(bpp) {
-          rgba.extend_from_slice(&self.pixel_format.pixel_to_rgba(px));
+          rgba.extend_from_slice(&self.pixel_rgba(px));
         }
         blit_rgba_rect(full_frame, x, y, w, h, &rgba);
         Ok(())
@@ -2359,7 +2411,7 @@ impl RfbReader {
           read_exact(&mut self.stream, &mut px)
             .await
             .map_err(|e| format!("VNC read Tight palette failed: {e}"))?;
-          palette.extend_from_slice(&self.pixel_format.pixel_to_rgba(&px));
+          palette.extend_from_slice(&self.pixel_rgba(&px));
         }
         let row_bytes = (w as usize * bits).div_ceil(8);
         let indexes = self.read_tight_data(1, level, row_bytes * h as usize).await?;
@@ -2454,7 +2506,7 @@ impl RfbReader {
             .map_err(|e| format!("VNC read Hextile raw tile failed: {e}"))?;
           let mut rgba = Vec::with_capacity(px * 4);
           for chunk in raw.chunks_exact(bpp) {
-            rgba.extend_from_slice(&self.pixel_format.pixel_to_rgba(chunk));
+            rgba.extend_from_slice(&self.pixel_rgba(chunk));
           }
           blit_rgba_rect(full_frame, x + tx, y + ty, tw, th, &rgba);
         } else {
@@ -2463,14 +2515,14 @@ impl RfbReader {
             read_exact(&mut self.stream, &mut c)
               .await
               .map_err(|e| format!("VNC read Hextile background failed: {e}"))?;
-            bg = self.pixel_format.pixel_to_rgba(&c);
+            bg = self.pixel_rgba(&c);
           }
           if flags & 4 != 0 {
             let mut c = vec![0u8; bpp];
             read_exact(&mut self.stream, &mut c)
               .await
               .map_err(|e| format!("VNC read Hextile foreground failed: {e}"))?;
-            fg = self.pixel_format.pixel_to_rgba(&c);
+            fg = self.pixel_rgba(&c);
           }
           fill_rgba_rect(full_frame, x + tx, y + ty, tw, th, bg);
           if flags & 8 != 0 {
@@ -2484,7 +2536,7 @@ impl RfbReader {
                 read_exact(&mut self.stream, &mut c)
                   .await
                   .map_err(|e| format!("VNC read Hextile subrect colour failed: {e}"))?;
-                self.pixel_format.pixel_to_rgba(&c)
+                self.pixel_rgba(&c)
               } else {
                 fg
               };
@@ -3663,6 +3715,8 @@ mod cut_text_tests {
         tight_zlib: Default::default(),
         pending_cursor: None,
         pending_screens: None,
+        colour_map: Vec::new(),
+        colour_map_first: 0,
       },
       write,
     )
@@ -3692,6 +3746,49 @@ mod cut_text_tests {
     // A Bell right after must parse cleanly — proving no bytes were eaten.
     server.write_all(&[MSG_BELL]).await.unwrap();
     assert_eq!(reader.poll(&mut frame).await.unwrap(), PollEvent::default());
+  }
+
+  #[tokio::test]
+  async fn colour_map_entries_are_stored() {
+    let (client, mut server) = tokio::io::duplex(128);
+    let (mut reader, _write) = reader_on(Box::new(client));
+    let mut pkt = vec![MSG_SET_COLOR_MAP_ENTRIES, 0];
+    pkt.extend_from_slice(&5u16.to_be_bytes()); // first colour
+    pkt.extend_from_slice(&2u16.to_be_bytes()); // count
+    pkt.extend_from_slice(&[10, 20, 30, 40, 50, 60]);
+    server.write_all(&pkt).await.unwrap();
+    let mut frame = FullFrame::blank(8, 8);
+    assert_eq!(reader.poll(&mut frame).await.unwrap(), PollEvent::default());
+    assert_eq!(reader.colour_map_first, 5);
+    assert_eq!(reader.colour_map, vec![[10, 20, 30], [40, 50, 60]]);
+  }
+
+  #[tokio::test]
+  async fn indexed_pixels_follow_the_colour_map() {
+    let (client, _server) = tokio::io::duplex(64);
+    let (mut reader, _write) = reader_on(Box::new(client));
+    reader.pixel_format = PixelFormat {
+      bits_per_pixel: 8,
+      depth: 8,
+      big_endian_flag: 0,
+      true_colour_flag: 0,
+      red_max: 0,
+      green_max: 0,
+      blue_max: 0,
+      red_shift: 0,
+      green_shift: 0,
+      blue_shift: 0,
+    };
+    reader.colour_map_first = 10;
+    reader.colour_map = vec![[1, 2, 3], [4, 5, 6]];
+    assert_eq!(reader.pixel_rgba(&[10]), [1, 2, 3, 255]);
+    assert_eq!(reader.pixel_rgba(&[11]), [4, 5, 6, 255]);
+    // A pixel outside the map stays black instead of panicking.
+    assert_eq!(reader.pixel_rgba(&[12]), [0, 0, 0, 255]);
+
+    // True-colour formats ignore the map entirely.
+    reader.pixel_format = PixelFormat::bgra32();
+    assert_eq!(reader.pixel_rgba(&[0, 0, 255, 0]), [255, 0, 0, 255]);
   }
 
   #[tokio::test]
@@ -3765,6 +3862,8 @@ mod encoding_tests {
       tight_zlib: Default::default(),
       pending_cursor: None,
       pending_screens: None,
+      colour_map: Vec::new(),
+      colour_map_first: 0,
     }
   }
 
