@@ -93,6 +93,11 @@ jpeg-decoder = "0.1"
 # need a system libusb. On Windows the target device still needs a WinUSB /
 # libusbK driver bound (same requirement as virt-viewer's UsbDk path).
 rusb = { version = "0.9", features = ["vendored"] }
+# SPICE video streams: H.264 via OpenH264 (built from bundled source) and
+# VP8/VP9 via pure-Rust decoders. MJPEG uses `jpeg-decoder` above.
+openh264 = "0.9"
+vp8-decoder = "0.1"
+vp9-mt = "0.1"
 # DES for VNC Auth challenge-response — implemented in-tree (see
 # vnc_rfb.rs des_ecb function) so we stay decoupled from cipher crate
 # version churn between aes/des releases.

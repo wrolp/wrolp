@@ -102,8 +102,11 @@ const MSG_DISPLAY_STREAM_DESTROY_ALL: u16 = 126;
 const MSG_DISPLAY_STREAM_DATA_SIZED: u16 = 316;
 const MSG_DISPLAY_INVAL_ALL_PIXMAPS: u16 = 106;
 
-/// `SPICE_VIDEO_CODEC_TYPE_MJPEG` — the only stream codec this client decodes.
+/// `SPICE_VIDEO_CODEC_TYPE_*` — the stream codecs this client decodes.
 const VIDEO_CODEC_MJPEG: u8 = 1;
+const VIDEO_CODEC_VP8: u8 = 2;
+const VIDEO_CODEC_H264: u8 = 3;
+const VIDEO_CODEC_VP9: u8 = 4;
 
 // SPICE_IMAGE_FLAGS_* — `CACHE_ME` asks the client to keep the image under its
 // descriptor id; a later `SPICE_IMAGE_TYPE_FROM_CACHE` reference then carries
@@ -174,6 +177,9 @@ const DISPLAY_CAP_SIZED_STREAM: u32 = 1 << 0;
 const DISPLAY_CAP_MONITORS_CONFIG: u32 = 1 << 1;
 const DISPLAY_CAP_MULTI_CODEC: u32 = 1 << 8;
 const DISPLAY_CAP_CODEC_MJPEG: u32 = 1 << 9;
+const DISPLAY_CAP_CODEC_VP8: u32 = 1 << 10;
+const DISPLAY_CAP_CODEC_H264: u32 = 1 << 11;
+const DISPLAY_CAP_CODEC_VP9: u32 = 1 << 13;
 const DISPLAY_CAP_PREF_COMPRESSION: u32 = 1 << 6;
 
 // Server → client, inputs channel. `KEY_MODIFIERS` is the guest reporting its
@@ -402,15 +408,18 @@ impl Channel {
     body.extend_from_slice(&connection_id.to_le_bytes());
     body.push(channel_type);
     body.push(0); // channel id
-                  // Display channel caps: MONITORS_CONFIG makes the server send the head
-                  // layout; SIZED_STREAM keeps frames whose rectangle moved/resized on the
-                  // stream path; MULTI_CODEC + CODEC_MJPEG enables the builtin MJPEG video
-                  // encoder (only MJPEG is advertised, so no other codec is chosen).
+                  // Display channel caps: MONITORS_CONFIG makes the server send the
+                  // head layout; SIZED_STREAM keeps frames whose rectangle moved or
+                  // resized on the stream path; MULTI_CODEC + the codec caps choose
+                  // the stream encoder (only codecs we can decode are advertised).
     let channel_caps: u32 = if channel_type == CHANNEL_DISPLAY {
       DISPLAY_CAP_SIZED_STREAM
         | DISPLAY_CAP_MONITORS_CONFIG
         | DISPLAY_CAP_MULTI_CODEC
         | DISPLAY_CAP_CODEC_MJPEG
+        | DISPLAY_CAP_CODEC_VP8
+        | DISPLAY_CAP_CODEC_H264
+        | DISPLAY_CAP_CODEC_VP9
     } else {
       0
     };
@@ -840,9 +849,9 @@ pub struct SpiceClient {
   monitors: Vec<ScreenRect>,
   /// Set when `monitors` changed since the last [`Self::take_monitors`].
   monitors_dirty: bool,
-  /// Active MJPEG video streams, keyed by stream id. The server streams movie
+  /// Active video streams, keyed by stream id. The server streams movie
   /// rectangles instead of sending full-frame bitmaps for them.
-  streams: HashMap<u32, VideoStream>,
+  streams: HashMap<u32, ActiveStream>,
   /// Video codecs already reported as unsupported (diagnostics throttling).
   unsupported_codecs: HashSet<u8>,
   /// Negotiated mouse mode (SPICE_MOUSE_MODE_*), shared with the input pump:
@@ -1663,7 +1672,10 @@ impl SpiceClient {
       }
       MSG_DISPLAY_STREAM_CREATE => {
         if let Some((id, stream)) = parse_stream_create(&payload) {
-          if stream.codec != VIDEO_CODEC_MJPEG && self.unsupported_codecs.insert(stream.codec) {
+          let decoder = make_stream_decoder(stream.codec);
+          if matches!(decoder, StreamDecoder::Unsupported)
+            && self.unsupported_codecs.insert(stream.codec)
+          {
             let note = format!(
               "video stream codec {} is not supported — its frames are skipped",
               stream.codec
@@ -1671,7 +1683,13 @@ impl SpiceClient {
             eprintln!("[spice] {note}");
             self.last_skip = Some(note);
           }
-          self.streams.insert(id, stream);
+          self.streams.insert(
+            id,
+            ActiveStream {
+              meta: stream,
+              decoder,
+            },
+          );
         }
         return Ok(None);
       }
@@ -1712,8 +1730,8 @@ impl SpiceClient {
         let mut c = Cur::new(&payload, 0);
         let id = c.u32();
         let clip = parse_clip(&mut c);
-        if let Some(stream) = self.streams.get_mut(&id) {
-          stream.clip = clip;
+        if let Some(active) = self.streams.get_mut(&id) {
+          active.meta.clip = clip;
         }
         return Ok(None);
       }
@@ -1742,7 +1760,7 @@ impl SpiceClient {
     Ok(clipped_update(touched, frame))
   }
 
-  /// Decode one MJPEG frame and paint it at the stream's destination.
+  /// Decode one stream frame and paint it at the stream's destination.
   fn stream_frame(
     &mut self,
     frame: &mut FullFrame,
@@ -1750,23 +1768,26 @@ impl SpiceClient {
     data: &[u8],
     sized: Option<(u32, u32, Rect)>,
   ) -> Option<UpdateRect> {
-    let Some(mut stream) = self.streams.get(&id).cloned() else {
-      return None;
-    };
-    if let Some((width, height, dest)) = sized {
-      stream.width = width;
-      stream.height = height;
-      stream.dest = dest;
-    }
-    if stream.codec != VIDEO_CODEC_MJPEG {
-      return None;
-    }
-    match crate::vnc_rfb::jpeg_decode_rgba(data) {
-      Ok((width, height, rgba)) => {
-        clipped_update(paint_stream(frame, &stream, width, height, &rgba), frame)
+    let outcome = {
+      let Some(active) = self.streams.get_mut(&id) else {
+        return None;
+      };
+      if let Some((width, height, dest)) = sized {
+        active.meta.width = width;
+        active.meta.height = height;
+        active.meta.dest = dest;
       }
+      let meta = active.meta.clone();
+      decode_stream_frame(&mut active.decoder, data)
+        .map(|decoded| decoded.map(|(width, height, rgba)| (meta, width, height, rgba)))
+    };
+    match outcome {
+      Ok(Some((meta, width, height, rgba))) => {
+        clipped_update(paint_stream(frame, &meta, width, height, &rgba), frame)
+      }
+      Ok(None) => None,
       Err(e) => {
-        self.last_skip = Some(format!("MJPEG frame decode failed: {e}"));
+        self.last_skip = Some(e);
         None
       }
     }
@@ -2985,6 +3006,76 @@ mod stream_tests {
     assert_eq!(px(&frame, 0, 0), [255, 0, 0]);
     assert_eq!(px(&frame, 0, 3), [0, 0, 255]);
   }
+
+  #[test]
+  fn i420_conversion_produces_black_and_white() {
+    let (width, height) = (4usize, 4usize);
+    let chroma = vec![128u8; (width / 2) * (height / 2)];
+    // Limited-range black is Y=16; white is Y=235.
+    let y = vec![16u8; width * height];
+    let rgba = i420_to_rgba(&y, &chroma, &chroma, width, height, width, width / 2).unwrap();
+    assert!(
+      rgba[0] <= 2 && rgba[1] <= 2 && rgba[2] <= 2,
+      "{:?}",
+      &rgba[..4]
+    );
+    let alpha = rgba[3];
+    assert_eq!(alpha, 255);
+    // Limited-range white.
+    let y = vec![235u8; width * height];
+    let rgba = i420_to_rgba(&y, &chroma, &chroma, width, height, width, width / 2).unwrap();
+    assert!(
+      rgba[0] >= 252 && rgba[1] >= 252 && rgba[2] >= 252,
+      "{:?}",
+      &rgba[..4]
+    );
+  }
+
+  #[test]
+  fn unknown_codecs_are_declined() {
+    assert!(matches!(
+      make_stream_decoder(VIDEO_CODEC_MJPEG),
+      StreamDecoder::Mjpeg
+    ));
+    assert!(matches!(
+      make_stream_decoder(VIDEO_CODEC_H264),
+      StreamDecoder::H264(_)
+    ));
+    assert!(matches!(
+      make_stream_decoder(VIDEO_CODEC_VP8),
+      StreamDecoder::Vp8(_)
+    ));
+    assert!(matches!(
+      make_stream_decoder(VIDEO_CODEC_VP9),
+      StreamDecoder::Vp9(_)
+    ));
+    assert!(matches!(make_stream_decoder(5), StreamDecoder::Unsupported));
+  }
+
+  #[test]
+  fn h264_encoder_output_decodes_back() {
+    use openh264::encoder::Encoder;
+    use openh264::formats::YUVBuffer;
+    let (width, height) = (64usize, 64usize);
+    // Limited-range grey: Y=128, U=V=128.
+    let mut yuv = vec![128u8; width * height];
+    yuv.resize(width * height * 3 / 2, 128);
+    let buffer = YUVBuffer::from_vec(yuv, width, height);
+    let mut encoder = Encoder::new().expect("create H.264 encoder");
+    let bitstream = encoder.encode(&buffer).expect("encode").to_vec();
+    assert!(!bitstream.is_empty());
+
+    let mut decoder = make_stream_decoder(VIDEO_CODEC_H264);
+    let frame = decode_stream_frame(&mut decoder, &bitstream)
+      .expect("decode")
+      .expect("a decoded frame");
+    assert_eq!((frame.0, frame.1), (width as u32, height as u32));
+    let pixel = &frame.2[..4];
+    assert!(
+      pixel[0].abs_diff(128) < 8 && pixel[1].abs_diff(128) < 8 && pixel[2].abs_diff(128) < 8,
+      "grey frame decoded as {pixel:?}"
+    );
+  }
 }
 
 #[cfg(test)]
@@ -3271,11 +3362,169 @@ struct VideoStream {
   dest: Rect,
   /// `SPICE_STREAM_FLAGS_TOP_DOWN` — otherwise rows arrive bottom-up.
   top_down: bool,
-  /// Expected encoded frame size (the JPEG can report its own dimensions).
+  /// Expected encoded frame size (the decoder can report its own dimensions).
   width: u32,
   height: u32,
   /// Visible rectangles; empty = the whole destination.
   clip: Vec<Rect>,
+}
+
+/// An active stream: its paint geometry plus a stateful decoder (H.264 and
+/// VP8/VP9 carry references between frames).
+struct ActiveStream {
+  meta: VideoStream,
+  decoder: StreamDecoder,
+}
+
+enum StreamDecoder {
+  Mjpeg,
+  H264(openh264::decoder::Decoder),
+  Vp8(vp8_decoder::Decoder),
+  Vp9(vp9_mt::Vp9Decoder),
+  Unsupported,
+}
+
+fn make_stream_decoder(codec: u8) -> StreamDecoder {
+  match codec {
+    VIDEO_CODEC_MJPEG => StreamDecoder::Mjpeg,
+    VIDEO_CODEC_VP8 => StreamDecoder::Vp8(vp8_decoder::Decoder::new()),
+    VIDEO_CODEC_H264 => match openh264::decoder::Decoder::new() {
+      Ok(decoder) => StreamDecoder::H264(decoder),
+      Err(e) => {
+        eprintln!("[spice] H.264 decoder unavailable: {e}");
+        StreamDecoder::Unsupported
+      }
+    },
+    VIDEO_CODEC_VP9 => StreamDecoder::Vp9(vp9_mt::Vp9Decoder::new()),
+    _ => StreamDecoder::Unsupported,
+  }
+}
+
+/// Decode one frame into RGBA. `Ok(None)` means the decoder needs more frames
+/// (H.264/VP8/VP9 inter frames before the first keyframe, or reference-only
+/// frames).
+fn decode_stream_frame(
+  decoder: &mut StreamDecoder,
+  data: &[u8],
+) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+  match decoder {
+    StreamDecoder::Mjpeg => crate::vnc_rfb::jpeg_decode_rgba(data)
+      .map(Some)
+      .map_err(|e| format!("MJPEG decode failed: {e}")),
+    StreamDecoder::H264(decoder) => {
+      use openh264::formats::YUVSource;
+      let mut last = None;
+      for packet in openh264::nal_units(data) {
+        let yuv = match decoder.decode(packet) {
+          Ok(Some(yuv)) => yuv,
+          Ok(None) => continue,
+          Err(e) => return Err(format!("H.264 decode failed: {e}")),
+        };
+        let (width, height) = yuv.dimensions();
+        if width == 0 || height == 0 || width * height * 4 > 64 * 1024 * 1024 {
+          return Err("H.264 frame with an invalid size".to_string());
+        }
+        let mut rgba = vec![0u8; width * height * 4];
+        yuv.write_rgba8(&mut rgba);
+        last = Some((width as u32, height as u32, rgba));
+      }
+      Ok(last)
+    }
+    StreamDecoder::Vp8(decoder) => match decoder.decode(data) {
+      Ok(Some(picture)) => {
+        let rgba = i420_to_rgba(
+          picture.y,
+          picture.u,
+          picture.v,
+          picture.width as usize,
+          picture.height as usize,
+          picture.y_stride,
+          picture.uv_stride,
+        )?;
+        Ok(Some((picture.width, picture.height, rgba)))
+      }
+      Ok(None) => Ok(None),
+      Err(vp8_decoder::DecodeError::NeedKeyframe) => Ok(None),
+      Err(e) => Err(format!("VP8 decode failed: {e:?}")),
+    },
+    StreamDecoder::Vp9(decoder) => {
+      decoder
+        .push(data, None)
+        .map_err(|e| format!("VP9 decode failed: {e}"))?;
+      let mut last = None;
+      loop {
+        match decoder.next_picture() {
+          Ok(picture) => {
+            if picture.bit_depth() != 8 || picture.subsampling() != (1, 1) {
+              return Err(format!(
+                "VP9 picture is {}-bit {:?} — only 8-bit 4:2:0 is supported",
+                picture.bit_depth(),
+                picture.subsampling()
+              ));
+            }
+            let decoded = picture.to_decoded_frame();
+            let rgba = i420_to_rgba(
+              &decoded.planes[0],
+              &decoded.planes[1],
+              &decoded.planes[2],
+              decoded.width as usize,
+              decoded.height as usize,
+              decoded.strides[0],
+              decoded.strides[1],
+            )?;
+            last = Some((decoded.width, decoded.height, rgba));
+          }
+          Err(vp9_mt::Error::Again) | Err(vp9_mt::Error::Eof) => break,
+          Err(e) => return Err(format!("VP9 decode failed: {e}")),
+        }
+      }
+      Ok(last)
+    }
+    StreamDecoder::Unsupported => Ok(None),
+  }
+}
+
+/// BT.601 limited-range I420 → RGBA8.
+fn i420_to_rgba(
+  y_plane: &[u8],
+  u_plane: &[u8],
+  v_plane: &[u8],
+  width: usize,
+  height: usize,
+  y_stride: usize,
+  uv_stride: usize,
+) -> Result<Vec<u8>, String> {
+  if width == 0 || height == 0 || width.saturating_mul(height) > 64 * 1024 * 1024 {
+    return Err("I420 frame with an invalid size".to_string());
+  }
+  let chroma_w = width.div_ceil(2);
+  let chroma_h = height.div_ceil(2);
+  if y_plane.len() < (height - 1) * y_stride + width
+    || u_plane.len() < (chroma_h - 1) * uv_stride + chroma_w
+    || v_plane.len() < (chroma_h - 1) * uv_stride + chroma_w
+  {
+    return Err("I420 frame has an invalid layout".to_string());
+  }
+  let mut out = vec![0u8; width * height * 4];
+  for row in 0..height {
+    let y_row = row * y_stride;
+    let uv_row = (row / 2) * uv_stride;
+    for col in 0..width {
+      let c = y_plane[y_row + col] as i32 - 16;
+      let d = u_plane[uv_row + col / 2] as i32 - 128;
+      let e = v_plane[uv_row + col / 2] as i32 - 128;
+      let o = (row * width + col) * 4;
+      out[o] = clamp_rgb((298 * c + 409 * e + 128) >> 8);
+      out[o + 1] = clamp_rgb((298 * c - 100 * d - 208 * e + 128) >> 8);
+      out[o + 2] = clamp_rgb((298 * c + 516 * d + 128) >> 8);
+      out[o + 3] = 255;
+    }
+  }
+  Ok(out)
+}
+
+fn clamp_rgb(value: i32) -> u8 {
+  value.clamp(0, 255) as u8
 }
 
 impl Base {
