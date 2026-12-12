@@ -532,7 +532,9 @@ function PasteGuardSettingsCard({
             value={cfg.mode}
             disabled={!cfg.enabled}
             onChange={(e) => onSave({ ...cfg, mode: e.target.value as PasteMode })}
-            style={{ width: 220 }}
+            // The longest label is what the control shows most of the time, so the
+            // width follows the text instead of clipping "recommended" mid-word.
+            style={{ width: 'auto', minWidth: 220 }}
           >
             <option value="ask">{t('pasteGuardModeAsk')}</option>
             <option value="insert">{t('pasteGuardModeInsert')}</option>
@@ -1298,7 +1300,10 @@ function TerminalGhostAcceptSetting() {
           className="settings-input"
           data-setting="terminal.ghostAccept"
           value={value}
-          style={{ width: 220 }}
+          // Sizes to the longest label: "the nearest part (End = whole command)"
+          // is longer than any fixed width worth picking, and a clipped label hid
+          // exactly the half that explains the mode.
+          style={{ width: 'auto', minWidth: 220 }}
           onChange={(e) => applySettingChanges({ 'terminal.ghostAccept': e.target.value }, 'user')}
         >
           {options.map(([id, label]) => (
