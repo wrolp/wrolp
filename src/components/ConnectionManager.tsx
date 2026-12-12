@@ -1817,6 +1817,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   const [vncContinuousUpdates, setVncContinuousUpdates] = useState(
     connection?.vncContinuousUpdates === true,
   )
+  const [vncTls, setVncTls] = useState(connection?.vncTls === true)
   const [spiceTls, setSpiceTls] = useState(connection?.spiceTls === true)
   const [spiceSharedFolder, setSpiceSharedFolder] = useState(connection?.spiceSharedFolder || '')
   const [spiceCompression, setSpiceCompression] = useState<'auto' | 'quality' | 'balanced' | 'low'>(
@@ -2090,6 +2091,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       vncViewOnly: isDisplay && vncViewOnly ? true : undefined,
       vncColorDepth: isVnc && vncColorDepth === 16 ? 16 : undefined,
       vncContinuousUpdates: isVnc && vncContinuousUpdates ? true : undefined,
+      vncTls: isVnc && vncTls ? true : undefined,
       spiceTls: isSpice && spiceTls ? true : undefined,
       spiceSharedFolder: isSpice && spiceSharedFolder.trim() ? spiceSharedFolder.trim() : undefined,
       spiceCompression: isSpice && spiceCompression !== 'auto' ? spiceCompression : undefined,
@@ -2832,6 +2834,26 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                     </label>
                     <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
                       {t('vncContinuousUpdatesHelp')}
+                    </div>
+                  </div>
+                  <div className="form-group">
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        fontWeight: 'normal',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={vncTls}
+                        onChange={(e) => setVncTls(e.target.checked)}
+                      />
+                      {t('vncTls')}
+                    </label>
+                    <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
+                      {t('vncTlsHelp')}
                     </div>
                   </div>
                 </>

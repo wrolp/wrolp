@@ -115,6 +115,10 @@ pub struct ConnectionConfig {
   /// VNC only: ask for Continuous Updates (RFB -313). Opt-in.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub vnc_continuous_updates: Option<bool>,
+  /// VNC only: complete a TLS handshake before the RFB version exchange
+  /// ("VNC over SSL"). Distinct from VeNCrypt's in-protocol TLS.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub vnc_tls: Option<bool>,
   /// SPICE only: wrap every channel socket in TLS (point the port at the
   /// server's TLS port).
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,6 +231,9 @@ pub struct PersistedConnection {
   /// VNC only: Continuous Updates opt-in (see `ConnectionConfig`).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub vnc_continuous_updates: Option<bool>,
+  /// VNC only: TLS before RFB (see `ConnectionConfig`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub vnc_tls: Option<bool>,
   /// SPICE only: TLS channels (see `ConnectionConfig`).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub spice_tls: Option<bool>,
@@ -302,6 +309,7 @@ impl PersistedConnection {
       vnc_view_only: c.vnc_view_only,
       vnc_color_depth: c.vnc_color_depth,
       vnc_continuous_updates: c.vnc_continuous_updates,
+      vnc_tls: c.vnc_tls,
       spice_tls: c.spice_tls,
       spice_shared_folder: c.spice_shared_folder.clone(),
       spice_compression: c.spice_compression.clone(),
@@ -349,6 +357,7 @@ impl ConnectionConfig {
       vnc_view_only: p.vnc_view_only,
       vnc_color_depth: p.vnc_color_depth,
       vnc_continuous_updates: p.vnc_continuous_updates,
+      vnc_tls: p.vnc_tls,
       spice_tls: p.spice_tls,
       spice_shared_folder: p.spice_shared_folder.clone(),
       spice_compression: p.spice_compression.clone(),
@@ -1678,11 +1687,26 @@ mod kind_inference_tests {
       vnc_view_only: None,
       vnc_color_depth: None,
       vnc_continuous_updates: None,
+      vnc_tls: None,
       spice_tls: None,
       spice_shared_folder: None,
       spice_compression: None,
       spice_smartcard: None,
     }
+  }
+
+  /// The TLS-before-RFB switch must survive the encrypted on-disk round-trip —
+  /// it is dropped silently if `PersistedConnection` lacks the field.
+  #[test]
+  fn vnc_tls_survives_persistence() {
+    let mut p = base();
+    p.kind = Some("vnc".into());
+    p.vnc_tls = Some(true);
+    let json = serde_json::to_string(&p).unwrap();
+    assert!(json.contains("\"vncTls\":true"), "json was {json}");
+    let back: PersistedConnection = serde_json::from_str(&json).unwrap();
+    let conn = ConnectionConfig::from_persisted(&back).unwrap();
+    assert_eq!(conn.vnc_tls, Some(true));
   }
 
   /// The load path, not the helper: a record read off disk must come back with the

@@ -268,3 +268,39 @@ test('the connection editor can be dragged by its header', async ({ page }) => {
   expect(after?.x).toBeGreaterThan(before.x + 60)
   expect(after?.y).toBeGreaterThan(before.y + 50)
 })
+
+test('editing a VNC connection keeps the TLS-before-RFB switch', async ({ page }) => {
+  await installTauriMock(page, {
+    connections: [
+      {
+        id: 'v9',
+        name: 'BMC console',
+        host: '10.0.0.20',
+        port: 5900,
+        username: '',
+        group: 'Lab',
+        kind: 'vnc',
+      },
+    ],
+    commandSnippets: [],
+  })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/')
+
+  const row = page.locator('.connection-item', { hasText: 'BMC console' })
+  await row.hover()
+  await row.locator('[title="Edit Connection"]').click()
+  await expect(page.locator('.conn-editor-modal')).toBeVisible()
+
+  // The flag must reach save_connection — it is dropped silently at
+  // persistence when either side forgets it (see the Rust round-trip test).
+  const tls = page.getByLabel('TLS encryption (TLS before RFB)')
+  await expect(tls).not.toBeChecked()
+  await tls.check()
+  await page.getByRole('button', { name: 'Update', exact: true }).click()
+
+  const saved = (await invokedCalls(page)).filter((c) => c.cmd === 'save_connection').at(-1)?.args
+    .config as Record<string, unknown>
+  expect(saved.kind).toBe('vnc')
+  expect(saved.vncTls).toBe(true)
+})

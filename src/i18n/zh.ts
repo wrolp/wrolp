@@ -264,6 +264,9 @@ const zh: Partial<Record<TranslationKey, string>> = {
   vncContinuousUpdates: '持续推送更新（实验）',
   vncContinuousUpdatesHelp:
     '让服务端在画面变化时立即推送，而不是逐帧应答请求（RFB -313）。不支持 fence 消息的旧服务端请保持关闭。',
+  vncTls: 'TLS 加密（先 TLS 再 RFB）',
+  vncTlsHelp:
+    '强制在 RFB 交换前完成 TLS 握手。把 VNC 包在 SSL/TLS 里的设备（如华为 BMC/KVM 开启了「SSL 加密」）也会被自动识别：端口静默、不发 RFB 版本串时自动改为先 TLS。自签名证书会被接受，并在日志中打印其指纹。',
   spiceTls: 'TLS 加密通道',
   spiceTlsHelp:
     '所有 SPICE 通道走 TLS——端口填服务端的 TLS 端口。自签名证书会被接受，并在日志中打印其指纹。',

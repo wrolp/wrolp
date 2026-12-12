@@ -494,6 +494,7 @@ export function VncCanvas({
               viaRemoteHost: cfg.vncViaRemoteHost,
               colorDepth: cfg.vncColorDepth === 16 ? 16 : 32,
               continuousUpdates: cfg.vncContinuousUpdates === true,
+              tls: cfg.vncTls === true,
             },
             tabId,
           )

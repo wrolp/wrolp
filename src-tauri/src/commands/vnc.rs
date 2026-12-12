@@ -56,6 +56,12 @@ pub struct VncConfig {
   /// predate the fence message may drop the connection on an unknown one.
   #[serde(default)]
   pub continuous_updates: bool,
+  /// Complete a TLS handshake before the RFB version exchange ("VNC over
+  /// SSL"). Required by consoles that wrap the whole RFB stream in TLS, as
+  /// opposed to VeNCrypt's in-protocol TLS. The certificate chain is not
+  /// validated; its SHA-256 fingerprint is logged.
+  #[serde(default)]
+  pub tls: bool,
 }
 
 fn default_vnc_port() -> u16 {
@@ -205,11 +211,39 @@ pub async fn connect_vnc(
     match started {
       Ok((handle, stream)) => {
         via_keepalive = Some(handle);
-        vnc_rfb::RfbClient::connect_over(stream, auth, pass, cfg.username.as_deref(), color_depth)
-          .await
+        // TLS, when enabled, sits outside RFB even through the tunnel — the
+        // channel is just an opaque byte pipe.
+        let wrapped: Result<Box<dyn vnc_rfb::RfbStream>, String> = if cfg.tls {
+          vnc_rfb::wrap_stream_tls(Box::new(stream), &remote_host, "VNC").await
+        } else {
+          Ok(Box::new(stream))
+        };
+        match wrapped {
+          Ok(stream) => {
+            vnc_rfb::RfbClient::connect_over(
+              stream,
+              auth,
+              pass,
+              cfg.username.as_deref(),
+              color_depth,
+            )
+            .await
+          }
+          Err(e) => Err(e),
+        }
       }
       Err(e) => Err(e),
     }
+  } else if cfg.tls {
+    vnc_rfb::RfbClient::connect_tls(
+      &host,
+      port,
+      auth,
+      pass,
+      cfg.username.as_deref(),
+      color_depth,
+    )
+    .await
   } else {
     vnc_rfb::RfbClient::connect(
       &host,

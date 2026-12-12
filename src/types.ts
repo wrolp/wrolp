@@ -48,6 +48,9 @@ export interface ConnectionConfig {
   /** VNC: ask the server for Continuous Updates (RFB -313). Opt-in because
    *  servers that predate the fence message may drop the connection. */
   vncContinuousUpdates?: boolean
+  /** VNC: complete a TLS handshake before the RFB exchange ("VNC over SSL",
+   *  e.g. Huawei BMC/KVM consoles). Not the same as VeNCrypt. */
+  vncTls?: boolean
   /** SPICE: wrap every channel socket in TLS (point the port at the server's
    *  TLS port). */
   spiceTls?: boolean
@@ -169,6 +172,8 @@ export interface VncConfig {
   colorDepth?: 16 | 32
   /** Ask the server for Continuous Updates (RFB -313). */
   continuousUpdates?: boolean
+  /** Wrap the whole RFB stream in TLS before the version exchange. */
+  tls?: boolean
 }
 
 /** One decoded frame the VncCanvas consumes from `pollVideo`. */

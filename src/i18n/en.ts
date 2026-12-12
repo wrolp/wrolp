@@ -266,6 +266,9 @@ const en = {
   vncContinuousUpdates: 'Continuous updates (experimental)',
   vncContinuousUpdatesHelp:
     'Ask the server to push changes immediately instead of answering frame requests (RFB -313). Leave off for older servers that do not know the fence message.',
+  vncTls: 'TLS encryption (TLS before RFB)',
+  vncTlsHelp:
+    'Force a TLS handshake before the RFB exchange. Consoles that wrap the whole VNC stream in SSL/TLS (e.g. Huawei BMC/KVM with “SSL encryption” enabled) are also detected automatically — a server that sends no RFB banner is retried over TLS. Self-signed certificates are accepted and their fingerprint is logged.',
   spiceTls: 'TLS encryption',
   spiceTlsHelp:
     'Wrap every SPICE channel in TLS — set the port to the server’s TLS port. Self-signed certificates are accepted and their fingerprint is logged.',

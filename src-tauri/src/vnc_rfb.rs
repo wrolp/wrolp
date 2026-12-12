@@ -496,11 +496,16 @@ pub(crate) async fn wrap_stream_tls(
   let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
   let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
     .map_err(|e| format!("{what} TLS server name failed: {e}"))?;
-  connector
-    .connect(name, stream)
-    .await
-    .map(|tls| Box::new(tls) as Box<dyn RfbStream>)
-    .map_err(|e| format!("{what} TLS handshake failed: {e}"))
+  // A peer that accepts TCP but never answers the ClientHello (a silent
+  // socket, not a TLS listener) would otherwise hang the connect command.
+  match tokio::time::timeout(HANDSHAKE_STEP_TIMEOUT, connector.connect(name, stream)).await {
+    Ok(Ok(tls)) => Ok(Box::new(tls) as Box<dyn RfbStream>),
+    Ok(Err(e)) => Err(format!("{what} TLS handshake failed: {e}")),
+    Err(_) => Err(format!(
+      "{what} TLS handshake timed out after {} s (server never answered — is this really a TLS endpoint?)",
+      HANDSHAKE_STEP_TIMEOUT.as_secs()
+    )),
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1002,10 +1007,21 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// afford it).
 const HANDSHAKE_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// RFB servers send their version banner as soon as the connection is
+/// accepted. A socket that stays silent this long is taken as a TLS-first
+/// console ("VNC over SSL") and wrapped automatically — a conforming server
+/// would already have spoken, and a TLS listener never speaks first.
+const BANNER_SNIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
 impl RfbClient {
   /// Open a TCP socket to `host:port` and complete the full RFB handshake
   /// (protocol version → auth → ClientInit → ServerInit). Returns a client
   /// ready to `poll()` frames.
+  ///
+  /// TLS-first consoles are detected here: if the server sends nothing
+  /// before [`BANNER_SNIFF_TIMEOUT`] expires, the socket is wrapped in TLS
+  /// and the handshake runs inside it. The explicit `tls` option on the
+  /// connection skips the wait ([`Self::connect_tls`]).
   pub async fn connect(
     host: &str,
     port: u16,
@@ -1014,18 +1030,63 @@ impl RfbClient {
     username: Option<&str>,
     color_depth: u32,
   ) -> Result<Self, String> {
+    let stream = Self::open_tcp(host, port).await?;
+    let mut first = [0u8; 1];
+    match tokio::time::timeout(BANNER_SNIFF_TIMEOUT, stream.peek(&mut first)).await {
+      Ok(Ok(0)) => Err(format!(
+        "VNC connect to {}:{} failed: connection closed before the RFB banner",
+        host, port
+      )),
+      Ok(Ok(_)) => Self::connect_over(stream, auth, password, username, color_depth).await,
+      Ok(Err(e)) => Err(format!("VNC connect to {}:{} failed: {e}", host, port)),
+      Err(_) => {
+        eprintln!(
+          "[vnc] {}:{} sent no RFB banner within {} ms — assuming TLS-first (VNC over SSL)",
+          host,
+          port,
+          BANNER_SNIFF_TIMEOUT.as_millis()
+        );
+        let tls = wrap_stream_tls(Box::new(stream), host, "VNC").await?;
+        Self::connect_over(tls, auth, password, username, color_depth).await
+      }
+    }
+  }
+
+  /// Open a TCP socket to `host:port` with a bounded connect timeout and
+  /// Nagle disabled (input packets are a handful of bytes; batching them
+  /// behind the previous ACK makes the remote pointer feel laggy).
+  async fn open_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
     let addr = format!("{}:{}", host, port);
     let stream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
       Ok(Ok(s)) => s,
       Ok(Err(e)) => return Err(format!("VNC connect to {} failed: {}", addr, e)),
       Err(_) => return Err(format!("VNC connect to {} timed out", addr)),
     };
-    // Pointer/keyboard packets are a handful of bytes each; Nagle would batch
-    // them behind the previous packet's ACK and make input feel laggy.
     if let Err(e) = stream.set_nodelay(true) {
       eprintln!("[vnc] set_nodelay on {addr} failed: {e} (input may lag)");
     }
-    Self::connect_over(stream, auth, password, username, color_depth).await
+    Ok(stream)
+  }
+
+  /// "VNC over TLS": complete a TLS handshake **before** any RFB byte, then
+  /// run the normal RFB handshake inside it.
+  ///
+  /// Some consoles (Huawei BMC/KVM with "SSL encryption" enabled) wrap the
+  /// whole RFB stream this way, as opposed to VeNCrypt which negotiates TLS
+  /// inside the RFB security handshake. Certificates are accepted with their
+  /// SHA-256 fingerprint logged (see [`wrap_stream_tls`]) — self-signed
+  /// servers are the norm and there is no trust store yet.
+  pub async fn connect_tls(
+    host: &str,
+    port: u16,
+    auth: AuthMode,
+    password: Option<&str>,
+    username: Option<&str>,
+    color_depth: u32,
+  ) -> Result<Self, String> {
+    let stream = Self::open_tcp(host, port).await?;
+    let tls = wrap_stream_tls(Box::new(stream), host, "VNC").await?;
+    Self::connect_over(tls, auth, password, username, color_depth).await
   }
 
   /// Complete the RFB handshake over an already-open transport — used when
@@ -4290,6 +4351,89 @@ mod vencrypt_tests {
     let response = server_task.await.unwrap();
     let hex: String = response.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(hex, "915c219135ca68fb88f7a7e08e197cc6");
+  }
+}
+
+#[cfg(test)]
+mod auto_tls_tests {
+  use super::*;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  /// Minimal server side of an RFB 3.8 handshake with security type None:
+  /// banner → version → security list → SecurityResult → ServerInit 800x600.
+  async fn serve_none_auth<S: AsyncRead + AsyncWrite + Unpin>(mut s: S) {
+    s.write_all(b"RFB 003.008\n").await.unwrap();
+    let mut ver = [0u8; 12];
+    s.read_exact(&mut ver).await.unwrap();
+    assert_eq!(&ver, b"RFB 003.008\n");
+    s.write_all(&[1, 1]).await.unwrap(); // one type: None
+    let mut chosen = [0u8; 1];
+    s.read_exact(&mut chosen).await.unwrap();
+    assert_eq!(chosen[0], 1);
+    s.write_all(&0u32.to_be_bytes()).await.unwrap(); // SecurityResult OK
+    let mut shared = [0u8; 1];
+    s.read_exact(&mut shared).await.unwrap();
+    let mut init = [0u8; 24];
+    init[0..2].copy_from_slice(&800u16.to_be_bytes());
+    init[2..4].copy_from_slice(&600u16.to_be_bytes());
+    s.write_all(&init).await.unwrap(); // no name
+                                       // Give the client's post-handshake writes a moment before the socket
+                                       // drops, so they do not race the close.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+  }
+
+  fn tls_acceptor() -> tokio_rustls::TlsAcceptor {
+    use std::sync::Arc;
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+    let key_der =
+      rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+      rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
+    tokio_rustls::TlsAcceptor::from(Arc::new(config))
+  }
+
+  /// A console that wraps RFB in TLS never sends the banner in cleartext;
+  /// `connect` must notice the silence and retry inside TLS.
+  #[tokio::test]
+  async fn connect_auto_wraps_tls_when_server_stays_silent() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = tls_acceptor();
+    let server = tokio::spawn(async move {
+      let (sock, _) = listener.accept().await.unwrap();
+      let tls = acceptor.accept(sock).await.unwrap();
+      serve_none_auth(tls).await;
+    });
+
+    let client = RfbClient::connect("127.0.0.1", port, AuthMode::None, None, None, 32)
+      .await
+      .expect("TLS-first console must connect through the auto wrap");
+    assert_eq!((client.width(), client.height()), (800, 600));
+    server.await.unwrap();
+  }
+
+  /// A conforming server greets immediately; the sniffer must not touch TLS.
+  #[tokio::test]
+  async fn connect_keeps_plain_rfb_when_banner_arrives() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+      let (sock, _) = listener.accept().await.unwrap();
+      serve_none_auth(sock).await;
+    });
+
+    let client = RfbClient::connect("127.0.0.1", port, AuthMode::None, None, None, 32)
+      .await
+      .expect("plain RFB server must connect without TLS");
+    assert_eq!((client.width(), client.height()), (800, 600));
+    server.await.unwrap();
   }
 }
 
