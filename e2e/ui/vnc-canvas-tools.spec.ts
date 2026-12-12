@@ -187,6 +187,33 @@ test('a multi-monitor SPICE desktop offers a local-only screen picker', async ({
   expect(cmds).not.toContain('vnc_select_screen')
 })
 
+test('a read-only SPICE console shows the badge and sends no input', async ({ page }) => {
+  const spiceConn: MockConnection = {
+    id: 's4',
+    name: 'Watch VM',
+    host: '192.168.1.63',
+    port: 5900,
+    username: '',
+    kind: 'spice',
+    vncViewOnly: true,
+  }
+  await installTauriMock(page, {
+    connections: [spiceConn],
+    pollVideo: { width: 400, height: 300 },
+  })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+  await expect(page.locator('.vnc-canvas')).toBeVisible()
+  await expect(page.getByText('Read-only')).toBeVisible()
+
+  await page.locator('.vnc-canvas').click({ position: { x: 40, y: 40 } })
+  await page.keyboard.press('a')
+  await page.waitForTimeout(150)
+  const cmds = (await invokedCalls(page)).map((c) => c.cmd)
+  expect(cmds).not.toContain('spice_input')
+})
+
 test('the USB picker redirects a host device through the backend', async ({ page }) => {
   const spiceConn: MockConnection = {
     id: 's3',

@@ -2086,7 +2086,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       autoLogin: isTelnet ? autoLogin : undefined,
       vncViaConnectionId: isDisplay ? vncViaConnectionId || undefined : undefined,
       vncAuthType: isVnc && vncAuthPref !== 'auto' ? vncAuthPref : undefined,
-      vncViewOnly: isVnc && vncViewOnly ? true : undefined,
+      vncViewOnly: isDisplay && vncViewOnly ? true : undefined,
       vncColorDepth: isVnc && vncColorDepth === 16 ? 16 : undefined,
       vncContinuousUpdates: isVnc && vncContinuousUpdates ? true : undefined,
       spiceTls: isSpice && spiceTls ? true : undefined,
@@ -2822,26 +2822,6 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                     >
                       <input
                         type="checkbox"
-                        checked={vncViewOnly}
-                        onChange={(e) => setVncViewOnly(e.target.checked)}
-                      />
-                      {t('vncViewOnly')}
-                    </label>
-                    <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
-                      {t('vncViewOnlyHelp')}
-                    </div>
-                  </div>
-                  <div className="form-group">
-                    <label
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        fontWeight: 'normal',
-                      }}
-                    >
-                      <input
-                        type="checkbox"
                         checked={vncContinuousUpdates}
                         onChange={(e) => setVncContinuousUpdates(e.target.checked)}
                       />
@@ -2852,6 +2832,28 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                     </div>
                   </div>
                 </>
+              )}
+              {(kind === 'vnc' || kind === 'spice') && (
+                <div className="form-group">
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      fontWeight: 'normal',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={vncViewOnly}
+                      onChange={(e) => setVncViewOnly(e.target.checked)}
+                    />
+                    {t('vncViewOnly')}
+                  </label>
+                  <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
+                    {t('vncViewOnlyHelp')}
+                  </div>
+                </div>
               )}
               <div className="form-group">
                 <label>{t('vncViaTunnel')}</label>

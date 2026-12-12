@@ -1308,8 +1308,8 @@ export function VncCanvas({
         <div
           style={{
             position: 'absolute',
-            top: 8,
-            right: 8,
+            left: 8,
+            bottom: 48,
             zIndex: 1,
             padding: '2px 8px',
             fontSize: 11,
@@ -1388,9 +1388,9 @@ export function VncCanvas({
           </button>
         </div>
       )}
-      {(kind === 'vnc' || kind === 'spice') && !viewOnly && (
+      {(kind === 'vnc' || kind === 'spice') && (
         <>
-          {keysMenuOpen && (
+          {!viewOnly && keysMenuOpen && (
             // Click-away shield: closes the menu without letting the click
             // reach the canvas (which would send a remote mouse-down).
             <div
@@ -1436,31 +1436,33 @@ export function VncCanvas({
                 {t('spiceUsb')}
               </button>
             )}
-            <button
-              type="button"
-              className="vnc-keys-btn"
-              title={t('vncKeysHint')}
-              // Keep the keyboard on the canvas: the click is a side trip.
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={(e) => {
-                e.stopPropagation()
-                setKeysMenuOpen((open) => !open)
-                setUsbOpen(false)
-              }}
-              style={{
-                padding: '3px 10px',
-                fontSize: 12,
-                lineHeight: 1.6,
-                color: '#ddd',
-                background: 'rgba(32,32,32,0.78)',
-                border: '1px solid rgba(255,255,255,0.18)',
-                borderRadius: 4,
-                cursor: 'pointer',
-              }}
-            >
-              ⌨ {t('vncSendKeys')}
-            </button>
-            {kind === 'spice' && frameMeta && clipboardAgent === false && (
+            {!viewOnly && (
+              <button
+                type="button"
+                className="vnc-keys-btn"
+                title={t('vncKeysHint')}
+                // Keep the keyboard on the canvas: the click is a side trip.
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setKeysMenuOpen((open) => !open)
+                  setUsbOpen(false)
+                }}
+                style={{
+                  padding: '3px 10px',
+                  fontSize: 12,
+                  lineHeight: 1.6,
+                  color: '#ddd',
+                  background: 'rgba(32,32,32,0.78)',
+                  border: '1px solid rgba(255,255,255,0.18)',
+                  borderRadius: 4,
+                  cursor: 'pointer',
+                }}
+              >
+                ⌨ {t('vncSendKeys')}
+              </button>
+            )}
+            {kind === 'spice' && !viewOnly && frameMeta && clipboardAgent === false && (
               // No guest agent: its own Ctrl+V can only reach the guest's
               // clipboard, so the host clipboard gets an explicit button.
               <button
@@ -1493,7 +1495,7 @@ export function VncCanvas({
           {usbOpen && kind === 'spice' && (
             <SpiceUsbPanel tabId={tabId} onClose={() => setUsbOpen(false)} />
           )}
-          {keysMenuOpen && (
+          {!viewOnly && keysMenuOpen && (
             <div
               style={{
                 position: 'absolute',

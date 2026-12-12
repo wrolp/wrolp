@@ -39,8 +39,8 @@ export interface ConnectionConfig {
   /** Host to reach from inside the tunnel (default "127.0.0.1" — the display
    *  server usually runs on the jump host itself). */
   vncViaRemoteHost?: string
-  /** VNC: open the console read-only — keyboard, pointer and paste actions
-   *  are dropped in the canvas. */
+  /** VNC/SPICE: open the console read-only — keyboard, pointer and paste
+   *  actions are dropped in the canvas. */
   vncViewOnly?: boolean
   /** VNC: requested colour depth (32 = BGRA32, 16 = RGB565 to halve the wire
    *  bytes on slow links). */
