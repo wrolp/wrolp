@@ -358,9 +358,11 @@ test('the USB picker redirects a host device through the backend', async ({ page
         productId: 0xc52b,
         product: 'USB Receiver',
         manufacturer: 'Logitech',
+        serial: 'ABC123',
         classCode: 0,
         subclass: 0,
         protocol: 0,
+        interfaceClasses: [3],
         speed: 'full',
       },
       {
@@ -373,7 +375,22 @@ test('the USB picker redirects a host device through the backend', async ({ page
         classCode: 0,
         subclass: 0,
         protocol: 0,
+        interfaceClasses: [8],
         speed: 'high',
+      },
+      {
+        bus: 3,
+        address: 2,
+        vendorId: 0x8087,
+        productId: 0x0036,
+        product: null,
+        manufacturer: null,
+        friendlyName: 'Intel(R) Wireless Bluetooth(R)',
+        classCode: 0,
+        subclass: 0,
+        protocol: 0,
+        interfaceClasses: [224],
+        speed: 'full',
       },
     ],
   })
@@ -386,6 +403,13 @@ test('the USB picker redirects a host device through the backend', async ({ page
   await expect(panel).toBeVisible()
   await expect(panel.getByText('USB Receiver', { exact: false })).toBeVisible()
   await expect(panel.getByText('Cruzer', { exact: false })).toBeVisible()
+  // Serial and interface-class labels distinguish otherwise identical rows…
+  await expect(panel).toContainText('SN ABC123')
+  await expect(panel).toContainText('HID')
+  await expect(panel).toContainText('Mass storage')
+  // …and a device libusb cannot open falls back to the Windows device name.
+  await expect(panel).toContainText('Intel(R) Wireless Bluetooth(R)')
+  await expect(panel).toContainText('· Wireless')
 
   await panel.getByRole('button', { name: 'Connect' }).first().click()
   await expect

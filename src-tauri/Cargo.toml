@@ -55,6 +55,7 @@ windows = { version = "0.62", features = [
   "Win32_System_DataExchange",
   "Win32_System_Memory",
   "Win32_System_Ole",
+  "Win32_Devices_DeviceAndDriverInstallation",
 ] }
 windows-core = "0.62"
 webview2-com = "0.39"

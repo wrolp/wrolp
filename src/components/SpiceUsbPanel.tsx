@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { spiceUsbAttach, spiceUsbDetach, spiceUsbList, spiceUsbState } from '../commands'
 import { useI18n } from '../i18n'
+import type { TranslationKey } from '../i18n/en'
 import type { SpiceUsbDevice, SpiceUsbSnapshot } from '../types'
 
 interface Props {
@@ -10,9 +11,51 @@ interface Props {
 
 const hex = (value: number) => value.toString(16).padStart(4, '0')
 
+// USB interface classes worth naming in the picker (the rest stay unlabelled).
+const CLASS_KEYS: Record<number, TranslationKey> = {
+  1: 'spiceUsbClassAudio',
+  2: 'spiceUsbClassComm',
+  3: 'spiceUsbClassHid',
+  6: 'spiceUsbClassImage',
+  7: 'spiceUsbClassPrinter',
+  8: 'spiceUsbClassStorage',
+  10: 'spiceUsbClassCdc',
+  11: 'spiceUsbClassSmartcard',
+  14: 'spiceUsbClassVideo',
+  224: 'spiceUsbClassWireless',
+  239: 'spiceUsbClassMisc',
+  255: 'spiceUsbClassVendor',
+}
+
+/** Product name, else Windows' device name, else the manufacturer. */
+function deviceTitle(device: SpiceUsbDevice): string {
+  return device.product || device.friendlyName || device.manufacturer || 'USB device'
+}
+
+function deviceDetails(device: SpiceUsbDevice, t: (key: TranslationKey) => string): string[] {
+  const parts = [
+    `${hex(device.vendorId)}:${hex(device.productId)}`,
+    `bus ${device.bus} addr ${device.address}`,
+    device.speed,
+  ]
+  if (device.manufacturer && device.manufacturer !== deviceTitle(device)) {
+    parts.push(device.manufacturer)
+  }
+  if (device.serial) parts.push(`SN ${device.serial}`)
+  const codes = device.interfaceClasses?.length ? device.interfaceClasses : [device.classCode]
+  const labels: string[] = []
+  for (const code of codes) {
+    const key = CLASS_KEYS[code]
+    if (!key) continue
+    const label = t(key)
+    if (!labels.includes(label)) labels.push(label)
+  }
+  if (labels.length > 0) parts.push(labels.slice(0, 3).join(' / '))
+  return parts
+}
+
 function deviceName(device: SpiceUsbDevice): string {
-  const name = device.product || device.manufacturer || 'USB device'
-  return `${name} (${hex(device.vendorId)}:${hex(device.productId)})`
+  return `${deviceTitle(device)} (${hex(device.vendorId)}:${hex(device.productId)})`
 }
 
 const buttonStyle = {
@@ -174,12 +217,13 @@ export function SpiceUsbPanel({ tabId, onClose }: Props) {
                 borderBottom: '1px solid rgba(255,255,255,0.06)',
               }}
             >
-              <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                {deviceName(device)}
-                <span style={{ opacity: 0.6 }}>
-                  {' '}
-                  · bus {device.bus} addr {device.address} · {device.speed}
-                </span>
+              <span style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {deviceTitle(device)}
+                </div>
+                <div style={{ opacity: 0.65, fontSize: 11, lineHeight: 1.35 }}>
+                  {deviceDetails(device, t).join(' · ')}
+                </div>
               </span>
               <button type="button" style={buttonStyle} onClick={() => void attach(device)}>
                 {t('spiceUsbConnect')}

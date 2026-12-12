@@ -93,9 +93,13 @@ export interface SpiceUsbDevice {
   productId: number
   product?: string | null
   manufacturer?: string | null
+  serial?: string | null
+  /** Windows' own name for a device libusb cannot open to read strings. */
+  friendlyName?: string | null
   classCode: number
   subclass: number
   protocol: number
+  interfaceClasses?: number[]
   speed: string
 }
 

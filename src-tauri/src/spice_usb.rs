@@ -105,9 +105,18 @@ pub struct UsbDeviceInfo {
   pub product_id: u16,
   pub product: Option<String>,
   pub manufacturer: Option<String>,
+  pub serial: Option<String>,
+  /// Windows' own device name, used when libusb cannot open the device to read
+  /// its string descriptors (a device bound to its native driver, e.g. a
+  /// Bluetooth adapter or a USBSTOR flash disk).
+  pub friendly_name: Option<String>,
   pub class_code: u8,
   pub subclass: u8,
   pub protocol: u8,
+  /// Distinct interface class codes (mass storage, HID, video …). Device-level
+  /// `class_code` is 0 on most composite devices, so the picker labels from
+  /// these instead.
+  pub interface_classes: Vec<u8>,
   pub speed: String,
 }
 
@@ -702,16 +711,24 @@ impl Worker {
 
     let product = handle.read_product_string_ascii(&descriptor).ok();
     let manufacturer = handle.read_manufacturer_string_ascii(&descriptor).ok();
+    let serial = handle.read_serial_number_string_ascii(&descriptor).ok();
+    let vendor_id = descriptor.vendor_id();
+    let product_id = descriptor.product_id();
     let info = UsbDeviceInfo {
       bus: device.bus_number(),
       address: device.address(),
-      vendor_id: descriptor.vendor_id(),
-      product_id: descriptor.product_id(),
+      vendor_id,
+      product_id,
       product,
       manufacturer,
+      serial,
+      friendly_name: windows_device_names()
+        .get(&(vendor_id, product_id))
+        .cloned(),
       class_code: descriptor.class_code(),
       subclass: descriptor.sub_class_code(),
       protocol: descriptor.protocol_code(),
+      interface_classes: config_interface_classes(&config),
       speed: speed_name(device.speed()).to_string(),
     };
 
@@ -1267,6 +1284,118 @@ fn refresh_device(dev: &mut Device) -> Result<(), String> {
   Ok(())
 }
 
+/// Distinct interface class codes of the active configuration, in wire order.
+/// Composite devices report `class_code == 0` at the device level, so the
+/// picker needs these to say what the device actually is.
+fn config_interface_classes(config: &rusb::ConfigDescriptor) -> Vec<u8> {
+  let mut out: Vec<u8> = Vec::new();
+  for interface in config.interfaces() {
+    if let Some(desc) = interface.descriptors().next() {
+      let code = desc.class_code();
+      if !out.contains(&code) {
+        out.push(code);
+      }
+    }
+  }
+  out.truncate(8);
+  out
+}
+
+/// VID/PID from a PnP instance id such as `USB\VID_058F&PID_6387\…`.
+fn parse_pnp_vid_pid(instance_id: &str) -> Option<(u16, u16)> {
+  let upper = instance_id.to_ascii_uppercase();
+  let vid = upper.find("VID_")? + 4;
+  let pid = upper.find("PID_")? + 4;
+  let vid = u16::from_str_radix(upper.get(vid..vid + 4)?, 16).ok()?;
+  let pid = u16::from_str_radix(upper.get(pid..pid + 4)?, 16).ok()?;
+  Some((vid, pid))
+}
+
+/// Present USB devices' system names keyed by VID:PID, from the Windows device
+/// tree. libusb can only read string descriptors from devices it can open; for
+/// anything still bound to its native driver (Bluetooth, HID, USBSTOR) this is
+/// the only human-readable name available.
+#[cfg(windows)]
+fn windows_device_names() -> std::collections::HashMap<(u16, u16), String> {
+  use std::collections::HashMap;
+  use windows::core::PCWSTR;
+  use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceRegistryPropertyW, DIGCF_ALLCLASSES,
+    DIGCF_PRESENT, SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SP_DEVINFO_DATA,
+  };
+
+  let mut names = HashMap::new();
+  unsafe {
+    let Ok(set) =
+      SetupDiGetClassDevsW(None, PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_ALLCLASSES)
+    else {
+      return names;
+    };
+    let mut index = 0u32;
+    loop {
+      let mut info = SP_DEVINFO_DATA {
+        cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+        ..Default::default()
+      };
+      if SetupDiEnumDeviceInfo(set, index, &mut info).is_err() {
+        break;
+      }
+      index += 1;
+      let mut id = [0u16; 256];
+      if SetupDiGetDeviceInstanceIdW(set, &info, Some(&mut id), None).is_err() {
+        continue;
+      }
+      let Some(len) = id.iter().position(|&c| c == 0) else {
+        continue;
+      };
+      let instance = String::from_utf16_lossy(&id[..len]);
+      if !instance.to_ascii_uppercase().starts_with("USB\\") {
+        continue;
+      }
+      let Some((vid, pid)) = parse_pnp_vid_pid(&instance) else {
+        continue;
+      };
+      let mut name = String::new();
+      for property in [SPDRP_FRIENDLYNAME, SPDRP_DEVICEDESC] {
+        let mut buf = [0u8; 2048];
+        let mut kind = 0u32;
+        if SetupDiGetDeviceRegistryPropertyW(
+          set,
+          &info,
+          property,
+          Some(&mut kind),
+          Some(&mut buf),
+          None,
+        )
+        .is_ok()
+        {
+          let words: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&c| c != 0)
+            .collect();
+          let text = String::from_utf16_lossy(&words);
+          if !text.trim().is_empty() {
+            name = text;
+            break;
+          }
+        }
+      }
+      if !name.is_empty() {
+        names.entry((vid, pid)).or_insert(name);
+      }
+    }
+    let _ = SetupDiDestroyDeviceInfoList(set);
+  }
+  names
+}
+
+#[cfg(not(windows))]
+fn windows_device_names() -> std::collections::HashMap<(u16, u16), String> {
+  std::collections::HashMap::new()
+}
+
 fn speed_name(speed: rusb::Speed) -> &'static str {
   match speed {
     rusb::Speed::Low => "low",
@@ -1300,6 +1429,7 @@ pub fn list_devices() -> Result<Vec<UsbDeviceInfo>, String> {
   let devices = ctx
     .devices()
     .map_err(|e| format!("could not enumerate USB devices: {e}"))?;
+  let friendly = windows_device_names();
   let mut out = Vec::new();
   for device in devices.iter() {
     let Ok(descriptor) = device.device_descriptor() else {
@@ -1308,23 +1438,33 @@ pub fn list_devices() -> Result<Vec<UsbDeviceInfo>, String> {
     if descriptor.class_code() == 9 {
       continue; // hub
     }
-    let (product, manufacturer) = match device.open() {
+    let (product, manufacturer, serial) = match device.open() {
       Ok(handle) => (
         handle.read_product_string_ascii(&descriptor).ok(),
         handle.read_manufacturer_string_ascii(&descriptor).ok(),
+        handle.read_serial_number_string_ascii(&descriptor).ok(),
       ),
-      Err(_) => (None, None),
+      Err(_) => (None, None, None),
     };
+    let interface_classes = device
+      .active_config_descriptor()
+      .map(|config| config_interface_classes(&config))
+      .unwrap_or_default();
+    let vendor_id = descriptor.vendor_id();
+    let product_id = descriptor.product_id();
     out.push(UsbDeviceInfo {
       bus: device.bus_number(),
       address: device.address(),
-      vendor_id: descriptor.vendor_id(),
-      product_id: descriptor.product_id(),
+      vendor_id,
+      product_id,
       product,
       manufacturer,
+      serial,
+      friendly_name: friendly.get(&(vendor_id, product_id)).cloned(),
       class_code: descriptor.class_code(),
       subclass: descriptor.sub_class_code(),
       protocol: descriptor.protocol_code(),
+      interface_classes,
       speed: speed_name(device.speed()).to_string(),
     });
   }
@@ -1361,6 +1501,19 @@ mod tests {
     th[2..4].copy_from_slice(&(data.len() as u16).to_le_bytes());
     th[8..10].copy_from_slice(&((data.len() as u32 >> 16) as u16).to_le_bytes());
     make_packet(MSG_BULK_PACKET, id, &th, data)
+  }
+
+  #[test]
+  fn pnp_instance_ids_yield_vid_pid() {
+    assert_eq!(
+      parse_pnp_vid_pid("USB\\VID_058F&PID_6387\\058F63870000"),
+      Some((0x058f, 0x6387))
+    );
+    assert_eq!(
+      parse_pnp_vid_pid("usb\\vid_8087&pid_0036\\5&2b6a1c3&0&1"),
+      Some((0x8087, 0x0036))
+    );
+    assert_eq!(parse_pnp_vid_pid("USB\\ROOT_HUB30\\4&1"), None);
   }
 
   #[test]
