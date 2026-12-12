@@ -4960,12 +4960,6 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   const ghostTail = (st: GhostState) =>
     st.line ? (ghostRemainder(st.line, st.items[st.active]?.command ?? '') ?? '') : ''
 
-  /** Is the visible tail a whole new argument rather than the rest of this word? */
-  const startsNewArgument = (st: GhostState) => {
-    const rest = ghostRemainder(st.line, st.items[st.active]?.command ?? '')
-    return !!rest && /^\s/.test(rest)
-  }
-
   /**
    * Re-match the projected input line. Called on every keystroke, so a stale
    * answer can never outlive one key: the list narrows as the user types and
@@ -5274,12 +5268,12 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
         // a case-different candidate has no tail to show, so it never takes the
         // key either — nothing visible means nothing for the user to expect.
         if (!ghostTail(st)) return false
-        // `word` finishes the word at the caret. A remainder that starts with
-        // blanks would start a NEW argument — a flag the user never typed, one
-        // Enter away from the history (`ls -alh` + ` -` ran as `ls -alh -`). The
-        // tail stays visible; `End` and the list still take the whole thing, so
-        // the walk to the next argument remains available, just not on a bare →.
-        if (near === 'word' && startsNewArgument(st)) return false
+        // `word` finishes the nearest part of the tail, and a part that starts a
+        // new argument travels with the blank before it (ghostWordRemainder) —
+        // pressing → must apply what the grey text shows (BUGS.md B84), so the
+        // walk is one argument per press. Whatever lands is echoed on the line
+        // before Enter, and the accepted bytes are recorded as typed (B83), so
+        // no tail can reach the history without having been on the line.
         acceptGhost(st.active, near)
         return true
       case 'End':

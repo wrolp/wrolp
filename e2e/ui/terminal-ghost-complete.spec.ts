@@ -224,11 +224,10 @@ test('the tail starts one cell right of the last glyph typed, not on top of it',
   expect(Math.abs(box!.x - endsAt!)).toBeLessThan(1.5)
 })
 
-test('→ finishes the word at the caret, End finishes the command', async ({ page }) => {
-  // The default `word` mode. `→` never starts a new argument: at `git status` the
-  // remaining ` -sb` is a flag the user did not type, and taking it on a bare →
-  // puts a command they never asked for one Enter away from the history
-  // (BUGS.md B83: `ls -alh` was recorded as `ls -alh -`).
+test('→ walks the tail one part at a time, End finishes the command', async ({ page }) => {
+  // The default `word` mode. Each → applies the nearest part of the visible tail;
+  // a part that starts a new argument comes with the blank before it — pressing →
+  // must apply what the grey text shows (BUGS.md B84).
   await openTerminal(page)
   await page.keyboard.type('git s', { delay: 60 })
   await expect(ghost(page)).toHaveText('tatus -sb')
@@ -237,15 +236,10 @@ test('→ finishes the word at the caret, End finishes the command', async ({ pa
   let bytes = await sentInput(page)
   expect(bytes[bytes.length - 1]).toBe('tatus')
   await expect(page.locator('.xterm-rows')).toContainText(`${PROMPT}git status`)
-  // The rest stays offered, but a new argument is only taken by End (or the list).
+  // The rest stays offered; the next press takes the next argument whole.
   await expect(ghost(page)).toHaveText(' -sb')
 
   await page.keyboard.press('ArrowRight')
-  expect(await sentInput(page)).toContain('\x1b[C')
-  await expect(page.locator('.xterm-rows')).toContainText(`${PROMPT}git status`)
-  await expect(ghost(page)).toHaveText(' -sb')
-
-  await page.keyboard.press('End')
   bytes = await sentInput(page)
   expect(bytes[bytes.length - 1]).toBe(' -sb')
   await expect(page.locator('.xterm-rows')).toContainText(`${PROMPT}git status -sb`)

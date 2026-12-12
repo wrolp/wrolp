@@ -809,13 +809,13 @@ const en = {
   termGhostSuggestHelp:
     'On by default; the terminal’s right-click menu toggles it too. Serial consoles are left out — they have no line editor to complete into.',
   termGhostAccept: 'Right arrow applies',
-  termGhostAcceptWord: 'the word at the caret (End = whole command)',
-  termGhostAcceptAll: 'the whole command (End = nearest word)',
+  termGhostAcceptWord: 'the nearest part (End = whole command)',
+  termGhostAcceptAll: 'the whole command (End = nearest part)',
   termGhostAcceptHelp:
-    '→ finishes the word you are in; it never starts a new argument, so a flag the line does not already have cannot slip in unnoticed. The rest of a multi-word suggestion stays offered — End types it, and a pick from the candidate list always puts the whole command on the line.',
+    '→ finishes the nearest part of the suggestion — a new argument comes with the space before it, so repeated presses walk the command. The rest stays offered: End types the whole command, and a pick from the candidate list always puts it on the line.',
   ghostSuggest: 'Command candidates',
   ghostSuggestHint:
-    '→ finish word · End whole · ↑↓ pick · Enter insert · Alt+/ list all · Esc close',
+    '→ finish part · End whole · ↑↓ pick · Enter insert · Alt+/ list all · Esc close',
   ghostSuggestMore:
     '{count} more not shown — keep typing to narrow, or Alt+/ for the full list · {keys}',
   ghostSrcHistory: 'history',

@@ -460,14 +460,14 @@ const DEFS: SettingDef[] = [
     group: 'terminal',
     default: 'word',
     // How far one → takes from a multi-word suggestion. `word` (the default)
-    // finishes the word at the caret and never starts a new argument — a flag the
-    // line does not already have cannot be appended unnoticed (BUGS.md B83);
+    // finishes the nearest part of the tail — a new argument travels with the
+    // blank before it, so repeated presses walk the command one part at a time;
     // `all` finishes the command in one press. `End` always takes the other half,
     // so both actions stay reachable however this is set, and a list pick is
     // always `all`.
     storage: { kind: 'localStorage', key: TERMINAL_APPEARANCE_KEYS.ghostAccept },
     describe:
-      'What the right arrow applies from a ghost command suggestion: "word" the word at the caret (End applies the whole command), or "all" the whole command at once (End applies just the current word).',
+      'What the right arrow applies from a ghost command suggestion: "word" the nearest part of the tail (End applies the whole command), or "all" the whole command at once (End applies just the current part).',
   },
   {
     key: 'terminal.continuationSymbol',

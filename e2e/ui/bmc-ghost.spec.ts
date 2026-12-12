@@ -1,5 +1,5 @@
 import { test, expect, type Page } from './helpers/fixtures'
-import { installTauriMock } from './helpers/tauriMock'
+import { installTauriMock, invokedCalls } from './helpers/tauriMock'
 
 // A BMC's IPMI SOL session ends at a shell prompt like any other console, so the
 // ghost completion applies there too (it used to be excluded alongside serial).
@@ -70,4 +70,41 @@ test('a BMC SOL console shows the ghost completion tail', async ({ page }) => {
 
   await expect(page.locator('.term-ghost')).toBeVisible()
   await expect(page.locator('.term-ghost')).toContainText('tatus')
+})
+
+test('→ applies the argument tail a BMC prompt offers', async ({ page }) => {
+  // The report (BUGS.md B84): `netstat` was on the line with ` -tnlp` greyed out
+  // behind it, and → did nothing — the old new-argument guard handed the key to
+  // the shell. The grey text is the promise; one press has to type exactly it.
+  await installTauriMock(page, {
+    connections: [BMC_CONN],
+    pollOutputChunks: [[PROMPT]],
+    commandSnippets: [
+      {
+        id: 's2',
+        command: 'netstat -tnlp',
+        alias: null,
+        hidden: false,
+        connectionId: null,
+        description: null,
+      },
+    ],
+  })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/')
+  await page.locator('.connection-item').first().click()
+  await expect(page.locator('.xterm-rows')).toContainText(PROMPT)
+
+  await installEcho(page)
+  await page.locator('.xterm-screen').click()
+  await page.keyboard.type('netstat', { delay: 60 })
+  await expect(page.locator('.term-ghost')).toContainText('-tnlp')
+
+  await page.keyboard.press('ArrowRight')
+  const sent = (await invokedCalls(page))
+    .filter((c) => c.cmd === 'bmc_send_input')
+    .map((c) => String(c.args.data))
+  expect(sent.at(-1)).toBe(' -tnlp')
+  await expect(page.locator('.xterm-rows')).toContainText(`${PROMPT}netstat -tnlp`)
+  await expect(page.locator('.term-ghost')).toHaveText('')
 })

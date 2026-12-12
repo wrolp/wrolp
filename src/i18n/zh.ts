@@ -771,7 +771,7 @@ const zh: Partial<Record<TranslationKey, string>> = {
   termGhostAcceptWord: '光标所在的一段（End = 整条）',
   termGhostAcceptAll: '整条（End = 最近的一段）',
   termGhostAcceptHelp:
-    '→ 只补全光标所在的那一段，不会自行接上下一个参数 —— 行里没有的标志不会悄悄进入命令行。多词建议的其余部分仍然保留：End 写入，从候选列表选择则始终把整条命令放到输入行。',
+    '→ 补全建议的最近一段 —— 新参数连同它前面的空格一起写入，连按几次即逐段走完整条命令。其余部分仍然保留：End 写入整条，从候选列表选择则始终把整条命令放到输入行。',
   ghostSuggest: '命令候选',
   ghostSuggestHint: '→ 补全本段 · End 整条 · ↑↓ 选择 · Enter 插入 · Alt+/ 列全部 · Esc 关闭',
   ghostSuggestMore: '另有 {count} 条未显示——继续输入可缩小，再按 Alt+/ 看全部 · {keys}',
