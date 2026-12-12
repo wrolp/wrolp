@@ -1702,14 +1702,29 @@
 .term-pane-console-tools {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
   margin-left: auto;
   flex-shrink: 0;
 
-  // The chips reuse `.term-pane-file-tab`; buttons bring their own UA chrome.
-  > button {
+  // The chips reuse `.term-pane-file-tab`, whose dim colour disappears on this
+  // lifted bar and whose padding is sized for the tab strip. The zoom buttons
+  // sit one level deeper, so they need the same chrome explicitly — without
+  // `background: transparent` they keep the UA's grey button face, which is
+  // what made the zoom cluster unreadable.
+  > button,
+  .vnc-zoom-group > button {
     font: inherit;
+    font-size: var(--fs-xs);
+    line-height: 1.2;
+    padding: 1px 5px;
     background: transparent;
+    color: $text-secondary;
+  }
+
+  > button:hover,
+  .vnc-zoom-group > button:hover {
+    color: $text-primary;
+    background: rgba($text-primary, 0.1);
   }
 }
 
@@ -1729,10 +1744,14 @@
     padding: 0;
     background: transparent;
     border: none;
+    gap: 1px;
   }
 
   > button {
     font: inherit;
+    background: transparent;
+    border: none;
+    color: inherit;
   }
 }
 

@@ -83,6 +83,18 @@ test('the zoom control switches between fit, actual size and stepped zoom', asyn
     .toBe(true)
   expect(await scroller.evaluate((el) => getComputedStyle(el).overflowX)).toBe('auto')
 
+  // The header chips must not keep the UA button face: a transparent
+  // background is what makes the zoom glyphs readable on the dark header, and
+  // the chips are sized to sit inside the 26px bar. Move the pointer off the
+  // button first — a hovering chip legitimately paints its hover tint.
+  await page.mouse.move(0, 0)
+  const zoomIn = await page.locator('.vnc-zoom-in').evaluate((el) => {
+    const s = getComputedStyle(el)
+    return { bg: s.backgroundColor, height: el.getBoundingClientRect().height }
+  })
+  expect(zoomIn.bg).toBe('rgba(0, 0, 0, 0)')
+  expect(zoomIn.height).toBeLessThan(20)
+
   // And fit restores the proportional size.
   await page.locator('.vnc-zoom-fit').click()
   await expect.poll(width).toBeGreaterThan(400)

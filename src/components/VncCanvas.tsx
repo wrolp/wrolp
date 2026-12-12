@@ -1358,7 +1358,7 @@ export function VncCanvas({
             title={t('vncZoomActual')}
             style={
               headerMounted
-                ? { minWidth: 34, textAlign: 'center' }
+                ? { minWidth: 28, textAlign: 'center' }
                 : { ...zoomButtonStyle, minWidth: 40, textAlign: 'center' }
             }
             onMouseDown={(e) => e.preventDefault()}
