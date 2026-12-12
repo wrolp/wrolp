@@ -2451,18 +2451,22 @@ impl RfbReader {
 
   /// Tight (encoding 7).
   ///
-  /// Rect body starts with a control byte: bits 3-0 sub-encoding, bits 6-4
-  /// compression level, bit 7 "reset the zlib streams". Then:
-  ///   0 basic:       filter id (0 = copy; 1/2 are TightVNC extensions) then
-  ///                  w*h*4 bytes of BGRA — raw at level 0, 7-bit-length-
-  ///                  prefixed zlib data otherwise
-  ///   1 fill:        one 3-byte RGB colour for the whole rect
-  ///   2..=8 palette: 2^n BGRA colours, then zlib-packed index bits (MSB
-  ///                  first, each row padded to a byte boundary)
-  ///   9 JPEG:        7-bit-length-prefixed JPEG scan (TightVNC extension)
+  /// The rect starts with a *compression-control* byte (rfbproto, "Tight
+  /// encoding"):
+  ///   bits 0..3 — independently reset zlib streams 0..3 (NOTE1: honoured for
+  ///               every compression type, fill and JPEG included)
+  ///   bit 7 = 0 — BasicCompression; bits 5-4 pick the zlib stream, bit 6
+  ///               says a filter-id byte follows (0 copy, 1 palette,
+  ///               2 gradient)
+  ///   bits 7-4 = 0x8 — FillCompression (one TPIXEL)
+  ///              0x9 — JpegCompression (compact length + JFIF)
+  ///              0xA — BasicCompression without zlib
+  ///              0xE — BasicCompression without zlib + filter-id
+  ///              anything else is invalid
   ///
-  /// The zlib streams persist across rects — the server keeps them open — so
-  /// they live on the reader; only the control byte's reset bit recreates them.
+  /// Filtered pixel data goes through the session-long zlib stream, except
+  /// when the filtered size is under 12 bytes — the spec then sends it raw
+  /// with no compact length, which the decoder decides from the expected size.
   async fn decode_tight(
     &mut self,
     x: u32,
@@ -2476,63 +2480,117 @@ impl RfbReader {
       .await
       .map_err(|e| format!("VNC read Tight control byte failed: {e}"))?;
     let ctrl = ctrl[0];
-    let sub = ctrl & 0x0f;
-    let level = (ctrl >> 4) & 0x07;
-    if ctrl & 0x80 != 0 {
-      for stream in &mut self.tight_zlib {
+    for (i, stream) in self.tight_zlib.iter_mut().enumerate() {
+      if ctrl & (1 << i) != 0 {
         stream.reset();
       }
     }
 
     let rect_px = (w * h) as usize;
-    match sub {
-      0 => {
-        // Basic compression. The filter id is always present; only the copy
-        // filter is emitted by the servers we target.
-        let mut filter = [0u8; 1];
-        read_exact(&mut self.stream, &mut filter)
+    match ctrl & 0xf0 {
+      0x00..=0x70 => {
+        // BasicCompression: bit 6 carries the read-filter-id flag.
+        let stream_id = ((ctrl >> 4) & 0x03) as usize;
+        let filter = if ctrl & 0x40 != 0 {
+          let mut f = [0u8; 1];
+          read_exact(&mut self.stream, &mut f)
+            .await
+            .map_err(|e| format!("VNC read Tight filter id failed: {e}"))?;
+          f[0]
+        } else {
+          0
+        };
+        self
+          .decode_tight_basic(stream_id, filter, x, y, w, h, true, full_frame)
           .await
-          .map_err(|e| format!("VNC read Tight filter id failed: {e}"))?;
-        if filter[0] != 0 {
+      }
+      0x80 => {
+        // Solid fill: one TPIXEL for the whole rect.
+        let colour = self.read_tight_tpixel().await?;
+        fill_rgba_rect(full_frame, x, y, w, h, colour);
+        Ok(())
+      }
+      0x90 => {
+        // JPEG: compact length + JFIF scan, independent of the zlib streams.
+        let jpeg = read_tight_zlib(&mut self.stream).await?;
+        let rgba = jpeg_decode(&jpeg).map_err(|e| format!("VNC Tight JPEG decode failed: {e}"))?;
+        if rgba.len() != rect_px * 4 {
           return Err(format!(
-            "Unsupported Tight filter {} on a {}x{} rect",
-            filter[0], w, h
+            "VNC Tight JPEG size mismatch: expected {} bytes, got {}",
+            rect_px * 4,
+            rgba.len()
           ));
         }
-        let bpp = self.pixel_format.bytes_per_pixel();
-        let raw = self.read_tight_data(0, level, rect_px * bpp).await?;
+        blit_rgba_rect(full_frame, x, y, w, h, &rgba);
+        Ok(())
+      }
+      0xA0 => {
+        // BasicCompression without zlib: copy filter, raw TPIXEL data.
+        self
+          .decode_tight_basic(0, 0, x, y, w, h, false, full_frame)
+          .await
+      }
+      0xE0 => {
+        // BasicCompression without zlib, explicit filter id.
+        let mut f = [0u8; 1];
+        read_exact(&mut self.stream, &mut f)
+          .await
+          .map_err(|e| format!("VNC read Tight filter id failed: {e}"))?;
+        self
+          .decode_tight_basic(0, f[0], x, y, w, h, false, full_frame)
+          .await
+      }
+      other => Err(format!(
+        "Invalid Tight compression-control byte 0x{ctrl:02x} (type 0x{other:02x})"
+      )),
+    }
+  }
+
+  /// BasicCompression body: copy or palette filter, optionally zlib-wrapped.
+  #[allow(clippy::too_many_arguments)]
+  async fn decode_tight_basic(
+    &mut self,
+    stream_id: usize,
+    filter: u8,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    zlib: bool,
+    full_frame: &mut FullFrame,
+  ) -> Result<(), String> {
+    let rect_px = (w * h) as usize;
+    let tpx = self.tpixel_bytes();
+    match filter {
+      0 => {
+        let raw = self
+          .read_tight_payload(stream_id, rect_px * tpx, zlib)
+          .await?;
         let mut rgba = Vec::with_capacity(rect_px * 4);
-        for px in raw.chunks_exact(bpp) {
-          rgba.extend_from_slice(&self.pixel_rgba(px));
+        for px in raw.chunks_exact(tpx) {
+          rgba.extend_from_slice(&self.tpixel_rgba(px));
         }
         blit_rgba_rect(full_frame, x, y, w, h, &rgba);
         Ok(())
       }
       1 => {
-        // Solid fill: one colour in RGB byte order for the whole rect.
-        let mut rgb = [0u8; 3];
-        read_exact(&mut self.stream, &mut rgb)
+        // Palette: colour count minus one, the TPIXEL palette, then indexes —
+        // 1 bit per pixel for two colours, 8 bits otherwise, MSB first, each
+        // row padded to a byte boundary. Indexes always use zlib stream 1.
+        let mut count = [0u8; 1];
+        read_exact(&mut self.stream, &mut count)
           .await
-          .map_err(|e| format!("VNC read Tight fill colour failed: {e}"))?;
-        fill_rgba_rect(full_frame, x, y, w, h, [rgb[0], rgb[1], rgb[2], 0xff]);
-        Ok(())
-      }
-      2..=8 => {
-        // Palette: 2^n colours in pixel order (BGRA), then zlib-packed indexes
-        // read MSB first and padded per row.
-        let bits = sub as usize;
-        let ncolors = 1usize << bits;
-        let bpp = self.pixel_format.bytes_per_pixel();
+          .map_err(|e| format!("VNC read Tight palette size failed: {e}"))?;
+        let ncolors = count[0] as usize + 1;
         let mut palette = Vec::with_capacity(ncolors * 4);
         for _ in 0..ncolors {
-          let mut px = vec![0u8; bpp];
-          read_exact(&mut self.stream, &mut px)
-            .await
-            .map_err(|e| format!("VNC read Tight palette failed: {e}"))?;
-          palette.extend_from_slice(&self.pixel_rgba(&px));
+          palette.extend_from_slice(&self.read_tight_tpixel().await?);
         }
+        let bits = if ncolors == 2 { 1 } else { 8 };
         let row_bytes = (w as usize * bits).div_ceil(8);
-        let indexes = self.read_tight_data(1, level, row_bytes * h as usize).await?;
+        let indexes = self
+          .read_tight_payload(1, row_bytes * h as usize, zlib)
+          .await?;
         let mut rgba = Vec::with_capacity(rect_px * 4);
         for row in 0..h as usize {
           let row_bits = &indexes[row * row_bytes..(row + 1) * row_bytes];
@@ -2546,41 +2604,32 @@ impl RfbReader {
             }
             pos += bits;
             let c = value * 4;
-            rgba.extend_from_slice(&palette[c..c + 4]);
+            let Some(px) = palette.get(c..c + 4) else {
+              return Err(format!("VNC Tight palette index {value} is out of range"));
+            };
+            rgba.extend_from_slice(px);
           }
         }
         blit_rgba_rect(full_frame, x, y, w, h, &rgba);
         Ok(())
       }
-      9 => {
-        // JPEG (TightVNC extension): 7-bit length + JPEG scan, no zlib stream.
-        let jpeg = read_tight_zlib(&mut self.stream).await?;
-        let rgba = jpeg_decode(&jpeg).map_err(|e| format!("VNC Tight JPEG decode failed: {e}"))?;
-        if rgba.len() != rect_px * 4 {
-          return Err(format!(
-            "VNC Tight JPEG size mismatch: expected {} bytes, got {}",
-            rect_px * 4,
-            rgba.len()
-          ));
-        }
-        blit_rgba_rect(full_frame, x, y, w, h, &rgba);
-        Ok(())
-      }
-      other => Err(format!(
-        "Unsupported Tight sub-encoding {other} (TightVNC gradient/palette filters are not implemented)"
-      )),
+      2 => Err("Unsupported Tight gradient filter (not implemented)".to_string()),
+      other => Err(format!("Unsupported Tight filter id {other}")),
     }
   }
 
-  /// Read one Tight sub-rect payload: raw at compression level 0, otherwise a
-  /// 7-bit length-prefixed blob inflated through the session's zlib stream.
-  async fn read_tight_data(
+  /// Read one filtered Tight payload of exactly `expected` bytes.
+  ///
+  /// A filtered blob under 12 bytes is sent raw (no compact length); anything
+  /// larger is a compact-length-prefixed zlib blob. `zlib = false` selects the
+  /// "BasicCompression Without Zlib" variants.
+  async fn read_tight_payload(
     &mut self,
     stream_id: usize,
-    level: u8,
     expected: usize,
+    zlib: bool,
   ) -> Result<Vec<u8>, String> {
-    if level == 0 {
+    if !zlib || expected < 12 {
       let mut buf = vec![0u8; expected];
       read_exact(&mut self.stream, &mut buf)
         .await
@@ -2589,6 +2638,43 @@ impl RfbReader {
     }
     let compressed = read_tight_zlib(&mut self.stream).await?;
     self.tight_zlib[stream_id].decode(&compressed, expected)
+  }
+
+  /// True when the negotiated pixel format uses Tight's compact 3-byte TPIXEL
+  /// (true colour, 32bpp, depth 24, all channels 8 bits).
+  fn tpixel_is_rgb24(&self) -> bool {
+    let pf = &self.pixel_format;
+    pf.true_colour_flag != 0
+      && pf.bits_per_pixel == 32
+      && pf.depth == 24
+      && pf.red_max == 0xff
+      && pf.green_max == 0xff
+      && pf.blue_max == 0xff
+  }
+
+  fn tpixel_bytes(&self) -> usize {
+    if self.tpixel_is_rgb24() {
+      3
+    } else {
+      self.pixel_format.bytes_per_pixel()
+    }
+  }
+
+  fn tpixel_rgba(&self, bytes: &[u8]) -> [u8; 4] {
+    if self.tpixel_is_rgb24() {
+      [bytes[0], bytes[1], bytes[2], 0xff]
+    } else {
+      self.pixel_format.pixel_to_rgba(bytes)
+    }
+  }
+
+  async fn read_tight_tpixel(&mut self) -> Result<[u8; 4], String> {
+    let n = self.tpixel_bytes();
+    let mut buf = [0u8; 4];
+    read_exact(&mut self.stream, &mut buf[..n])
+      .await
+      .map_err(|e| format!("VNC read Tight pixel failed: {e}"))?;
+    Ok(self.tpixel_rgba(&buf[..n]))
   }
 
   /// Hextile (encoding 5): 16×16 tiles, each carrying a flags byte.
@@ -4081,13 +4167,13 @@ mod encoding_tests {
     assert_eq!(px(&frame, 3, 3), [0, 255, 0, 255]);
   }
 
-  /// Tight fill sub-encoding: one RGB colour for the whole rect.
+  /// Tight fill compression: one TPIXEL (RGB) for the whole rect.
   #[tokio::test]
   async fn tight_fill_decodes() {
     let (client, mut server) = tokio::io::duplex(1024);
     let mut reader = make_reader(Box::new(client), 4, 4);
 
-    let payload = vec![0x01, 10, 20, 30]; // ctrl: fill; then RGB
+    let payload = vec![0x80, 10, 20, 30]; // ctrl 0x8X: fill; then TPIXEL RGB
     feed(
       &mut server,
       &update_packet(&[(0, 0, 4, 4, ENC_TIGHT, payload)]),
@@ -4140,7 +4226,8 @@ mod encoding_tests {
 
   /// Tight basic + zlib, two rects sharing one persistent stream. This is the
   /// exact path the old decoder got wrong (it inflated each rect as a fresh
-  /// zlib stream, which desyncs on the second rect).
+  /// zlib stream, which desyncs on the second rect). The second rect carries
+  /// reset bit 0, so its payload is a fresh zlib stream.
   #[tokio::test]
   async fn tight_basic_zlib_keeps_the_stream_across_rects() {
     use flate2::{Compress, Compression, FlushCompress};
@@ -4184,21 +4271,23 @@ mod encoding_tests {
     let (client, mut server) = tokio::io::duplex(65536);
     let mut reader = make_reader(Box::new(client), 8, 4);
 
-    let red: Vec<u8> = std::iter::repeat_n([0u8, 0, 255, 0], 4 * 4)
+    // TPIXEL is 3-byte RGB for the negotiated BGRA32 format.
+    let red: Vec<u8> = std::iter::repeat_n([255u8, 0, 0], 4 * 4)
       .flatten()
       .collect();
-    let green: Vec<u8> = std::iter::repeat_n([0u8, 255, 0, 0], 4 * 4)
+    let green: Vec<u8> = std::iter::repeat_n([0u8, 255, 0], 4 * 4)
       .flatten()
       .collect();
 
-    let mut enc = Compress::new(Compression::default(), true);
-    let chunk1 = deflate_chunk(&mut enc, &red);
-    let chunk2 = deflate_chunk(&mut enc, &green);
+    let chunk1 = deflate_chunk(&mut Compress::new(Compression::default(), true), &red);
+    let chunk2 = deflate_chunk(&mut Compress::new(Compression::default(), true), &green);
 
-    let mut p1 = vec![0x10, 0x00]; // ctrl: level 1, basic; filter 0 (copy)
+    // ctrl 0x00: basic, stream 0, copy filter (no filter-id byte).
+    let mut p1 = vec![0x00];
     p1.extend_from_slice(&tight_len(chunk1.len()));
     p1.extend_from_slice(&chunk1);
-    let mut p2 = vec![0x10, 0x00];
+    // ctrl 0x01: same, with reset bit for stream 0 only.
+    let mut p2 = vec![0x01];
     p2.extend_from_slice(&tight_len(chunk2.len()));
     p2.extend_from_slice(&chunk2);
 
@@ -4217,21 +4306,23 @@ mod encoding_tests {
     assert_eq!(px(&frame, 7, 3), [0, 255, 0, 255]);
   }
 
-  /// Tight palette: 4 colours, unpacked indexes, MSB first, row-padded.
+  /// Tight palette filter: count byte, TPIXEL palette, 8-bit indexes. The
+  /// 8 index bytes are under 12, so the spec sends them raw.
   #[tokio::test]
   async fn tight_palette_unpacks_indexes() {
     let (client, mut server) = tokio::io::duplex(1024);
     let mut reader = make_reader(Box::new(client), 4, 2);
 
-    let mut payload = vec![0x02]; // ctrl: palette with 4 colours, level 0
-                                  // Palette in BGRA: red, green, blue, white.
-    payload.extend_from_slice(&[0, 0, 255, 0]);
-    payload.extend_from_slice(&[0, 255, 0, 0]);
-    payload.extend_from_slice(&[255, 0, 0, 0]);
-    payload.extend_from_slice(&[255, 255, 255, 0]);
-    // Row 0 indexes 0,1,2,3 -> 0b00_01_10_11 = 0x1B (one byte per row).
-    // Row 1 indexes 3,2,1,0 -> 0b11_10_01_00 = 0xE4.
-    payload.extend_from_slice(&[0x1b, 0xe4]);
+    // ctrl 0x40: basic, read-filter-id; filter 1 = palette.
+    let mut payload = vec![0x40, 1];
+    payload.push(3); // four colours (count minus one)
+                     // Palette in TPIXEL RGB: red, green, blue, white.
+    payload.extend_from_slice(&[255, 0, 0]);
+    payload.extend_from_slice(&[0, 255, 0]);
+    payload.extend_from_slice(&[0, 0, 255]);
+    payload.extend_from_slice(&[255, 255, 255]);
+    // 8-bit indexes, one byte per pixel, row 0 = 0,1,2,3; row 1 = 3,2,1,0.
+    payload.extend_from_slice(&[0, 1, 2, 3, 3, 2, 1, 0]);
 
     feed(
       &mut server,
