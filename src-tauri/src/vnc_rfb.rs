@@ -91,6 +91,9 @@ pub const C_CLIENT_FENCE: u8 = 248;
 /// Encoding identifiers.
 pub const ENC_RAW: i32 = 0;
 pub const ENC_COPYRECT: i32 = 1;
+/// Run-length encoded subrects. Never announced (Tight/Hextile beat it), but
+/// some appliances (Huawei BMC/KVM) send it regardless of the client's list.
+pub const ENC_RRE: i32 = 2;
 pub const ENC_HEXTILE: i32 = 5;
 pub const ENC_TIGHT: i32 = 7;
 /// Pseudo-encodings we *announce* but don't consume data for.
@@ -2273,6 +2276,7 @@ impl RfbReader {
   ) -> Result<(), String> {
     match encoding {
       ENC_RAW => self.decode_raw(x, y, w, h, full_frame).await,
+      ENC_RRE => self.decode_rre(x, y, w, h, full_frame).await,
       ENC_COPYRECT => {
         let mut src = [0u8; 4];
         read_exact(&mut self.stream, &mut src)
@@ -2367,6 +2371,59 @@ impl RfbReader {
       ENC_LAST_RECT => Ok(()), // placeholder pseudo-encoding
       other => Err(format!("Unsupported VNC encoding {other}")),
     }
+  }
+
+  /// RRE (encoding 2): a background pixel plus N coloured subrects.
+  async fn decode_rre(
+    &mut self,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    full_frame: &mut FullFrame,
+  ) -> Result<(), String> {
+    let mut buf = [0u8; 4];
+    read_exact(&mut self.stream, &mut buf)
+      .await
+      .map_err(|e| format!("VNC read RRE subrect count failed: {e}"))?;
+    let count = u32::from_be_bytes(buf);
+    let bpp = self.pixel_format.bytes_per_pixel();
+    let mut px = vec![0u8; bpp];
+    read_exact(&mut self.stream, &mut px)
+      .await
+      .map_err(|e| format!("VNC read RRE background failed: {e}"))?;
+    fill_rgba_rect(full_frame, x, y, w, h, self.pixel_rgba(&px));
+    // Each entry is a pixel plus 8 geometry bytes; refuse bogus counts
+    // instead of looping on a desynced stream.
+    if count > 4_000_000 {
+      return Err(format!("VNC RRE subrect count {count} is implausible"));
+    }
+    for _ in 0..count {
+      read_exact(&mut self.stream, &mut px)
+        .await
+        .map_err(|e| format!("VNC read RRE colour failed: {e}"))?;
+      let colour = self.pixel_rgba(&px);
+      let mut geo = [0u8; 8];
+      read_exact(&mut self.stream, &mut geo)
+        .await
+        .map_err(|e| format!("VNC read RRE subrect geometry failed: {e}"))?;
+      let sx = u16::from_be_bytes([geo[0], geo[1]]) as u32;
+      let sy = u16::from_be_bytes([geo[2], geo[3]]) as u32;
+      let sw = u16::from_be_bytes([geo[4], geo[5]]) as u32;
+      let sh = u16::from_be_bytes([geo[6], geo[7]]) as u32;
+      if sx >= w || sy >= h || sw == 0 || sh == 0 {
+        continue;
+      }
+      fill_rgba_rect(
+        full_frame,
+        x + sx,
+        y + sy,
+        sw.min(w - sx),
+        sh.min(h - sy),
+        colour,
+      );
+    }
+    Ok(())
   }
 
   async fn decode_raw(
@@ -3990,6 +4047,38 @@ mod encoding_tests {
     assert_eq!(px(&frame, 16, 0), [0, 255, 0, 255]); // green subrect
     assert_eq!(px(&frame, 17, 0), [0, 0, 255, 255]); // blue background
     assert_eq!(px(&frame, 31, 15), [0, 0, 255, 255]);
+  }
+
+  /// RRE: background fill plus coloured subrects.
+  #[tokio::test]
+  async fn rre_background_and_subrects_decode() {
+    let (client, mut server) = tokio::io::duplex(1024);
+    let mut reader = make_reader(Box::new(client), 4, 4);
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&2u32.to_be_bytes());
+    payload.extend_from_slice(&[0, 0, 0, 0]); // background: black (BGRA)
+    payload.extend_from_slice(&[0, 0, 255, 0]); // subrect 1: red
+    for v in [1u16, 1, 2, 2] {
+      payload.extend_from_slice(&v.to_be_bytes());
+    }
+    payload.extend_from_slice(&[0, 255, 0, 0]); // subrect 2: green
+    for v in [3u16, 3, 1, 1] {
+      payload.extend_from_slice(&v.to_be_bytes());
+    }
+
+    feed(
+      &mut server,
+      &update_packet(&[(0, 0, 4, 4, ENC_RRE, payload)]),
+    )
+    .await;
+    let mut frame = FullFrame::blank(4, 4);
+    reader.poll(&mut frame).await.unwrap();
+    assert_eq!(px(&frame, 0, 0), [0, 0, 0, 255]);
+    assert_eq!(px(&frame, 1, 1), [255, 0, 0, 255]);
+    assert_eq!(px(&frame, 2, 2), [255, 0, 0, 255]);
+    assert_eq!(px(&frame, 3, 0), [0, 0, 0, 255]);
+    assert_eq!(px(&frame, 3, 3), [0, 255, 0, 255]);
   }
 
   /// Tight fill sub-encoding: one RGB colour for the whole rect.
