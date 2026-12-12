@@ -63,6 +63,8 @@ test('the zoom control switches between fit, actual size and stepped zoom', asyn
   // Fit upscales the 400×300 framebuffer inside the much larger pane.
   const width = async () => (await canvas.boundingBox())?.width ?? 0
   await expect.poll(width).toBeGreaterThan(400)
+  // No scrollbar yet, so no hand tool.
+  await expect(page.locator('.vnc-pan-toggle')).toHaveCount(0)
 
   // The percentage chip is the actual-size button.
   await page.locator('.vnc-zoom-actual').click()
@@ -95,9 +97,35 @@ test('the zoom control switches between fit, actual size and stepped zoom', asyn
   expect(zoomIn.bg).toBe('rgba(0, 0, 0, 0)')
   expect(zoomIn.height).toBeLessThan(20)
 
-  // And fit restores the proportional size.
+  // A hand tool appears together with the scrollbar. With it on, dragging the
+  // picture pans the scroller locally and sends no pointer events to the guest.
+  const panToggle = page.locator('.vnc-pan-toggle')
+  await expect(panToggle).toBeVisible()
+  const pointers = async () =>
+    (await invokedCalls(page)).filter((c) => c.cmd === 'vnc_send_pointer').length
+  await page.mouse.move(500, 400) // remote mode: one genuine pointer event
+  await expect.poll(pointers).toBeGreaterThan(0)
+  const sentBefore = await pointers()
+
+  await panToggle.click()
+  await expect(panToggle).toHaveAttribute('aria-pressed', 'true')
+  const scrollLeft = async () => scroller.evaluate((el) => el.scrollLeft)
+  const before = await scrollLeft()
+  await page.mouse.move(500, 400)
+  await page.mouse.down()
+  await page.mouse.move(380, 400, { steps: 6 })
+  await page.mouse.up()
+  await expect.poll(scrollLeft).toBeGreaterThan(before)
+  expect(await pointers()).toBe(sentBefore)
+
+  await panToggle.click()
+  await expect(panToggle).toHaveAttribute('aria-pressed', 'false')
+
+  // And fit restores the proportional size...
   await page.locator('.vnc-zoom-fit').click()
   await expect.poll(width).toBeGreaterThan(400)
+  // ...and removes the scrollbar together with the hand tool.
+  await expect(page.locator('.vnc-pan-toggle')).toHaveCount(0)
 })
 
 test('a read-only VNC console sends no input and shows the badge', async ({ page }) => {

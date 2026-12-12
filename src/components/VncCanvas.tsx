@@ -258,6 +258,11 @@ export function VncCanvas({
   const [screenIndex, setScreenIndex] = useState<number | null>(null)
   const [usbOpen, setUsbOpen] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
+  // Hand tool: only offered while the zoomed picture overflows, and while it
+  // is on a drag pans the scroller instead of reaching the guest.
+  const [panMode, setPanMode] = useState(false)
+  const [panning, setPanning] = useState(false)
+  const scrollerRef = useRef<HTMLDivElement | null>(null)
   // The pane title bar hosts the console buttons (PNG / USB / Keys / Paste).
   // A floated window has no such header, so `null` keeps the overlay toolbar.
   const [toolbarHost, setToolbarHost] = useState<HTMLElement | null>(null)
@@ -328,6 +333,14 @@ export function VncCanvas({
   // A custom zoom larger than the pane turns the middle layer into a scroller
   // anchored at the top-left; everything else stays centred.
   const overflows = displayW > containerSize.width + 0.5 || displayH > containerSize.height + 0.5
+  // No scrollbar, no hand tool: zooming back to fit ends the mode so the next
+  // overflow starts with ordinary remote input.
+  useEffect(() => {
+    if (!overflows) {
+      setPanMode(false)
+      setPanning(false)
+    }
+  }, [overflows])
   const effectiveScale = zoomMode === 'custom' ? zoom : fitScale
   const clampZoom = (z: number) => Math.min(8, Math.max(0.1, z))
 
@@ -1139,6 +1152,7 @@ export function VncCanvas({
     // where 3/4 are the wheel). SPICE motion goes through the per-frame input
     // batch, so hundreds of mousemove events still cost one IPC per frame.
     const move = (e: MouseEvent) => {
+      if (panMode) return
       const { x, y } = canvasCoords(e.clientX, e.clientY)
       // The guest pointer is drawn here, not at the position the guest reports
       // back: that round trip is what made it look stuck.
@@ -1149,6 +1163,7 @@ export function VncCanvas({
     }
     const pressedButtons = new Set<number>()
     const down = (e: MouseEvent) => {
+      if (panMode) return
       e.preventDefault() // prevent text selection while clicking on canvas
       pressedButtons.add(e.button)
       // preventDefault also suppresses the browser's focus-on-click, so grab
@@ -1168,6 +1183,7 @@ export function VncCanvas({
       }
     }
     const up = (e: MouseEvent) => {
+      if (panMode) return
       // Listen at window level so dragging from the picture into an application
       // side bar still releases the guest button. Ignore unrelated app clicks.
       if (!pressedButtons.delete(e.button)) return
@@ -1183,6 +1199,8 @@ export function VncCanvas({
       }
     }
     const wheel = (e: WheelEvent) => {
+      // Pan mode leaves the wheel to the scroller.
+      if (panMode) return
       e.preventDefault()
       const { x, y } = canvasCoords(e.clientX, e.clientY)
       if (kind === 'spice') {
@@ -1220,7 +1238,55 @@ export function VncCanvas({
       window.removeEventListener('mouseup', up)
       cv.removeEventListener('wheel', wheel)
     }
-  }, [tabId, kind, canvasCoords, buttonMask, sendInput, viewOnly])
+  }, [tabId, kind, canvasCoords, buttonMask, sendInput, viewOnly, panMode])
+
+  // --- hand tool ---
+
+  // While pan mode is on, a left-drag on the picture pans the scroller. The
+  // move/up listeners stay on `window` so the stroke keeps panning after the
+  // pointer leaves the canvas.
+  useEffect(() => {
+    const cv = canvasRef.current
+    const scroller = scrollerRef.current
+    if (!panMode || !overflows || !cv || !scroller) return
+    let startX = 0
+    let startY = 0
+    let startLeft = 0
+    let startTop = 0
+    let dragging = false
+    const down = (e: MouseEvent) => {
+      if (e.button !== 0) return
+      e.preventDefault()
+      // preventDefault also suppresses focus-on-click; the guest keyboard
+      // still needs the canvas focused.
+      cv.focus()
+      dragging = true
+      startX = e.clientX
+      startY = e.clientY
+      startLeft = scroller.scrollLeft
+      startTop = scroller.scrollTop
+      setPanning(true)
+    }
+    const move = (e: MouseEvent) => {
+      if (!dragging) return
+      scroller.scrollLeft = startLeft - (e.clientX - startX)
+      scroller.scrollTop = startTop - (e.clientY - startY)
+    }
+    const up = () => {
+      if (!dragging) return
+      dragging = false
+      setPanning(false)
+    }
+    cv.addEventListener('mousedown', down)
+    window.addEventListener('mousemove', move)
+    window.addEventListener('mouseup', up)
+    return () => {
+      cv.removeEventListener('mousedown', down)
+      window.removeEventListener('mousemove', move)
+      window.removeEventListener('mouseup', up)
+      setPanning(false)
+    }
+  }, [panMode, overflows])
 
   const zoomButtonStyle: CSSProperties = {
     background: 'transparent',
@@ -1249,6 +1315,7 @@ export function VncCanvas({
         borderRadius: 4,
         cursor: 'pointer',
       }
+
   const consoleToolbar = (
     <>
       <button
@@ -1325,6 +1392,29 @@ export function VncCanvas({
           className={`vnc-zoom-group${headerMounted ? ' in-header' : ''}`}
           style={headerMounted ? undefined : { fontSize: 11, lineHeight: '16px', color: '#ddd' }}
         >
+          {overflows && (
+            // Hand tool: only exists while a scrollbar does. Turning it on
+            // keeps the pointer local (drag pans) instead of clicking in the
+            // guest.
+            <button
+              type="button"
+              className={`${toolClass('vnc-pan-toggle')}${panMode ? ' is-on' : ''}`}
+              title={t('vncPanTool')}
+              aria-pressed={panMode}
+              style={
+                headerMounted
+                  ? undefined
+                  : { ...zoomButtonStyle, color: panMode ? 'var(--accent)' : '#ddd' }
+              }
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={(e) => {
+                e.stopPropagation()
+                setPanMode((on) => !on)
+              }}
+            >
+              ✋
+            </button>
+          )}
           <button
             type="button"
             className={toolClass('vnc-zoom-fit')}
@@ -1406,6 +1496,7 @@ export function VncCanvas({
           picture. Overlay controls live on the outer container so they stay
           pinned to the pane corner. */}
       <div
+        ref={scrollerRef}
         className="vnc-scroller"
         style={{
           position: 'absolute',
@@ -1438,7 +1529,13 @@ export function VncCanvas({
               height: canvasBox?.height ?? '100%',
               imageRendering: 'pixelated',
               outline: 'none',
-              cursor: remotePointer ? 'none' : 'default',
+              cursor: panMode
+                ? panning
+                  ? 'grabbing'
+                  : 'grab'
+                : remotePointer
+                  ? 'none'
+                  : 'default',
             }}
           />
           {/* The pointer layer covers exactly the main canvas's CSS box; the
@@ -1456,6 +1553,8 @@ export function VncCanvas({
               height: canvasBox?.height ?? '100%',
               imageRendering: 'pixelated',
               pointerEvents: 'none',
+              // The hand tool replaces the remote pointer as the affordance.
+              opacity: panMode ? 0 : 1,
             }}
           />
         </div>

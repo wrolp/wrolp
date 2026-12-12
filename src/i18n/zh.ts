@@ -1348,6 +1348,7 @@ const zh: Partial<Record<TranslationKey, string>> = {
   vncZoomActual: '实际大小（100%）',
   vncZoomIn: '放大',
   vncZoomOut: '缩小',
+  vncPanTool: '平移模式——拖动画面，而不是向客户机发送点击',
   vncScreensHint: '在多显示器服务器上只显示其中一屏',
   vncAllScreens: '全部屏幕',
   vncScreenN: '屏幕 {n}（{w}×{h}）',

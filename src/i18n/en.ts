@@ -1421,6 +1421,7 @@ An invalid regex gets a red border and simply never fires; “Reset defaults” 
   vncZoomActual: 'Actual size (100%)',
   vncZoomIn: 'Zoom in',
   vncZoomOut: 'Zoom out',
+  vncPanTool: 'Pan mode — drag the picture instead of clicking in the guest',
   vncScreensHint: 'Show one screen of a multi-monitor server',
   vncAllScreens: 'All screens',
   vncScreenN: 'Screen {n} ({w}×{h})',

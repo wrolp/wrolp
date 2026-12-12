@@ -1726,6 +1726,13 @@
     color: $text-primary;
     background: rgba($text-primary, 0.1);
   }
+
+  // Hand tool engaged. An accent glyph plus a ring (not a wash) reads as
+  // "active" without putting accent text on an accent-tinted background.
+  .vnc-pan-toggle.is-on {
+    color: $accent;
+    box-shadow: inset 0 0 0 1px rgba($accent, 0.6);
+  }
 }
 
 // Zoom cluster: one pill on the float window's overlay (its buttons carry the
