@@ -1735,6 +1735,26 @@
   }
 }
 
+// Float-window console toolbar (`VncCanvas` fallback when there is no pane
+// header): a draggable pill. Its grip collapses the row to one button.
+.vnc-float-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  user-select: none;
+  touch-action: none;
+
+  &.is-dragging {
+    cursor: grabbing;
+  }
+}
+
+.vnc-float-tools-items {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 // Zoom cluster: one pill on the float window's overlay (its buttons carry the
 // compact inline style), bare chips once mounted in the pane header so they
 // sit level with the neighbouring console chips.

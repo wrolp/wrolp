@@ -282,6 +282,7 @@ const en = {
   spiceSmartcard: 'Share smartcard readers',
   spiceSmartcardHelp:
     'Expose this machine’s PC/SC smartcard readers to the guest. The VM must have a SPICE smartcard device; card insertions and APDUs are forwarded.',
+  consoleToolsHint: 'Console tools — drag to move, click to collapse or expand',
   consoleScreenshot: 'Save a screenshot',
   consoleScreenshotShort: 'PNG',
   consoleScreenshotSaved: 'Screenshot saved',

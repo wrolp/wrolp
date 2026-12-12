@@ -128,6 +128,47 @@ test('the zoom control switches between fit, actual size and stepped zoom', asyn
   await expect(page.locator('.vnc-pan-toggle')).toHaveCount(0)
 })
 
+test('a floated console collapses its toolbar to one draggable button', async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 700 })
+  await installTauriMock(page, {
+    connections: [VNC_CONN],
+    pollVideo: { width: 400, height: 300 },
+    floatContext: { title: 'Float VNC', tabType: 'vnc', consoleConfig: VNC_CONN },
+  })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/?float=terminal&tab=42')
+  await expect(page.locator('.float-window-root')).toBeVisible()
+  await expect(page.locator('.vnc-canvas')).toBeVisible()
+
+  const toggle = page.locator('.vnc-float-tools-toggle')
+  await expect(toggle).toBeVisible()
+  // Expanded by default: the console actions sit next to the grip.
+  await expect(page.locator('.vnc-shot-btn')).toBeVisible()
+
+  // One click collapses the row to the grip button alone.
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(page.locator('.vnc-shot-btn')).toHaveCount(0)
+
+  // Dragging the grip moves it; the press does not count as a click.
+  const before = (await toggle.boundingBox())!
+  await page.mouse.move(before.x + before.width / 2, before.y + before.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(before.x + before.width / 2 - 120, before.y + before.height / 2 + 60, {
+    steps: 8,
+  })
+  await page.mouse.up()
+  const after = (await toggle.boundingBox())!
+  expect(after.x).toBeLessThan(before.x - 80)
+  expect(after.y).toBeGreaterThan(before.y + 40)
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+
+  // Clicking again brings the actions back.
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(page.locator('.vnc-shot-btn')).toBeVisible()
+})
+
 test('a read-only VNC console sends no input and shows the badge', async ({ page }) => {
   await installTauriMock(page, {
     connections: [{ ...VNC_CONN, vncViewOnly: true }],

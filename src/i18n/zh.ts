@@ -280,6 +280,7 @@ const zh: Partial<Record<TranslationKey, string>> = {
   spiceSmartcard: '共享智能卡读卡器',
   spiceSmartcardHelp:
     '把本机 PC/SC 智能卡读卡器提供给客户机。虚拟机需配置 SPICE 智能卡设备；插卡与 APDU 会转发到本机读卡器。',
+  consoleToolsHint: '控制台工具——可拖动移动，单击收起或展开',
   consoleScreenshot: '保存截图',
   consoleScreenshotShort: 'PNG',
   consoleScreenshotSaved: '截图已保存',

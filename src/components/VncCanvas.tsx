@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import type { CSSProperties } from 'react'
+import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { base64 } from 'rfc4648'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
@@ -263,6 +263,13 @@ export function VncCanvas({
   const [panMode, setPanMode] = useState(false)
   const [panning, setPanning] = useState(false)
   const scrollerRef = useRef<HTMLDivElement | null>(null)
+  // Float windows have no pane header: their console toolbar is a draggable
+  // pill that collapses to a single grip button.
+  const [floatToolsCollapsed, setFloatToolsCollapsed] = useState(false)
+  const [floatToolsPos, setFloatToolsPos] = useState<{ x: number; y: number } | null>(null)
+  const [floatToolsDragging, setFloatToolsDragging] = useState(false)
+  const floatToolsRef = useRef<HTMLDivElement | null>(null)
+  const overlayDragRef = useRef(false)
   // The pane title bar hosts the console buttons (PNG / USB / Keys / Paste).
   // A floated window has no such header, so `null` keeps the overlay toolbar.
   const [toolbarHost, setToolbarHost] = useState<HTMLElement | null>(null)
@@ -1152,7 +1159,7 @@ export function VncCanvas({
     // where 3/4 are the wheel). SPICE motion goes through the per-frame input
     // batch, so hundreds of mousemove events still cost one IPC per frame.
     const move = (e: MouseEvent) => {
-      if (panMode) return
+      if (panMode || overlayDragRef.current) return
       const { x, y } = canvasCoords(e.clientX, e.clientY)
       // The guest pointer is drawn here, not at the position the guest reports
       // back: that round trip is what made it look stuck.
@@ -1288,6 +1295,25 @@ export function VncCanvas({
     }
   }, [panMode, overflows])
 
+  // Expanding the float toolbar makes it wider; pull a dragged pill back inside
+  // the canvas instead of letting it hang off the edge.
+  useEffect(() => {
+    const id = requestAnimationFrame(() => {
+      const container = containerRef.current
+      const el = floatToolsRef.current
+      if (!container || !el) return
+      const maxX = Math.max(4, container.clientWidth - el.offsetWidth - 4)
+      const maxY = Math.max(4, container.clientHeight - el.offsetHeight - 4)
+      setFloatToolsPos((pos) => {
+        if (!pos) return pos
+        const x = Math.min(pos.x, maxX)
+        const y = Math.min(pos.y, maxY)
+        return x === pos.x && y === pos.y ? pos : { x, y }
+      })
+    })
+    return () => cancelAnimationFrame(id)
+  }, [floatToolsCollapsed])
+
   const zoomButtonStyle: CSSProperties = {
     background: 'transparent',
     border: 'none',
@@ -1315,6 +1341,47 @@ export function VncCanvas({
         borderRadius: 4,
         cursor: 'pointer',
       }
+
+  // The float toolbar's grip: dragging moves the pill (and its children), a
+  // press that never crosses the drag threshold toggles it collapsed. Kept on
+  // window listeners so a fast stroke may leave the button.
+  const startFloatToolsDrag = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    if (e.button !== 0) return
+    const box = floatToolsRef.current
+    const container = containerRef.current
+    if (!box || !container) return
+    e.preventDefault()
+    e.stopPropagation()
+    const boxRect = box.getBoundingClientRect()
+    const containerRect = container.getBoundingClientRect()
+    const originX = boxRect.left - containerRect.left
+    const originY = boxRect.top - containerRect.top
+    const drag = { startX: e.clientX, startY: e.clientY, moved: false }
+    overlayDragRef.current = true
+    setFloatToolsDragging(true)
+    setFloatToolsPos({ x: originX, y: originY })
+    const move = (ev: globalThis.MouseEvent) => {
+      const dx = ev.clientX - drag.startX
+      const dy = ev.clientY - drag.startY
+      if (!drag.moved && Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true
+      if (!drag.moved) return
+      const maxX = Math.max(4, container.clientWidth - box.offsetWidth - 4)
+      const maxY = Math.max(4, container.clientHeight - box.offsetHeight - 4)
+      setFloatToolsPos({
+        x: Math.min(maxX, Math.max(4, originX + dx)),
+        y: Math.min(maxY, Math.max(4, originY + dy)),
+      })
+    }
+    const up = () => {
+      overlayDragRef.current = false
+      setFloatToolsDragging(false)
+      window.removeEventListener('mousemove', move)
+      window.removeEventListener('mouseup', up)
+      if (!drag.moved) setFloatToolsCollapsed((collapsed) => !collapsed)
+    }
+    window.addEventListener('mousemove', move)
+    window.addEventListener('mouseup', up)
+  }
 
   const consoleToolbar = (
     <>
@@ -1669,19 +1736,41 @@ export function VncCanvas({
           {toolbarHost ? (
             createPortal(consoleToolbar, toolbarHost)
           ) : (
-            // Floated windows have no pane header to portal into: keep the
-            // overlay toolbar there.
+            // Floated windows have no pane header: the toolbar becomes a
+            // draggable pill whose grip collapses it to a single button.
             <div
+              ref={floatToolsRef}
+              className={`vnc-float-tools${floatToolsDragging ? ' is-dragging' : ''}`}
               style={{
                 position: 'absolute',
-                top: 8,
-                right: 8,
                 zIndex: 3,
-                display: 'flex',
-                gap: 6,
+                ...(floatToolsPos
+                  ? { left: floatToolsPos.x, top: floatToolsPos.y }
+                  : { top: 8, right: 8 }),
               }}
             >
-              {consoleToolbar}
+              <button
+                type="button"
+                className="vnc-float-tools-toggle"
+                title={t('consoleToolsHint')}
+                aria-expanded={!floatToolsCollapsed}
+                onMouseDown={startFloatToolsDrag}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    setFloatToolsCollapsed((collapsed) => !collapsed)
+                  }
+                }}
+                style={{
+                  ...(toolStyle ?? {}),
+                  cursor: floatToolsDragging ? 'grabbing' : 'grab',
+                }}
+              >
+                ⋯
+              </button>
+              {!floatToolsCollapsed && (
+                <div className="vnc-float-tools-items">{consoleToolbar}</div>
+              )}
             </div>
           )}
           {usbOpen && kind === 'spice' && (
