@@ -32,6 +32,40 @@
 }
 
 .conn-editor-modal {
+  // The form scrolls, the title and the footer do not: a long SPICE form used
+  // to scroll the whole dialog (header included) with an invisible thumb.
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+
+  // The protocol picker is chrome, not a form field: it stays with the title
+  // while the options below it scroll.
+  .conn-editor-kinds {
+    flex: none;
+    padding: 16px 20px 0;
+    border-bottom: 1px solid $border;
+  }
+
+  .conn-editor-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding-top: 16px;
+
+    // A dialog is a transient surface; keep the shared overlay thumb visible
+    // rather than hover-only.
+    .overlay-scrollbar .sidebar-scrollbar-thumb {
+      background: var(--scrollbar-thumb);
+    }
+
+    // The thumb is pinned to the content box's right edge, where the inputs
+    // end: reserve a gutter on the rows so it never covers a control's border
+    // or its clear button.
+    > :not(.overlay-scrollbar) {
+      padding-right: 10px;
+    }
+  }
+
   .modal-header {
     cursor: move;
     user-select: none;
@@ -376,6 +410,18 @@
     color: $text-secondary;
     margin-bottom: 6px;
     font-weight: 500;
+  }
+
+  // Checkboxes / radios sit inside their label; the full-width text-input
+  // sizing below would stretch them across the row and push the label text to
+  // the far edge.
+  input[type='checkbox'],
+  input[type='radio'] {
+    width: auto;
+    padding: 0;
+    margin: 0;
+    flex: none;
+    accent-color: $accent;
   }
 
   input,

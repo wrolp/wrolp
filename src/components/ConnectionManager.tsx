@@ -12,6 +12,7 @@ import type {
   TunnelInfo,
 } from '../types'
 import { isWslShell } from '../lib/pasteGuard'
+import { OverlayScroll } from './OverlayScroll'
 import { isDismissKey } from '../lib/keybindings'
 import {
   saveConnection as saveConn,
@@ -2161,9 +2162,9 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             ✕
           </span>
         </div>
-        <div className="modal-body">
+        <div className="conn-editor-kinds">
           {/* Connection type: SSH, Telnet or Serial */}
-          <div className="auth-type-toggle" style={{ marginBottom: 12 }}>
+          <div className="auth-type-toggle">
             <label>
               <input type="radio" checked={kind === 'ssh'} onChange={() => setKind('ssh')} />
               SSH
@@ -2223,6 +2224,8 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
               SPICE
             </label>
           </div>
+        </div>
+        <OverlayScroll className="modal-body conn-editor-body">
           {kind === 'serial' && (
             <>
               <div className="form-row">
@@ -2967,7 +2970,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
               )}
             </>
           )}
-        </div>
+        </OverlayScroll>
         <div className="modal-footer">
           <button className="btn-cancel" onClick={onClose}>
             {t('cancel')}

@@ -192,6 +192,63 @@ test('duplicating an SSH connection keeps it available as a tunnel host', async 
   expect(saved.id).not.toBe('s1')
 })
 
+test('SPICE options stay aligned while only the form body scrolls', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 520 })
+  await boot(page)
+  await openEditor(page, true)
+  await page.locator('.auth-type-toggle label', { hasText: 'SPICE' }).click()
+
+  // Checkbox rows keep the native control inline with its label (the
+  // text-input width rule no longer stretches it across the row).
+  const tlsRow = page
+    .locator('.conn-editor-modal .form-group', { hasText: 'TLS encryption' })
+    .first()
+  const checkboxBox = (await tlsRow.locator('input[type="checkbox"]').boundingBox())!
+  const labelBox = (await tlsRow.locator('label').boundingBox())!
+  expect(checkboxBox.width).toBeLessThan(24)
+  expect(checkboxBox.x - labelBox.x).toBeLessThan(8)
+
+  // Header, protocol picker and footer are chrome; only the body scrolls.
+  const body = page.locator('.conn-editor-body')
+  const kinds = page.locator('.conn-editor-kinds')
+  const footer = page.locator('.conn-editor-modal .modal-footer')
+  await expect(body.locator('.auth-type-toggle')).toHaveCount(0)
+  const before = {
+    kinds: (await kinds.boundingBox())!,
+    footer: (await footer.boundingBox())!,
+  }
+  await expect.poll(async () => body.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true)
+  const thumb = body.locator('.sidebar-scrollbar-thumb')
+  await expect(thumb).toBeVisible()
+  expect(await thumb.evaluate((el) => getComputedStyle(el).backgroundColor)).not.toBe(
+    'rgba(0, 0, 0, 0)',
+  )
+  // The rows leave a gutter, so the thumb never lies on top of an input.
+  const thumbBox = (await thumb.boundingBox())!
+  const widest = (await body.evaluate((el) => {
+    let best: { x: number; width: number } | null = null
+    const selector = 'input:not([type="checkbox"]):not([type="radio"]), select, textarea'
+    for (const node of el.querySelectorAll<HTMLElement>(selector)) {
+      const rect = node.getBoundingClientRect()
+      if (!best || rect.right > best.x + best.width) {
+        best = { x: rect.x, width: rect.width }
+      }
+    }
+    return best
+  }))!
+  expect(thumbBox.x - (widest.x + widest.width)).toBeGreaterThanOrEqual(4)
+  await body.evaluate((el) => {
+    el.scrollTop = el.scrollHeight
+  })
+  expect(await body.evaluate((el) => el.scrollTop)).toBeGreaterThan(0)
+  const after = {
+    kinds: (await kinds.boundingBox())!,
+    footer: (await footer.boundingBox())!,
+  }
+  expect(after.kinds.y).toBe(before.kinds.y)
+  expect(after.footer.y).toBe(before.footer.y)
+})
+
 test('the connection editor can be dragged by its header', async ({ page }) => {
   await boot(page)
   await openEditor(page, true)
