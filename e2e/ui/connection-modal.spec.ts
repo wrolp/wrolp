@@ -249,6 +249,26 @@ test('SPICE options stay aligned while only the form body scrolls', async ({ pag
   expect(after.footer.y).toBe(before.footer.y)
 })
 
+test('the editor offers a BMC (IPMI SOL) connection', async ({ page }) => {
+  await boot(page)
+  await openEditor(page, true)
+
+  await page.locator('input[placeholder="My Server"]').fill('BMC console')
+  await page.locator('input[placeholder="192.168.1.100"]').fill('127.0.0.1')
+  const bmc = page.locator('.auth-type-toggle label', { hasText: 'BMC' })
+  await expect(bmc).toBeVisible()
+  await bmc.click()
+
+  // An untouched SSH port follows the kind's default (IPMI 623).
+  await expect(page.locator('input[placeholder="623"]')).toHaveValue('623')
+
+  await page.getByRole('button', { name: 'Create' }).click()
+  const saved = (await invokedCalls(page)).filter((c) => c.cmd === 'save_connection').at(-1)?.args
+    .config as Record<string, unknown>
+  expect(saved.kind).toBe('bmc')
+  expect(saved.port).toBe(623)
+})
+
 test('the connection editor can be dragged by its header', async ({ page }) => {
   await boot(page)
   await openEditor(page, true)

@@ -36,12 +36,6 @@ import { useI18n } from '../i18n'
 import type { TranslationKey } from '../i18n/en'
 import { ClearableInput } from './ClearableInput'
 
-/** BMC (IPMI 2.0 SOL) is implemented but has not been verified against real
- *  hardware yet, so its "create new" entry stays hidden in the connection
- *  editor until it is. The connection kind itself is still supported: saved
- *  BMC connections keep opening normally. */
-const BMC_ENTRY_VISIBLE = false
-
 interface ConnectionManagerProps {
   connections: ConnectionConfig[]
   /** Ids of connections that currently have an open tab — the edit modal's
@@ -2188,21 +2182,19 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
               <input type="radio" checked={kind === 'serial'} onChange={() => setKind('serial')} />
               Serial
             </label>
-            {BMC_ENTRY_VISIBLE && (
-              <label>
-                <input
-                  type="radio"
-                  checked={kind === 'bmc'}
-                  onChange={() => {
-                    setKind('bmc')
-                    // Nudge the port to the IPMI default, but only while the user
-                    // hasn't edited it away from the SSH default.
-                    if (port === 22) setPort(623)
-                  }}
-                />
-                BMC
-              </label>
-            )}
+            <label>
+              <input
+                type="radio"
+                checked={kind === 'bmc'}
+                onChange={() => {
+                  setKind('bmc')
+                  // Nudge the port to the IPMI default, but only while the user
+                  // hasn't edited it away from the SSH default.
+                  if (port === 22) setPort(623)
+                }}
+              />
+              BMC
+            </label>
             <label>
               <input
                 type="radio"
