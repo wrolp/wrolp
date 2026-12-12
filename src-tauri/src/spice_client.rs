@@ -55,8 +55,8 @@ pub const CHANNEL_CURSOR: u8 = 4;
 pub const CHANNEL_PLAYBACK: u8 = 5;
 pub const CHANNEL_PORT: u8 = 10;
 pub const CHANNEL_WEBDAV: u8 = 11;
-pub const CHANNEL_USBREDIR: u8 = 8;
-pub const CHANNEL_SMARTCARD: u8 = 9;
+pub const CHANNEL_SMARTCARD: u8 = 8;
+pub const CHANNEL_USBREDIR: u8 = 9;
 
 /// Smartcard channel data message (server → client and client → server).
 pub(crate) const MSG_SMARTCARD_DATA: u16 = 101;
@@ -3130,6 +3130,18 @@ mod jpeg_tests {
 #[cfg(test)]
 mod channel_tests {
   use super::*;
+
+  /// `spice/protocol.h` `SpiceChannelType` numbers these in declaration order:
+  /// … TUNNEL, SMARTCARD, USBREDIR, PORT, WEBDAV. Swapping the last four makes
+  /// the link land on the wrong server channel (a real 5902 probe caught
+  /// SMARTCARD/USBREDIR exchanged: usbredir came up as "smartcard").
+  #[test]
+  fn channel_types_match_the_protocol_enum() {
+    assert_eq!(CHANNEL_SMARTCARD, 8);
+    assert_eq!(CHANNEL_USBREDIR, 9);
+    assert_eq!(CHANNEL_PORT, 10);
+    assert_eq!(CHANNEL_WEBDAV, 11);
+  }
 
   impl Channel {
     fn over_stream(stream: Box<dyn RfbStream>) -> Self {
