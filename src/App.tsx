@@ -9171,6 +9171,12 @@ export default function App() {
                 </div>
               ))}
           </PaneTabsStrip>
+          {(tab?.tabType === 'vnc' || tab?.tabType === 'spice') && leaf.tabId != null && (
+            // Console actions (PNG / USB / Keys / Paste) are portaled here by
+            // `VncCanvas` at the far right; the Terminal / float / close chips
+            // keep their original position next to the title.
+            <span className="term-pane-console-tools" data-console-tools={leaf.tabId} />
+          )}
         </div>
         <div
           className="term-pane-body"

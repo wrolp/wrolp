@@ -65,15 +65,26 @@ test('the zoom control switches between fit, actual size and stepped zoom', asyn
   await expect.poll(width).toBeGreaterThan(400)
 
   // The percentage chip is the actual-size button.
-  await page.locator('button[title="Actual size (100%)"]').click()
+  await page.locator('.vnc-zoom-actual').click()
   await expect.poll(width).toBe(400)
 
   // Zoom-in steps by 25%.
-  await page.locator('button[title="Zoom in"]').click()
+  await page.locator('.vnc-zoom-in').click()
   await expect.poll(width).toBe(500)
 
+  // Zooming far past the pane makes the stage scrollable, and the scroller
+  // paints a visible scrollbar (the global thumb is transparent).
+  for (let i = 0; i < 6; i++) {
+    await page.locator('.vnc-zoom-in').click()
+  }
+  const scroller = page.locator('.vnc-scroller')
+  await expect
+    .poll(async () => scroller.evaluate((el) => el.scrollWidth > el.clientWidth))
+    .toBe(true)
+  expect(await scroller.evaluate((el) => getComputedStyle(el).overflowX)).toBe('auto')
+
   // And fit restores the proportional size.
-  await page.locator('button[title="Fit to window"]').click()
+  await page.locator('.vnc-zoom-fit').click()
   await expect.poll(width).toBeGreaterThan(400)
 })
 
@@ -224,7 +235,8 @@ test('the PNG button saves a screenshot through the backend', async ({ page }) =
   await page.goto('/')
   await page.locator('.connection-item').click()
   await expect(page.locator('.vnc-canvas')).toBeVisible()
-  await expect(page.locator('.vnc-shot-btn')).toBeVisible()
+  // Console actions live in the pane title bar, not over the picture.
+  await expect(page.locator('.term-pane-header .vnc-shot-btn')).toBeVisible()
   await expect
     .poll(async () => (await invokedCalls(page)).filter((c) => c.cmd === 'poll_video').length)
     .toBeGreaterThan(0)

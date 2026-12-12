@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import type { CSSProperties } from 'react'
+import { createPortal } from 'react-dom'
 import { base64 } from 'rfc4648'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { SpiceUsbPanel } from './SpiceUsbPanel'
@@ -257,6 +258,12 @@ export function VncCanvas({
   const [screenIndex, setScreenIndex] = useState<number | null>(null)
   const [usbOpen, setUsbOpen] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
+  // The pane title bar hosts the console buttons (PNG / USB / Keys / Paste).
+  // A floated window has no such header, so `null` keeps the overlay toolbar.
+  const [toolbarHost, setToolbarHost] = useState<HTMLElement | null>(null)
+  useEffect(() => {
+    setToolbarHost(document.querySelector<HTMLElement>(`[data-console-tools="${tabId}"]`))
+  }, [tabId])
   const screensKeyRef = useRef('')
   // Keep the last known aspect ratio during an in-place reconnect. The old
   // bitmap remains visible under the connecting hint and must not be stretched
@@ -1225,6 +1232,163 @@ export function VncCanvas({
     padding: '0 4px',
   }
 
+  // Actions for the remote console. In the pane header they take the same chip
+  // style as the nearby Terminal / float / close controls; in a floated window
+  // (no header) they fall back to the canvas overlay look.
+  const headerMounted = toolbarHost !== null
+  const toolClass = (base: string) => (headerMounted ? `${base} term-pane-file-tab` : base)
+  const toolStyle: CSSProperties | undefined = headerMounted
+    ? undefined
+    : {
+        padding: '3px 10px',
+        fontSize: 12,
+        lineHeight: 1.6,
+        color: '#ddd',
+        background: 'rgba(32,32,32,0.78)',
+        border: '1px solid rgba(255,255,255,0.18)',
+        borderRadius: 4,
+        cursor: 'pointer',
+      }
+  const consoleToolbar = (
+    <>
+      <button
+        type="button"
+        className={toolClass('vnc-shot-btn')}
+        title={t('consoleScreenshot')}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={(e) => {
+          e.stopPropagation()
+          void takeScreenshot()
+        }}
+        style={toolStyle}
+      >
+        {t('consoleScreenshotShort')}
+      </button>
+      {kind === 'spice' && (
+        <button
+          type="button"
+          className={toolClass('vnc-usb-btn')}
+          title={t('spiceUsbHint')}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => {
+            e.stopPropagation()
+            setUsbOpen((open) => !open)
+            setKeysMenuOpen(false)
+          }}
+          style={toolStyle}
+        >
+          {t('spiceUsb')}
+        </button>
+      )}
+      {!viewOnly && (
+        <button
+          type="button"
+          className={toolClass('vnc-keys-btn')}
+          title={t('vncKeysHint')}
+          // Keep the keyboard on the canvas: the click is a side trip.
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => {
+            e.stopPropagation()
+            setKeysMenuOpen((open) => !open)
+            setUsbOpen(false)
+          }}
+          style={toolStyle}
+        >
+          ⌨ {t('vncSendKeys')}
+        </button>
+      )}
+      {kind === 'spice' && !viewOnly && frameMeta && clipboardAgent === false && (
+        // No guest agent: its own Ctrl+V can only reach the guest's clipboard,
+        // so the host clipboard gets an explicit button.
+        <button
+          type="button"
+          className={toolClass('vnc-paste-host')}
+          title={t('spicePasteHostHint')}
+          // Keep the keyboard on the canvas: without this the click blurs it
+          // and the next keystroke goes nowhere.
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => {
+            e.stopPropagation()
+            canvasRef.current?.focus()
+            pasteHostClipboard()
+          }}
+          style={toolStyle}
+        >
+          {t('paste')}
+        </button>
+      )}
+      {layoutFrame && (
+        // Zoom: fit ↔ explicit factor, with the percentage doubling as the
+        // "actual size" button. In the pane header these are ordinary chips;
+        // the float window keeps the compact pill look on its overlay.
+        <span
+          className={`vnc-zoom-group${headerMounted ? ' in-header' : ''}`}
+          style={headerMounted ? undefined : { fontSize: 11, lineHeight: '16px', color: '#ddd' }}
+        >
+          <button
+            type="button"
+            className={toolClass('vnc-zoom-fit')}
+            title={t('vncZoomFit')}
+            style={headerMounted ? undefined : zoomButtonStyle}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => {
+              e.stopPropagation()
+              setZoomMode('fit')
+            }}
+          >
+            ⤢
+          </button>
+          <button
+            type="button"
+            className={toolClass('vnc-zoom-out')}
+            title={t('vncZoomOut')}
+            style={headerMounted ? undefined : zoomButtonStyle}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => {
+              e.stopPropagation()
+              setZoom(clampZoom((effectiveScale ?? 1) / 1.25))
+              setZoomMode('custom')
+            }}
+          >
+            −
+          </button>
+          <button
+            type="button"
+            className={toolClass('vnc-zoom-actual')}
+            title={t('vncZoomActual')}
+            style={
+              headerMounted
+                ? { minWidth: 34, textAlign: 'center' }
+                : { ...zoomButtonStyle, minWidth: 40, textAlign: 'center' }
+            }
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => {
+              e.stopPropagation()
+              setZoom(1)
+              setZoomMode('custom')
+            }}
+          >
+            {effectiveScale ? Math.round(effectiveScale * 100) : 0}%
+          </button>
+          <button
+            type="button"
+            className={toolClass('vnc-zoom-in')}
+            title={t('vncZoomIn')}
+            style={headerMounted ? undefined : zoomButtonStyle}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => {
+              e.stopPropagation()
+              setZoom(clampZoom((effectiveScale ?? 1) * 1.25))
+              setZoomMode('custom')
+            }}
+          >
+            +
+          </button>
+        </span>
+      )}
+    </>
+  )
+
   return (
     <div
       ref={containerRef}
@@ -1242,6 +1406,7 @@ export function VncCanvas({
           picture. Overlay controls live on the outer container so they stay
           pinned to the pane corner. */}
       <div
+        className="vnc-scroller"
         style={{
           position: 'absolute',
           inset: 0,
@@ -1389,71 +1554,6 @@ export function VncCanvas({
           {notice}
         </div>
       )}
-      {layoutFrame && (
-        // Zoom control: fit ↔ explicit factor. The percentage doubles as the
-        // "actual size" button; −/+ step around the current effective scale.
-        <div
-          style={{
-            position: 'absolute',
-            right: 8,
-            bottom: 8,
-            zIndex: 1,
-            display: 'flex',
-            alignItems: 'center',
-            gap: 2,
-            padding: '2px 4px',
-            background: 'rgba(32,32,32,0.78)',
-            border: '1px solid rgba(255,255,255,0.18)',
-            borderRadius: 4,
-            fontSize: 11,
-            lineHeight: '16px',
-            color: '#ddd',
-          }}
-          onMouseDown={(e) => e.preventDefault()}
-        >
-          <button
-            type="button"
-            title={t('vncZoomFit')}
-            style={zoomButtonStyle}
-            onClick={() => setZoomMode('fit')}
-          >
-            ⤢
-          </button>
-          <button
-            type="button"
-            title={t('vncZoomOut')}
-            style={zoomButtonStyle}
-            onClick={() => {
-              setZoom(clampZoom((effectiveScale ?? 1) / 1.25))
-              setZoomMode('custom')
-            }}
-          >
-            −
-          </button>
-          <button
-            type="button"
-            title={t('vncZoomActual')}
-            style={{ ...zoomButtonStyle, minWidth: 40, textAlign: 'center' }}
-            onClick={() => {
-              setZoom(1)
-              setZoomMode('custom')
-            }}
-          >
-            {effectiveScale ? Math.round(effectiveScale * 100) : 0}%
-          </button>
-          <button
-            type="button"
-            title={t('vncZoomIn')}
-            style={zoomButtonStyle}
-            onClick={() => {
-              setZoom(clampZoom((effectiveScale ?? 1) * 1.25))
-              setZoomMode('custom')
-            }}
-          >
-            +
-          </button>
-        </div>
-      )}
       {(kind === 'vnc' || kind === 'spice') && (
         <>
           {!viewOnly && keysMenuOpen && (
@@ -1467,119 +1567,24 @@ export function VncCanvas({
               }}
             />
           )}
-          <div
-            style={{
-              position: 'absolute',
-              top: 8,
-              right: 8,
-              zIndex: 3,
-              display: 'flex',
-              gap: 6,
-            }}
-          >
-            <button
-              type="button"
-              className="vnc-shot-btn"
-              title={t('consoleScreenshot')}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={(e) => {
-                e.stopPropagation()
-                void takeScreenshot()
-              }}
+          {toolbarHost ? (
+            createPortal(consoleToolbar, toolbarHost)
+          ) : (
+            // Floated windows have no pane header to portal into: keep the
+            // overlay toolbar there.
+            <div
               style={{
-                padding: '3px 10px',
-                fontSize: 12,
-                lineHeight: 1.6,
-                color: '#ddd',
-                background: 'rgba(32,32,32,0.78)',
-                border: '1px solid rgba(255,255,255,0.18)',
-                borderRadius: 4,
-                cursor: 'pointer',
+                position: 'absolute',
+                top: 8,
+                right: 8,
+                zIndex: 3,
+                display: 'flex',
+                gap: 6,
               }}
             >
-              {t('consoleScreenshotShort')}
-            </button>
-            {kind === 'spice' && (
-              <button
-                type="button"
-                className="vnc-usb-btn"
-                title={t('spiceUsbHint')}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  setUsbOpen((open) => !open)
-                  setKeysMenuOpen(false)
-                }}
-                style={{
-                  padding: '3px 10px',
-                  fontSize: 12,
-                  lineHeight: 1.6,
-                  color: '#ddd',
-                  background: 'rgba(32,32,32,0.78)',
-                  border: '1px solid rgba(255,255,255,0.18)',
-                  borderRadius: 4,
-                  cursor: 'pointer',
-                }}
-              >
-                {t('spiceUsb')}
-              </button>
-            )}
-            {!viewOnly && (
-              <button
-                type="button"
-                className="vnc-keys-btn"
-                title={t('vncKeysHint')}
-                // Keep the keyboard on the canvas: the click is a side trip.
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  setKeysMenuOpen((open) => !open)
-                  setUsbOpen(false)
-                }}
-                style={{
-                  padding: '3px 10px',
-                  fontSize: 12,
-                  lineHeight: 1.6,
-                  color: '#ddd',
-                  background: 'rgba(32,32,32,0.78)',
-                  border: '1px solid rgba(255,255,255,0.18)',
-                  borderRadius: 4,
-                  cursor: 'pointer',
-                }}
-              >
-                ⌨ {t('vncSendKeys')}
-              </button>
-            )}
-            {kind === 'spice' && !viewOnly && frameMeta && clipboardAgent === false && (
-              // No guest agent: its own Ctrl+V can only reach the guest's
-              // clipboard, so the host clipboard gets an explicit button.
-              <button
-                type="button"
-                className="vnc-paste-host"
-                title={t('spicePasteHostHint')}
-                // Keep the keyboard on the canvas: without this the click blurs
-                // it and the next keystroke goes nowhere.
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  canvasRef.current?.focus()
-                  pasteHostClipboard()
-                }}
-                style={{
-                  padding: '3px 10px',
-                  fontSize: 12,
-                  lineHeight: 1.6,
-                  color: '#ddd',
-                  background: 'rgba(32,32,32,0.78)',
-                  border: '1px solid rgba(255,255,255,0.18)',
-                  borderRadius: 4,
-                  cursor: 'pointer',
-                }}
-              >
-                {t('paste')}
-              </button>
-            )}
-          </div>
+              {consoleToolbar}
+            </div>
+          )}
           {usbOpen && kind === 'spice' && (
             <SpiceUsbPanel tabId={tabId} onClose={() => setUsbOpen(false)} />
           )}
