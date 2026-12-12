@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
-use crate::ssh_session::SshHandler;
+use crate::ssh_session::{SpicePortMsg, SshHandler};
 use crate::vnc_rfb::{FullFrame, RfbStream, ScreenRect, UpdateRect};
 
 // ---------------------------------------------------------------------------
@@ -75,9 +75,22 @@ pub(crate) const PLAYBACK_FORMAT_S16: u32 = 1;
 // Server → client, main channel
 const MSG_MAIN_INIT: u16 = 103;
 const MSG_MAIN_MOUSE_MODE: u16 = 105;
+/// The guest's VDagent attached (or re-attached) to the virtio port. QEMU
+/// routes vdagent over the main channel: PORT channels are for named
+/// `spiceport` chardevs (webdav and friends), so there is no vdagent port.
+const MSG_MAIN_AGENT_CONNECTED: u16 = 107;
+const MSG_MAIN_AGENT_DISCONNECTED: u16 = 108;
+/// A slice of a VDAgent message (20-byte header + body, split at 2048 bytes).
+const MSG_MAIN_AGENT_DATA: u16 = 109;
+/// Send credits replenished by the server as the guest consumes our data.
+const MSG_MAIN_AGENT_TOKEN: u16 = 110;
 // Client → server, main channel
 const MSGC_MAIN_ATTACH_CHANNELS: u16 = 104;
 const MSGC_MAIN_MOUSE_MODE_REQUEST: u16 = 105;
+/// `SpiceMsgcMainAgentStart { uint32 num_tokens }` — how many agent messages
+/// the *server* may send us. Every client grants the whole window at once.
+const MSGC_MAIN_AGENT_START: u16 = 106;
+const MSGC_MAIN_AGENT_DATA: u16 = 107;
 
 // Server → client, display channel
 const MSG_DISPLAY_MODE: u16 = 101;
@@ -131,20 +144,10 @@ const CURSOR_FLAG_FROM_CACHE: u16 = 1 << 2;
 const CURSOR_TYPE_ALPHA: u8 = 0;
 const CURSOR_TYPE_COLOR24: u8 = 5;
 
-// Server → client, port channel (the VDagent virtio-serial stream). After the
-// PORT_INIT / PORT_EVENT handshake the channel carries VDAgent messages wrapped
-// in SPICEVMC_DATA frames.
-const MSG_PORT_INIT: u16 = 201;
-const MSG_PORT_EVENT: u16 = 202;
-// Client → server, port channel.
-const MSGC_PORT_EVENT: u16 = 201;
-// VDAgent bytes ride these frames (server → client / client → server share 101
-// in their own namespaces).
+// VDAgent bytes ride these frames on the spicevmc channels (server → client /
+// client → server share 101 in their own namespaces).
 pub(crate) const MSG_SPICEVMC_DATA: u16 = 101;
 pub(crate) const MSGC_SPICEVMC_DATA: u16 = 101;
-
-const PORT_EVENT_OPENED: u32 = 1;
-const PORT_EVENT_CLOSED: u32 = 2;
 
 // VDagent protocol (spice-vdagent). Each message is a 20-byte header
 // (protocol u32, type u32, opaque u64, size u32) followed by `size` bytes.
@@ -156,7 +159,18 @@ const VD_AGENT_CLIPBOARD_DATA: u32 = 9;
 
 const CLIPBOARD_SELECTION_CLIPBOARD: u32 = 0;
 const CLIPBOARD_UTF8_TEXT: u32 = 1;
+// VD_AGENT_CAP_* bit indexes: clipboard, by-demand grab/request, and the
+// selection-aware message layout our parsers expect. Advertising only the old
+// `CLIPBOARD` bit makes a modern agent send selection-less bodies, which the
+// grab/request parsers would misread.
 const VD_AGENT_CAP_CLIPBOARD: u32 = 1 << 3;
+const VD_AGENT_CAP_CLIPBOARD_BY_DEMAND: u32 = 1 << 5;
+const VD_AGENT_CAP_CLIPBOARD_SELECTION: u32 = 1 << 6;
+/// One main-channel AGENT_DATA frame carries at most 2048 bytes of the agent
+/// message stream (`VD_AGENT_DATA_MAX_SIZE`); longer messages are split.
+const VD_AGENT_MAX_DATA_SIZE: usize = 2048;
+/// Sanity bound for one reassembled agent message.
+const VD_AGENT_MAX_MESSAGE: usize = 16 * 1024 * 1024;
 
 // SPICE_STRING_FLAGS_*
 const STRING_RASTER_A1: u8 = 1 << 0;
@@ -252,8 +266,8 @@ const MOUSE_MODE_CLIENT: u32 = 2;
 /// succeeded, so a target that never answers (a firewall dropping SYNs, a port
 /// that stops accepting connections) leaves sshd waiting — and with it this
 /// await. Unbounded, that froze the whole session on "connecting" with no
-/// error, because the optional cursor/port channels are opened before the
-/// display task starts.
+/// error, because the optional cursor/audio/redirection channels are opened
+/// before the display task starts.
 const CHANNEL_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How one SPICE channel socket is obtained. SPICE opens a separate TCP
@@ -813,8 +827,11 @@ pub struct SpiceClient {
   inputs: Option<Channel>,
   /// `None` after `spawn_cursor_task()`.
   cursor_channel: Option<Channel>,
-  /// `None` after `take_port_channel()` — the VDagent / clipboard stream.
-  port_channel: Option<Channel>,
+  /// VDagent state from MAIN_INIT: the guest agent was already connected, and
+  /// how many agent messages the server lets this client send before it must
+  /// wait for AGENT_TOKEN credits. The agent itself rides the main channel.
+  agent_connected: bool,
+  agent_tokens: u32,
   /// `None` after `take_playback_channel()` — the audio stream.
   playback_channel: Option<Channel>,
   /// `None` after `take_webdav_channel()` — the shared-folder HTTP stream.
@@ -1064,6 +1081,10 @@ impl SpiceClient {
     let _display_channels_hint = c.u32();
     let supported_mouse_modes = c.u32();
     let current_mouse_mode = c.u32();
+    // VDagent state, carried by the same INIT: whether the guest agent is
+    // attached, and the server's send credits for our agent messages.
+    let agent_connected = c.u32() != 0;
+    let agent_tokens = c.u32();
     // Tell the server the channel set is complete (what every client does on
     // INIT); this is what starts display output.
     main.write_msg(MSGC_MAIN_ATTACH_CHANNELS, &[]).await?;
@@ -1086,22 +1107,15 @@ impl SpiceClient {
 
     let mut display = Channel::open(&transport, CHANNEL_DISPLAY, session_id, ticket).await?;
     let inputs = Channel::open(&transport, CHANNEL_INPUTS, session_id, ticket).await?;
-    // The guest's pointer lives on its own channel, the VDagent clipboard on
-    // the port channel and the sound on the playback channel. All are optional
-    // — a server that refuses them (or a tunnel that cannot open another
+    // The guest's pointer lives on its own channel, the sound on the playback
+    // channel and the optional redirections on theirs. All are optional — a
+    // server that refuses them (or a tunnel that cannot open another
     // connection to the SPICE port) must not take the whole console down with
     // it, so they are opened concurrently and under one deadline instead of
-    // gating the session one after the other.
-    let (
-      cursor_channel,
-      port_channel,
-      playback_channel,
-      webdav_channel,
-      usbredir_channel,
-      smartcard_channel,
-    ) = tokio::join!(
+    // gating the session one after the other. The VDagent is *not* one of
+    // them: it rides the main channel (see `spawn_main_task`).
+    let (cursor_channel, playback_channel, webdav_channel, usbredir_channel, smartcard_channel) = tokio::join!(
       open_optional(&transport, CHANNEL_CURSOR, session_id, ticket, "cursor"),
-      open_optional(&transport, CHANNEL_PORT, session_id, ticket, "port"),
       open_optional(&transport, CHANNEL_PLAYBACK, session_id, ticket, "playback"),
       open_optional(&transport, CHANNEL_WEBDAV, session_id, ticket, "webdav"),
       open_optional(&transport, CHANNEL_USBREDIR, session_id, ticket, "usbredir"),
@@ -1141,7 +1155,8 @@ impl SpiceClient {
       display,
       inputs: Some(inputs),
       cursor_channel,
-      port_channel,
+      agent_connected,
+      agent_tokens,
       playback_channel,
       webdav_channel,
       usbredir_channel,
@@ -1166,33 +1181,134 @@ impl SpiceClient {
     })
   }
 
-  /// Hand the main channel to a task that keeps it drained and answers the
-  /// common messages. Nothing reads it after INIT, and an unread socket
-  /// eventually blocks the server's main-channel thread — which stalls the
-  /// session, input included.
-  pub fn spawn_main_drain(&mut self) {
+  /// Hand the main channel to the task that owns the VDagent stream.
+  ///
+  /// QEMU/libvirt route the guest agent over this channel (PORT channels are
+  /// for named `spiceport` chardevs and never carry a vdagent), so clipboard
+  /// sync lives here:
+  ///
+  /// - INIT → `AGENT_START` grants the server its receive window and announces
+  ///   our clipboard capabilities.
+  /// - `AGENT_CONNECTED` (the agent attached after we connected) repeats that
+  ///   handshake; `AGENT_DISCONNECTED` flips the shared flag so paste falls
+  ///   back to typing.
+  /// - `AGENT_DATA` slices are reassembled into whole VDAgent messages and
+  ///   answered; outbound messages are split into 2048-byte frames and only
+  ///   sent while the server's `AGENT_TOKEN` credits last.
+  pub fn spawn_main_task(
+    &mut self,
+    grab_rx: tokio::sync::mpsc::UnboundedReceiver<SpicePortMsg>,
+    connected: Arc<AtomicBool>,
+    sync_master: Arc<AtomicBool>,
+    sync_in: Arc<AtomicBool>,
+  ) {
     let Some(mut channel) = self.main.take() else {
       return;
     };
     let mode = self.mouse_mode.clone();
+    let mut agent = SpiceAgent {
+      clipboard: String::new(),
+      sync_master,
+      sync_in,
+    };
+    let mut tx = AgentTx::new(self.agent_tokens);
+    let mut partial: Vec<u8> = Vec::new();
+    let mut have_agent = self.agent_connected;
+    let mut grab_rx = grab_rx;
     tokio::spawn(async move {
-      while let Ok((msg_type, payload)) = channel.read_msg().await {
-        if msg_type == MSG_MAIN_MOUSE_MODE {
-          // spice.proto declares both fields as flags16: two u16s, not u32s.
-          // Reading them as one u32 yields e.g. 0x10003 for supported 3 /
-          // current 1, i.e. a "current" that never equals CLIENT.
-          let (supported, current) = parse_mouse_mode(&payload);
-          eprintln!("[spice] mouse mode message: supported=0x{supported:x} current={current}");
-          mode.store(current, Ordering::Relaxed);
-          // A guest reboot can drop the server back to relative mode; ask
-          // again so absolute pointer positions keep being honoured.
-          if supported & MOUSE_MODE_CLIENT != 0 && current != MOUSE_MODE_CLIENT {
-            let _ = channel
-              .write_msg(
-                MSGC_MAIN_MOUSE_MODE_REQUEST,
-                &(MOUSE_MODE_CLIENT as u16).to_le_bytes(),
-              )
-              .await;
+      if have_agent {
+        connected.store(true, Ordering::Relaxed);
+        if let Err(e) = agent_start(&mut channel, &mut agent, &mut tx).await {
+          eprintln!("[spice] VDagent start failed: {e}");
+          return;
+        }
+      }
+      loop {
+        tokio::select! {
+          msg = channel.read_msg() => {
+            let Ok((msg_type, payload)) = msg else {
+              eprintln!("[spice] main channel closed");
+              break;
+            };
+            match msg_type {
+              MSG_MAIN_MOUSE_MODE => {
+                // spice.proto declares both fields as flags16: two u16s, not u32s.
+                // Reading them as one u32 yields e.g. 0x10003 for supported 3 /
+                // current 1, i.e. a "current" that never equals CLIENT.
+                let (supported, current) = parse_mouse_mode(&payload);
+                eprintln!("[spice] mouse mode message: supported=0x{supported:x} current={current}");
+                mode.store(current, Ordering::Relaxed);
+                // A guest reboot can drop the server back to relative mode; ask
+                // again so absolute pointer positions keep being honoured.
+                if supported & MOUSE_MODE_CLIENT != 0 && current != MOUSE_MODE_CLIENT {
+                  let _ = channel
+                    .write_msg(
+                      MSGC_MAIN_MOUSE_MODE_REQUEST,
+                      &(MOUSE_MODE_CLIENT as u16).to_le_bytes(),
+                    )
+                    .await;
+                }
+              }
+              MSG_MAIN_AGENT_CONNECTED => {
+                have_agent = true;
+                connected.store(true, Ordering::Relaxed);
+                eprintln!("[spice] VDagent connected (main channel)");
+                if let Err(e) = agent_start(&mut channel, &mut agent, &mut tx).await {
+                  eprintln!("[spice] VDagent re-start failed: {e}");
+                  break;
+                }
+              }
+              MSG_MAIN_AGENT_DISCONNECTED => {
+                have_agent = false;
+                connected.store(false, Ordering::Relaxed);
+                partial.clear();
+                tx.queue.clear();
+                let reason = payload
+                  .get(..4)
+                  .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                  .unwrap_or(0);
+                eprintln!("[spice] VDagent disconnected (reason {reason})");
+              }
+              MSG_MAIN_AGENT_TOKEN => {
+                if let Some(b) = payload.get(..4) {
+                  tx.tokens = tx.tokens.saturating_add(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                  if let Err(e) = tx.flush(&mut channel).await {
+                    eprintln!("[spice] VDagent token flush failed: {e}");
+                    break;
+                  }
+                }
+              }
+              MSG_MAIN_AGENT_DATA => {
+                partial.extend_from_slice(&payload);
+                for message in take_agent_messages(&mut partial) {
+                  match agent.handle_agent(&message).await {
+                    Ok(replies) => {
+                      for reply in replies {
+                        tx.enqueue(reply);
+                      }
+                    }
+                    Err(e) => eprintln!("[spice] VDagent message failed: {e}"),
+                  }
+                }
+                if let Err(e) = tx.flush(&mut channel).await {
+                  eprintln!("[spice] VDagent send failed: {e}");
+                  break;
+                }
+              }
+              _ => {}
+            }
+          }
+          Some(msg) = grab_rx.recv() => {
+            // A clipboard announcement is only useful while the agent is
+            // attached; queueing it otherwise would grow without a consumer.
+            if have_agent {
+              let SpicePortMsg::Grab { text } = msg;
+              tx.enqueue(agent.grab(&text));
+              if let Err(e) = tx.flush(&mut channel).await {
+                eprintln!("[spice] VDagent grab failed: {e}");
+                break;
+              }
+            }
           }
         }
       }
@@ -1273,11 +1389,6 @@ impl SpiceClient {
   /// pointer itself, so frame updates carry screen content only.
   pub(crate) fn cursor_handle(&self) -> Arc<StdMutex<CursorState>> {
     self.cursor.clone()
-  }
-
-  /// Hand the port channel (VDagent / clipboard) to its own task.
-  pub(crate) fn take_port_channel(&mut self) -> Option<Channel> {
-    self.port_channel.take()
   }
 
   /// Hand the playback channel (audio) to its own task.
@@ -1805,6 +1916,12 @@ impl SpiceClient {
   pub fn mouse_mode(&self) -> u32 {
     self.mouse_mode.load(Ordering::Relaxed)
   }
+
+  /// Whether MAIN_INIT reported the guest's VDagent as attached. Updated live
+  /// by the main-channel task through the shared `agent_available` flag.
+  pub fn agent_connected(&self) -> bool {
+    self.agent_connected
+  }
 }
 
 /// Write half: keyboard/mouse events on the inputs channel.
@@ -2106,63 +2223,42 @@ impl SpiceWriter {
 }
 
 // ---------------------------------------------------------------------------
-// Port channel + VDagent (clipboard)
+// VDagent (clipboard over the main channel)
 // ---------------------------------------------------------------------------
 
-/// Write half of the VDagent stream: owns the port channel and answers the
-/// guest's clipboard requests with the host text the frontend handed over.
+/// Protocol half of the VDagent stream. The transport (main channel, tokens,
+/// framing) lives in [`SpiceClient::spawn_main_task`]; this struct owns the
+/// host clipboard text and answers the guest's requests.
 pub struct SpiceAgent {
-  pub(crate) port: Channel,
   /// Cached host clipboard text (UTF-8), announced to the guest on demand.
   pub(crate) clipboard: String,
-  /// True once the guest agent has the port open — the paste command reads this
-  /// to decide between VDagent and typing.
-  pub(crate) connected: Arc<AtomicBool>,
   /// Clipboard sync switches (Settings → Security, shared with VNC):
   /// `sync_master` gates everything, `sync_in` the remote → host direction.
   /// Read per incoming message: while either is off, guest copies are not
   /// written to the host clipboard and the guest is not answered with the
-  /// host text. An explicit paste still caches its text through `send_grab`
-  /// and is answered.
+  /// host text. An explicit paste still caches its text through `grab` and is
+  /// answered.
   pub(crate) sync_master: Arc<AtomicBool>,
   pub(crate) sync_in: Arc<AtomicBool>,
 }
 
 impl SpiceAgent {
-  /// Complete the port-channel handshake and announce clipboard support. The
-  /// first server message on the channel is always `PORT_INIT`; replying with
-  /// `PORT_EVENT(opened)` flips the port into the data-streaming state.
-  pub async fn handshake(&mut self) -> Result<(), String> {
-    let (msg_type, payload) = self.port.read_msg().await?;
-    if msg_type != MSG_PORT_INIT {
-      return Err(format!(
-        "SPICE port channel: expected PORT_INIT, got message {msg_type}"
-      ));
-    }
-    let (name, opened) = parse_port_init(&payload);
-    eprintln!("[spice] port INIT name={name:?} opened={opened}");
-    // `opened != 0` means the guest agent already has the port open — mark it
-    // connected so paste rides VDagent instead of typing.
-    self.connected.store(opened != 0, Ordering::Relaxed);
-    // Open the port only if the server handed it to us closed.
-    if opened == 0 {
-      self
-        .port
-        .write_msg(MSGC_PORT_EVENT, &PORT_EVENT_OPENED.to_le_bytes())
-        .await?;
-    }
-    // Announce the clipboard capability so the guest's agent talks to us.
-    let mut caps = Vec::with_capacity(12);
-    caps.extend_from_slice(&0u32.to_le_bytes()); // request = 0 (announcing ours)
-    caps.extend_from_slice(&4u32.to_le_bytes()); // caps_size = one u32 bitmap
-    caps.extend_from_slice(&VD_AGENT_CAP_CLIPBOARD.to_le_bytes());
-    let msg = agent_msg(VD_AGENT_ANNOUNCE_CAPABILITIES, 0, &caps);
-    self.port.write_msg(MSGC_SPICEVMC_DATA, &msg).await?;
-    Ok(())
+  /// Announce the clipboard capabilities the guest should use. `request = 1`
+  /// asks the agent to announce its own set back.
+  pub(crate) fn announce_caps(&self) -> Vec<u8> {
+    let caps =
+      VD_AGENT_CAP_CLIPBOARD | VD_AGENT_CAP_CLIPBOARD_BY_DEMAND | VD_AGENT_CAP_CLIPBOARD_SELECTION;
+    let mut body = Vec::with_capacity(12);
+    body.extend_from_slice(&1u32.to_le_bytes()); // request
+    body.extend_from_slice(&4u32.to_le_bytes()); // one u32 capability bitmap
+    body.extend_from_slice(&caps.to_le_bytes());
+    agent_msg(VD_AGENT_ANNOUNCE_CAPABILITIES, 0, &body)
   }
 
-  /// Announce a new host clipboard to the guest (client-side grab).
-  pub async fn send_grab(&mut self, text: &str) -> Result<(), String> {
+  /// Cache a new host clipboard and produce the client-side GRAB. The guest
+  /// only asks for the text when something pastes, so the data itself stays
+  /// here until then.
+  pub(crate) fn grab(&mut self, text: &str) -> Vec<u8> {
     eprintln!(
       "[spice] clipboard grab announced ({} chars, {} bytes) — the guest asked for data only if it pastes",
       text.chars().count(),
@@ -2173,35 +2269,10 @@ impl SpiceAgent {
     let mut body = Vec::with_capacity(8);
     body.extend_from_slice(&CLIPBOARD_SELECTION_CLIPBOARD.to_le_bytes());
     body.extend_from_slice(&CLIPBOARD_UTF8_TEXT.to_le_bytes());
-    let msg = agent_msg(VD_AGENT_CLIPBOARD_GRAB, 0, &body);
-    self.port.write_msg(MSGC_SPICEVMC_DATA, &msg).await
+    agent_msg(VD_AGENT_CLIPBOARD_GRAB, 0, &body)
   }
 
-  /// Read and answer one port-channel message.
-  pub async fn read_and_handle(&mut self) -> Result<(), String> {
-    let (msg_type, payload) = self.port.read_msg().await?;
-    match msg_type {
-      MSG_PORT_EVENT => {
-        // Track the guest agent's connection so paste can fall back to typing
-        // when it (dis)connects mid-session.
-        let event = if payload.len() >= 4 {
-          u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
-        } else {
-          0
-        };
-        if event == PORT_EVENT_OPENED {
-          self.connected.store(true, Ordering::Relaxed);
-        } else if event == PORT_EVENT_CLOSED {
-          self.connected.store(false, Ordering::Relaxed);
-        }
-      }
-      MSG_SPICEVMC_DATA => self.handle_agent(&payload).await?,
-      _ => {}
-    }
-    Ok(())
-  }
-
-  /// Parse one VDAgent message and answer it.
+  /// Parse one VDAgent message and return the agent messages to send back.
   ///
   /// Both clipboard directions live here:
   ///
@@ -2209,9 +2280,9 @@ impl SpiceAgent {
   ///   host clipboard (host → guest paste).
   /// - `GRAB`: the guest copied something. Ask for the UTF-8 text; the answer
   ///   arrives as `DATA` and is written to the host clipboard (guest → host).
-  async fn handle_agent(&mut self, msg: &[u8]) -> Result<(), String> {
+  async fn handle_agent(&mut self, msg: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     if msg.len() < 20 {
-      return Ok(());
+      return Ok(Vec::new());
     }
     let typ = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
     let opaque = u64::from_le_bytes([
@@ -2224,8 +2295,17 @@ impl SpiceAgent {
         // Answer only the UTF-8 / clipboard-selection request we advertise.
         if let Some((selection, req_type)) = clipboard_selection_type(data) {
           if selection != CLIPBOARD_SELECTION_CLIPBOARD || req_type != CLIPBOARD_UTF8_TEXT {
-            return Ok(());
+            return Ok(Vec::new());
           }
+        }
+        // A pasted document is capped: the queue would otherwise hold several
+        // copies of it while tokens trickle in.
+        if self.clipboard.len() > 4 * 1024 * 1024 {
+          eprintln!(
+            "[spice] clipboard too large to send ({} bytes) — skipped",
+            self.clipboard.len()
+          );
+          return Ok(Vec::new());
         }
         let mut body = Vec::with_capacity(8 + self.clipboard.len());
         body.extend_from_slice(&CLIPBOARD_SELECTION_CLIPBOARD.to_le_bytes());
@@ -2236,39 +2316,38 @@ impl SpiceAgent {
           "[spice] guest clipboard request answered ({} bytes) — the paste reached the agent",
           self.clipboard.len()
         );
-        self.port.write_msg(MSGC_SPICEVMC_DATA, &reply).await
+        Ok(vec![reply])
       }
       VD_AGENT_CLIPBOARD_GRAB => {
         // Sync off: do not pull the guest's copy — it could not be written to
         // the host clipboard anyway.
         if !self.sync_master.load(Ordering::Relaxed) || !self.sync_in.load(Ordering::Relaxed) {
-          return Ok(());
+          return Ok(Vec::new());
         }
         if !grab_offers_utf8(data) {
-          return Ok(());
+          return Ok(Vec::new());
         }
         // Ask for the text; the guest answers with CLIPBOARD_DATA.
         let mut body = Vec::with_capacity(8);
         body.extend_from_slice(&CLIPBOARD_SELECTION_CLIPBOARD.to_le_bytes());
         body.extend_from_slice(&CLIPBOARD_UTF8_TEXT.to_le_bytes());
         eprintln!("[spice] guest copied — requesting the clipboard text");
-        let request = agent_msg(VD_AGENT_CLIPBOARD_REQUEST, 0, &body);
-        self.port.write_msg(MSGC_SPICEVMC_DATA, &request).await
+        Ok(vec![agent_msg(VD_AGENT_CLIPBOARD_REQUEST, 0, &body)])
       }
       VD_AGENT_CLIPBOARD_DATA => {
         let Some(text) = clipboard_text(data) else {
-          return Ok(());
+          return Ok(Vec::new());
         };
         // The GRAB above is skipped while sync is off, but a request issued
         // just before the switch flipped can still land here.
         if !self.sync_master.load(Ordering::Relaxed) || !self.sync_in.load(Ordering::Relaxed) {
-          return Ok(());
+          return Ok(Vec::new());
         }
         // Empty, or the echo of the host clipboard we just announced (the guest
         // grabs it right back after applying our grab): writing it to the host
         // would only churn the sequence number and can bounce again.
         if text.is_empty() || text == self.clipboard {
-          return Ok(());
+          return Ok(Vec::new());
         }
         eprintln!(
           "[spice] guest clipboard received ({} chars) — writing the host clipboard",
@@ -2280,11 +2359,102 @@ impl SpiceAgent {
           crate::commands::clipboard::write_text_blocking(&text)
         })
         .await;
-        Ok(())
+        Ok(Vec::new())
       }
-      _ => Ok(()),
+      _ => Ok(Vec::new()),
     }
   }
+}
+
+/// Outbound agent queue. `tokens` are the server's send credits: each
+/// `AGENT_DATA` frame spends one, and `AGENT_TOKEN` replenishes them.
+struct AgentTx {
+  tokens: u32,
+  /// One entry per whole VDAgent message, pre-split into ≤2048-byte frames.
+  /// Dropping the oldest *whole* message keeps the framing intact.
+  queue: VecDeque<VecDeque<Vec<u8>>>,
+}
+
+impl AgentTx {
+  fn new(tokens: u32) -> Self {
+    Self {
+      tokens,
+      queue: VecDeque::new(),
+    }
+  }
+
+  fn enqueue(&mut self, message: Vec<u8>) {
+    self.queue.push_back(split_agent_message(&message));
+    while self.queue.len() > 8 {
+      self.queue.pop_front();
+    }
+  }
+
+  async fn flush(&mut self, channel: &mut Channel) -> Result<(), String> {
+    loop {
+      if self.tokens == 0 {
+        break;
+      }
+      let Some(front) = self.queue.front_mut() else {
+        break;
+      };
+      let Some(frame) = front.pop_front() else {
+        self.queue.pop_front();
+        continue;
+      };
+      channel.write_msg(MSGC_MAIN_AGENT_DATA, &frame).await?;
+      self.tokens -= 1;
+      if self.queue.front().is_some_and(|f| f.is_empty()) {
+        self.queue.pop_front();
+      }
+    }
+    Ok(())
+  }
+}
+
+/// `AGENT_START` + our capability announcement. The start message itself is
+/// not token-counted (it grants the server its window, `~0` like spice-gtk).
+async fn agent_start(
+  channel: &mut Channel,
+  agent: &SpiceAgent,
+  tx: &mut AgentTx,
+) -> Result<(), String> {
+  channel
+    .write_msg(MSGC_MAIN_AGENT_START, &u32::MAX.to_le_bytes())
+    .await?;
+  tx.enqueue(agent.announce_caps());
+  tx.flush(channel).await
+}
+
+/// Split one VDAgent message into the 2048-byte frames the main channel
+/// carries; the receiver reassembles them from the 20-byte header's size.
+fn split_agent_message(message: &[u8]) -> VecDeque<Vec<u8>> {
+  message
+    .chunks(VD_AGENT_MAX_DATA_SIZE)
+    .map(|chunk| chunk.to_vec())
+    .collect()
+}
+
+/// Reassemble whole VDAgent messages from a run of `AGENT_DATA` slices.
+fn take_agent_messages(partial: &mut Vec<u8>) -> Vec<Vec<u8>> {
+  let mut out = Vec::new();
+  loop {
+    if partial.len() < 20 {
+      break;
+    }
+    let size = u32::from_le_bytes([partial[16], partial[17], partial[18], partial[19]]) as usize;
+    if size > VD_AGENT_MAX_MESSAGE {
+      // A corrupt length would otherwise stall the stream forever.
+      partial.clear();
+      break;
+    }
+    let total = 20 + size;
+    if partial.len() < total {
+      break;
+    }
+    out.push(partial.drain(..total).collect());
+  }
+  out
 }
 
 /// `(selection, type)` — the first two u32 of a clipboard request/answer body.
@@ -2331,28 +2501,6 @@ fn agent_msg(typ: u32, opaque: u64, payload: &[u8]) -> Vec<u8> {
   out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
   out.extend_from_slice(payload);
   out
-}
-
-/// Read the `name` and `opened` fields from a `SPICE_MSG_PORT_INIT` payload.
-/// Layout: name_size (u32), name (name_size bytes), opened (u32) at 4 + name_size.
-fn parse_port_init(payload: &[u8]) -> (String, u32) {
-  if payload.len() < 4 {
-    return (String::new(), 0);
-  }
-  let name_size = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-  let name_end = (4 + name_size).min(payload.len());
-  let name = String::from_utf8_lossy(&payload[4..name_end]).into_owned();
-  let opened = if name_end + 4 <= payload.len() {
-    u32::from_le_bytes([
-      payload[name_end],
-      payload[name_end + 1],
-      payload[name_end + 2],
-      payload[name_end + 3],
-    ])
-  } else {
-    0
-  };
-  (name, opened)
 }
 
 /// US-layout character → (set-1 scancode, needs Shift). Only printable ASCII and
@@ -2723,6 +2871,120 @@ mod agent_clipboard_tests {
   fn selection_and_type_are_the_first_two_u32s() {
     assert_eq!(clipboard_selection_type(&body(3, 7)), Some((3, 7)));
     assert_eq!(clipboard_selection_type(&[0, 0, 0]), None);
+  }
+}
+
+#[cfg(test)]
+mod main_agent_tests {
+  use super::*;
+
+  fn agent() -> SpiceAgent {
+    SpiceAgent {
+      clipboard: String::new(),
+      sync_master: Arc::new(AtomicBool::new(true)),
+      sync_in: Arc::new(AtomicBool::new(true)),
+    }
+  }
+
+  #[test]
+  fn announce_caps_advertises_the_selection_layout() {
+    let msg = agent().announce_caps();
+    assert_eq!(
+      u32::from_le_bytes(msg[4..8].try_into().unwrap()),
+      VD_AGENT_ANNOUNCE_CAPABILITIES
+    );
+    assert_eq!(u32::from_le_bytes(msg[20..24].try_into().unwrap()), 1); // request
+    let caps = u32::from_le_bytes(msg[28..32].try_into().unwrap());
+    assert_ne!(caps & VD_AGENT_CAP_CLIPBOARD, 0);
+    assert_ne!(caps & VD_AGENT_CAP_CLIPBOARD_BY_DEMAND, 0);
+    assert_ne!(caps & VD_AGENT_CAP_CLIPBOARD_SELECTION, 0);
+  }
+
+  #[tokio::test]
+  async fn a_request_is_answered_with_the_cached_text() {
+    let mut agent = agent();
+    let grab = agent.grab("hello 世界");
+    assert_eq!(
+      u32::from_le_bytes(grab[4..8].try_into().unwrap()),
+      VD_AGENT_CLIPBOARD_GRAB
+    );
+
+    let mut request_body = Vec::new();
+    request_body.extend_from_slice(&CLIPBOARD_SELECTION_CLIPBOARD.to_le_bytes());
+    request_body.extend_from_slice(&CLIPBOARD_UTF8_TEXT.to_le_bytes());
+    let request = agent_msg(VD_AGENT_CLIPBOARD_REQUEST, 7, &request_body);
+
+    let replies = agent.handle_agent(&request).await.unwrap();
+    assert_eq!(replies.len(), 1);
+    let reply = &replies[0];
+    assert_eq!(
+      u32::from_le_bytes(reply[4..8].try_into().unwrap()),
+      VD_AGENT_CLIPBOARD_DATA
+    );
+    assert_eq!(u64::from_le_bytes(reply[8..16].try_into().unwrap()), 7);
+    assert_eq!(reply[20..24], CLIPBOARD_SELECTION_CLIPBOARD.to_le_bytes());
+    assert_eq!(reply[24..28], CLIPBOARD_UTF8_TEXT.to_le_bytes());
+    assert_eq!(&reply[28..], "hello 世界".as_bytes());
+  }
+
+  #[tokio::test]
+  async fn a_guest_grab_is_pulled_only_while_sync_is_on() {
+    let mut agent = agent();
+    let mut grab_body = Vec::new();
+    grab_body.extend_from_slice(&CLIPBOARD_SELECTION_CLIPBOARD.to_le_bytes());
+    grab_body.extend_from_slice(&CLIPBOARD_UTF8_TEXT.to_le_bytes());
+    let grab = agent_msg(VD_AGENT_CLIPBOARD_GRAB, 0, &grab_body);
+
+    let replies = agent.handle_agent(&grab).await.unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+      u32::from_le_bytes(replies[0][4..8].try_into().unwrap()),
+      VD_AGENT_CLIPBOARD_REQUEST
+    );
+
+    agent.sync_in.store(false, Ordering::Relaxed);
+    assert!(agent.handle_agent(&grab).await.unwrap().is_empty());
+  }
+
+  #[test]
+  fn agent_messages_are_split_at_the_wire_limit() {
+    let msg = agent_msg(VD_AGENT_CLIPBOARD_DATA, 0, &vec![7u8; 5000]);
+    let frames: Vec<Vec<u8>> = split_agent_message(&msg).into_iter().collect();
+    assert_eq!(frames.len(), 3); // 2048 + 2048 + 924
+    assert!(frames.iter().all(|f| f.len() <= VD_AGENT_MAX_DATA_SIZE));
+    let joined: Vec<u8> = frames.into_iter().flatten().collect();
+    assert_eq!(joined, msg);
+  }
+
+  #[test]
+  fn sliced_messages_are_reassembled() {
+    let msg = agent_msg(VD_AGENT_CLIPBOARD_DATA, 3, &vec![9u8; 3000]);
+    let frames: Vec<Vec<u8>> = split_agent_message(&msg).into_iter().collect();
+    let mut partial = Vec::new();
+    let mut out = Vec::new();
+    for (i, frame) in frames.iter().enumerate() {
+      if i == frames.len() - 1 {
+        // Split the last frame in half: the first half must not complete it.
+        let (head, tail) = frame.split_at(frame.len() / 2);
+        partial.extend_from_slice(head);
+        out.extend(take_agent_messages(&mut partial));
+        assert!(out.is_empty());
+        partial.extend_from_slice(tail);
+      } else {
+        partial.extend_from_slice(frame);
+      }
+      out.extend(take_agent_messages(&mut partial));
+    }
+    assert_eq!(out, vec![msg]);
+    assert!(partial.is_empty());
+  }
+
+  #[test]
+  fn a_corrupt_length_resets_the_buffer() {
+    let mut partial = vec![0u8; 20];
+    partial[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(take_agent_messages(&mut partial).is_empty());
+    assert!(partial.is_empty());
   }
 }
 
@@ -3175,6 +3437,32 @@ mod channel_tests {
     let mut payload = vec![0u8; size];
     server.read_exact(&mut payload).await.unwrap();
     (msg_type, payload)
+  }
+
+  /// The server grants a fixed number of agent messages; the rest wait for
+  /// `AGENT_TOKEN` credits instead of being written ahead of the window.
+  #[tokio::test]
+  async fn agent_frames_wait_for_server_tokens() {
+    let (mut server, client) = tokio::io::duplex(16 * 1024);
+    let mut channel = Channel::over_stream(Box::new(client));
+    let mut tx = AgentTx::new(1);
+    tx.enqueue(agent_msg(VD_AGENT_CLIPBOARD_DATA, 0, &vec![1u8; 3000]));
+    tx.flush(&mut channel).await.unwrap();
+
+    let (msg_type, payload) = client_msg(&mut server).await;
+    assert_eq!(msg_type, MSGC_MAIN_AGENT_DATA);
+    assert_eq!(payload.len(), VD_AGENT_MAX_DATA_SIZE);
+    assert_eq!(tx.tokens, 0);
+    // No credit left: the remaining frame stays queued.
+    tx.flush(&mut channel).await.unwrap();
+    assert_eq!(tx.queue.len(), 1);
+
+    tx.tokens = 1;
+    tx.flush(&mut channel).await.unwrap();
+    let (msg_type, payload) = client_msg(&mut server).await;
+    assert_eq!(msg_type, MSGC_MAIN_AGENT_DATA);
+    assert_eq!(payload.len(), 3020 - VD_AGENT_MAX_DATA_SIZE);
+    assert!(tx.queue.is_empty());
   }
 
   /// spice-server blocks a channel whose client never acknowledges: it stops

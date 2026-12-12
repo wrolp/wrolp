@@ -917,7 +917,7 @@ pub enum SpiceControlMsg {
   },
 }
 
-/// Control events for the SPICE agent (VDagent clipboard over the port channel).
+/// Control events for the SPICE agent (VDagent clipboard over the main channel).
 pub enum SpicePortMsg {
   /// The host clipboard changed; announce it so the guest can request it.
   Grab { text: String },
@@ -936,7 +936,7 @@ pub struct SpiceSession {
   /// Agent control channel (host clipboard → VDagent clipboard grab).
   pub port_control_tx: tokio::sync::mpsc::UnboundedSender<SpicePortMsg>,
   /// Whether the guest's VDagent is connected — false means paste must fall back
-  /// to typing key events. Updated live by the port-channel task.
+  /// to typing key events. Updated live by the main-channel task.
   pub agent_available: std::sync::Arc<std::sync::atomic::AtomicBool>,
   /// True while a keystroke has been sent but the guest painted nothing for
   /// seconds — the frontend shows it on the canvas, because "typing does

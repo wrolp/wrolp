@@ -8,7 +8,7 @@
 //! the same jump-host mechanism as VNC.
 
 use super::*;
-use crate::spice_client::{SpiceAgent, SpiceClient, SpiceTransport};
+use crate::spice_client::{SpiceClient, SpiceTransport};
 use crate::ssh_session::{SpiceControlMsg, SpicePortMsg, SpiceSession};
 use crate::vnc_rfb::{FullFrame, UpdateRect, VideoRing};
 use std::sync::atomic::Ordering;
@@ -259,18 +259,17 @@ pub async fn connect_spice(
   let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
   let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
   // Agent control channel: the frontend pushes host-clipboard grabs through it
-  // when the user pastes, and the port-channel task answers the guest's request.
-  let (port_control_tx, mut port_control_rx) =
-    tokio::sync::mpsc::unbounded_channel::<SpicePortMsg>();
+  // when the user pastes, and the main-channel task answers the guest's request.
+  let (port_control_tx, port_control_rx) = tokio::sync::mpsc::unbounded_channel::<SpicePortMsg>();
   // Second sender for the clipboard watcher: the session map owns the first one.
   let clipboard_tx = port_control_tx.clone();
 
   // The frontend draws the pointer itself (an overlay canvas), so it polls
   // this shared state instead of getting the pointer baked into frames.
   let cursor_handle = client.cursor_handle();
-  // Paste path decision: the port-channel task flips this to true once the
-  // guest agent opens the port. Until then `spice_paste_text` types key events.
-  let agent_available = Arc::new(AtomicBool::new(false));
+  // Paste path decision: the agent rides the main channel, so INIT already
+  // says whether the guest is attached. Until it is, `spice_paste_text` types.
+  let agent_available = Arc::new(AtomicBool::new(client.agent_connected()));
   // "A key was sent and nothing came back": set by the echo probe below, read
   // by `poll_spice_frame` so the canvas can say so instead of leaving the user
   // guessing between "input is dead" and "the picture is frozen".
@@ -331,103 +330,67 @@ pub async fn connect_spice(
   tauri::async_runtime::spawn(async move {
     let _via_keepalive = via_keepalive;
     let mut client = client;
-    // Nothing reads the main channel after INIT; an unread socket eventually
-    // blocks the server's main-channel thread, which stalls input as well.
-    client.spawn_main_drain();
+    // VDagent clipboard rides the main channel — QEMU exposes no vdagent PORT
+    // channel, and an unread main socket eventually stalls the whole session.
+    client.spawn_main_task(
+      port_control_rx,
+      agent_available.clone(),
+      sync_flag.clone(),
+      sync_in.clone(),
+    );
     // The guest's pointer lives on its own channel; the frontend draws it from
     // `poll_cursor` as an overlay.
     client.spawn_cursor_task();
     let (mut reader, mut writer) = client.into_parts();
     let mut full_frame = FullFrame::blank(width, height);
 
-    // VDagent clipboard task: owns the port channel, answers the guest's
-    // clipboard requests from the host text the frontend pushes in. Optional —
-    // a guest without the agent refuses the port channel and this is skipped.
-    if let Some(port_channel) = reader.take_port_channel() {
-      let connected = agent_available.clone();
-      let agent_master = sync_flag.clone();
-      let agent_sync_in = sync_in.clone();
-      tauri::async_runtime::spawn(async move {
-        let mut agent = SpiceAgent {
-          port: port_channel,
-          clipboard: String::new(),
-          connected,
-          sync_master: agent_master,
-          sync_in: agent_sync_in,
-        };
-        if let Err(e) = agent.handshake().await {
-          eprintln!("[spice] tab {tab_id_u32} port handshake failed: {e} (clipboard disabled)");
-          return;
+    // Keep the guest's clipboard in sync with the host continuously.
+    //
+    // Announcing the grab only when Ctrl+V is pressed races the guest's paste
+    // request: the guest can only paste what its agent was already told about,
+    // so the request often read the previous (empty) clipboard and nothing
+    // happened. Watching the sequence number is cheap — the text is read only
+    // when it actually changed — and puts the grab ahead of the keystroke.
+    let sync_flag_watcher = sync_flag.clone();
+    let sync_out_watcher = sync_out.clone();
+    tauri::async_runtime::spawn(async move {
+      let mut last = 0u32;
+      loop {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let seq = crate::commands::clipboard::sequence_number();
+        if seq == last {
+          continue;
         }
-        loop {
-          tokio::select! {
-            msg = port_control_rx.recv() => match msg {
-              Some(SpicePortMsg::Grab { text }) => {
-                if let Err(e) = agent.send_grab(&text).await {
-                  eprintln!("[spice] tab {tab_id_u32} clipboard grab failed: {e}");
-                }
-              }
-              None => break,
-            },
-            res = agent.read_and_handle() => {
-              if let Err(e) = res {
-                eprintln!("[spice] tab {tab_id_u32} port channel: {e}");
-                break;
-              }
-            }
-          }
+        last = seq;
+        // Keep tracking the sequence number while sync is off but announce
+        // nothing — flipping the switch back on must not send whatever was
+        // copied in the meantime. An explicit paste (`spice_paste_text`)
+        // goes through its own Grab and still works.
+        if !sync_flag_watcher.load(Ordering::Relaxed) || !sync_out_watcher.load(Ordering::Relaxed) {
+          continue;
         }
-      });
-      // Keep the guest's clipboard in sync with the host continuously.
-      //
-      // Announcing the grab only when Ctrl+V is pressed races the guest's paste
-      // request: the guest can only paste what its agent was already told about,
-      // so the request often read the previous (empty) clipboard and nothing
-      // happened. Watching the sequence number is cheap — the text is read only
-      // when it actually changed — and puts the grab ahead of the keystroke.
-      let sync_flag_watcher = sync_flag.clone();
-      let sync_out_watcher = sync_out.clone();
-      tauri::async_runtime::spawn(async move {
-        let mut last = 0u32;
-        loop {
-          tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-          let seq = crate::commands::clipboard::sequence_number();
-          if seq == last {
-            continue;
-          }
-          last = seq;
-          // Keep tracking the sequence number while sync is off but announce
-          // nothing — flipping the switch back on must not send whatever was
-          // copied in the meantime. An explicit paste (`spice_paste_text`)
-          // goes through its own Grab and still works.
-          if !sync_flag_watcher.load(Ordering::Relaxed) || !sync_out_watcher.load(Ordering::Relaxed)
-          {
-            continue;
-          }
-          // A clipboard the guest just wrote (guest → host) must not be echoed
-          // straight back: the two directions would bounce the same text.
-          if crate::commands::clipboard::is_suppressed(seq) {
-            continue;
-          }
-          // Clipboard reads are blocking Win32 calls with retries; keep them
-          // off the async workers.
-          let text =
-            match tokio::task::spawn_blocking(crate::commands::clipboard::read_text_blocking).await
-            {
-              Ok(Ok(text)) => text,
-              _ => continue,
-            };
-          if text.is_empty() {
-            continue;
-          }
-          // A dropped receiver means the agent task is gone (no port channel, or
-          // the session ended): stop watching instead of queueing forever.
-          if clipboard_tx.send(SpicePortMsg::Grab { text }).is_err() {
-            break;
-          }
+        // A clipboard the guest just wrote (guest → host) must not be echoed
+        // straight back: the two directions would bounce the same text.
+        if crate::commands::clipboard::is_suppressed(seq) {
+          continue;
         }
-      });
-    }
+        // Clipboard reads are blocking Win32 calls with retries; keep them
+        // off the async workers.
+        let text =
+          match tokio::task::spawn_blocking(crate::commands::clipboard::read_text_blocking).await {
+            Ok(Ok(text)) => text,
+            _ => continue,
+          };
+        if text.is_empty() {
+          continue;
+        }
+        // A dropped receiver means the session ended: stop watching instead of
+        // queueing forever.
+        if clipboard_tx.send(SpicePortMsg::Grab { text }).is_err() {
+          break;
+        }
+      }
+    });
     // Audio playback: the server streams raw PCM (our link message advertises
     // no audio codecs), so the sink opens for the announced format and is fed
     // the DATA payloads. The guest's volume/mute become a sample gain; STOP
