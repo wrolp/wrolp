@@ -59,7 +59,7 @@ async function openFile(page: Page, name: string, fileContent: Record<string, un
 
   const file = page.locator('.tree-row.file', { hasText: name })
   await expect(file).toBeVisible()
-  await file.click()
+  await file.dblclick()
   await expect(page.locator('.tab-item', { hasText: name })).toHaveCount(1)
 }
 

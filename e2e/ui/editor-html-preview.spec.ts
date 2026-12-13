@@ -63,7 +63,7 @@ async function openFile(page: Page, name: string, path: string, content: string)
   await page.goto('/')
   await page.locator('.connection-item').click()
   await selectRailMode(page, 'files')
-  await page.locator('.tree-row.file', { hasText: name }).click()
+  await page.locator('.tree-row.file', { hasText: name }).dblclick()
   await expect(page.locator('.tab-item', { hasText: name })).toHaveCount(1)
   await expect(page.locator('.monaco-editor')).toBeVisible()
 }
@@ -79,7 +79,7 @@ test.fixme('the preview switch follows the active file: HTML yes, plain text no'
   await expect(page.locator('.editor-btn.preview-toggle')).toHaveCount(1)
 
   // Switching tabs re-evaluates the language, so the button disappears.
-  await page.locator('.tree-row.file', { hasText: TXT_NAME }).click()
+  await page.locator('.tree-row.file', { hasText: TXT_NAME }).dblclick()
   await expect(page.locator('.tab-item', { hasText: TXT_NAME })).toHaveCount(1)
   await expect(page.locator('.editor-btn.preview-toggle')).toHaveCount(0)
 })

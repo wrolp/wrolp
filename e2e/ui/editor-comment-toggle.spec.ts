@@ -34,7 +34,7 @@ async function openEditor(page: Page, name: string, content: string) {
   await page.goto('/')
   await page.locator('.connection-item').click()
   await selectRailMode(page, 'files')
-  await page.locator('.tree-row.file', { hasText: name }).click()
+  await page.locator('.tree-row.file', { hasText: name }).dblclick()
   await expect(page.locator('.monaco-editor')).toBeVisible()
   // Put the caret on the first line: click the text itself. (Ctrl+Home is not
   // used — in the browser it scrolls the page and the editor loses the caret.)

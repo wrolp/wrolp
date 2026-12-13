@@ -43,7 +43,7 @@ async function openFile(page: Page, sudoWriteError?: string) {
   await page.goto('/')
   await page.locator('.connection-item').click()
   await selectRailMode(page, 'files')
-  await page.locator('.tree-row.file', { hasText: 'notes.txt' }).click()
+  await page.locator('.tree-row.file', { hasText: 'notes.txt' }).dblclick()
   await expect(page.locator('.monaco-editor')).toBeVisible()
 }
 

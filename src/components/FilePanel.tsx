@@ -1963,30 +1963,39 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   // Anchor for Shift+click range selection (last clicked / selected path).
   const lastClickedRef = useRef<string | null>(null)
   const handleNodeClick = (node: TreeNode, e: React.MouseEvent) => {
-    if (e.ctrlKey || e.metaKey || e.shiftKey) {
-      // Multi-select: Ctrl/Cmd toggles a node, Shift extends the selection.
-      setSelPaths((prev) => {
-        const next = new Set(prev)
-        if (e.shiftKey && prev.size > 0 && lastClickedRef.current) {
-          // Range-select all nodes between the last clicked node and this one.
-          const all: string[] = []
-          const collect = (ns: TreeNode[]) => {
-            for (const n of ns) {
-              all.push(n.path)
-              if (n.expanded && n.children) collect(n.children)
-            }
-          }
-          collect(tree)
-          const last = lastClickedRef.current
-          const i1 = all.indexOf(last)
-          const i2 = all.indexOf(node.path)
-          if (i1 >= 0 && i2 >= 0) {
-            const [a, b] = i1 < i2 ? [i1, i2] : [i2, i1]
-            const range = new Set(next)
-            for (let i = a; i <= b; i++) range.add(all[i])
-            return range
+    const modified = e.ctrlKey || e.metaKey || e.shiftKey
+    // A double-click also fires `click` twice. The second click must not toggle
+    // a folder shut again (or re-select a file) just before `dblclick` opens it.
+    // Modified clicks are never part of that gesture, so they always count —
+    // the OS may report a rapid second click as detail > 1 even when it lands
+    // on another row, which must not swallow Ctrl/Shift selection.
+    if (!modified && e.detail > 1) return
+    if (modified) {
+      if (e.shiftKey) {
+        // Extend from the last plain/Ctrl-clicked row (the anchor) to this one.
+        // The anchor stays put across repeated Shift+clicks, so a later one can
+        // shrink or flip the range instead of only ever growing it.
+        const all: string[] = []
+        const collect = (ns: TreeNode[]) => {
+          for (const n of ns) {
+            all.push(n.path)
+            if (n.expanded && n.children) collect(n.children)
           }
         }
+        collect(tree)
+        const anchor = lastClickedRef.current
+        const i1 = anchor ? all.indexOf(anchor) : -1
+        const i2 = all.indexOf(node.path)
+        if (i1 >= 0 && i2 >= 0) {
+          const [a, b] = i1 < i2 ? [i1, i2] : [i2, i1]
+          setSelPaths(new Set(all.slice(a, b + 1)))
+          return
+        }
+        // No usable anchor (nothing clicked yet, or the anchor sits in a folder
+        // that has since collapsed): select just this row, as Explorer does.
+      }
+      setSelPaths((prev) => {
+        const next = new Set(prev)
         if (next.has(node.path)) next.delete(node.path)
         else next.add(node.path)
         return next
@@ -1996,11 +2005,16 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
     }
     setSelPaths(new Set([node.path]))
     lastClickedRef.current = node.path
-    if (node.isDir) {
-      toggleDir(node)
-    } else {
-      onEditFile?.(target, node.path)
-    }
+    if (node.isDir) toggleDir(node)
+  }
+
+  // Single click only selects; a file opens in the editor on double-click so a
+  // stray click (e.g. while range-selecting) cannot launch an editor tab.
+  const handleNodeDoubleClick = (node: TreeNode, e: React.MouseEvent) => {
+    if (node.isDir || e.ctrlKey || e.metaKey || e.shiftKey) return
+    setSelPaths(new Set([node.path]))
+    lastClickedRef.current = node.path
+    onEditFile?.(target, node.path)
   }
 
   /* ---- recursive render ---- */
@@ -2011,6 +2025,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
           className={`tree-row ${selPaths.has(node.path) ? 'selected' : ''} ${node.isDir ? 'dir' : 'file'} ${dropTargetPath === node.path ? 'drop-target' : ''} ${copiedNode && copiedNode.path === node.path ? 'copied' : ''}`}
           style={{ paddingLeft: 8 + depth * 14 }}
           onClick={(e) => handleNodeClick(node, e)}
+          onDoubleClick={(e) => handleNodeDoubleClick(node, e)}
           onContextMenu={(e) => {
             e.preventDefault()
             e.stopPropagation()

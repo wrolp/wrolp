@@ -65,7 +65,7 @@ async function openConnection(page: Page) {
 async function openFile(page: Page, name: string) {
   const file = page.locator('.tree-row.file', { hasText: name })
   await expect(file).toBeVisible()
-  await file.click()
+  await file.dblclick()
   await expect(shownFile(page)).toContainText(name)
 }
 

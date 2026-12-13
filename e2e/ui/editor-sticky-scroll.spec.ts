@@ -85,7 +85,7 @@ async function openScopesFile(page: Page, seedSticky = false) {
   await expect(page.locator('.term-pane')).toHaveCount(1)
   const file = page.locator('.tree-row.file', { hasText: FILE_NAME })
   await expect(file).toBeVisible()
-  await file.click()
+  await file.dblclick()
   await expect(page.locator('.monaco-editor .view-line').first()).toBeVisible()
 }
 

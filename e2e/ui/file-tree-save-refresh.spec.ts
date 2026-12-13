@@ -85,7 +85,7 @@ async function openFileWithExpandedDir(page: Page) {
     'Selected: 0 file(s) · 1 folder(s)',
   )
 
-  await page.locator('.tree-row.file', { hasText: 'notes.txt' }).click()
+  await page.locator('.tree-row.file', { hasText: 'notes.txt' }).dblclick()
   await expect(page.locator('.tab-item', { hasText: 'notes.txt' })).toHaveCount(1)
   await expect(page.locator('.monaco-editor')).toBeVisible()
 }

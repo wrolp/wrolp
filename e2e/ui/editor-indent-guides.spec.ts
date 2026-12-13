@@ -43,7 +43,7 @@ async function openXml(page: Page, content: string) {
   await page.goto('/')
   await page.locator('.connection-item').click()
   await selectRailMode(page, 'files')
-  await page.locator('.tree-row.file', { hasText: 'a.xml' }).click()
+  await page.locator('.tree-row.file', { hasText: 'a.xml' }).dblclick()
   await expect(page.locator('.monaco-editor')).toBeVisible()
   await expect(page.locator('.tree-row.file', { hasText: 'a.xml' })).toBeVisible()
   // The first guides only appear once the model is tokenized/rendered.

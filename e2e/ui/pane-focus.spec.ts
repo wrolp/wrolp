@@ -118,7 +118,7 @@ async function openEditorFile(page: Page) {
   await expect(page.locator('.term-pane')).toHaveCount(1)
   const file = page.locator('.tree-row.file', { hasText: FILE_NAME })
   await expect(file).toBeVisible()
-  await file.click()
+  await file.dblclick()
   await expect(page.locator('.monaco-editor .view-line').first()).toBeVisible()
   await page.locator('.monaco-editor').click()
   expect(await focusInEditor(page)).toBe(true)

@@ -45,7 +45,7 @@ async function openFile(page: Page) {
   await expect(page.locator('.term-pane')).toHaveCount(1)
   const file = page.locator('.tree-row.file', { hasText: FILE_NAME })
   await expect(file).toBeVisible()
-  await file.click()
+  await file.dblclick()
   await expect(page.locator('.editor-toolbar')).toBeVisible()
 }
 

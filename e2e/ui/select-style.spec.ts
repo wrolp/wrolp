@@ -209,7 +209,7 @@ test('a tall language list opens below the toolbar instead of parking above', as
   await page.goto('/')
   await page.locator('.connection-item').click()
   await selectRailMode(page, 'files')
-  await page.locator('.tree-row.file', { hasText: name }).click()
+  await page.locator('.tree-row.file', { hasText: name }).dblclick()
   await expect(page.locator('.monaco-editor')).toBeVisible()
 
   // The editor toolbar sits near the top, so the language list has far more

@@ -88,7 +88,7 @@ test.beforeEach(async ({ page }) => {
   await page.locator('.connection-item').click()
   await selectRailMode(page, 'files')
   await expect(page.locator('.tree-row.file', { hasText: FILE_NAME })).toBeVisible()
-  await page.locator('.tree-row.file', { hasText: FILE_NAME }).click()
+  await page.locator('.tree-row.file', { hasText: FILE_NAME }).dblclick()
   await expect(page.locator('.monaco-editor .view-line').first()).toBeVisible()
 })
 

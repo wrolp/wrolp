@@ -47,7 +47,7 @@ async function openFileInEditor(page: Page) {
   // The file panel lists the mock file; a plain click opens it as its own tab.
   const file = page.locator('.tree-row.file', { hasText: 'notes.txt' })
   await expect(file).toBeVisible()
-  await file.click()
+  await file.dblclick()
   await expect(page.locator('.tab-item', { hasText: 'notes.txt' })).toHaveCount(1)
 }
 

@@ -50,7 +50,7 @@ test('the wrap toggle soft-wraps a long line (off by default)', async ({ page })
   await expect(page.locator('.term-pane')).toHaveCount(1)
   const file = page.locator('.tree-row.file', { hasText: FILE_NAME })
   await expect(file).toBeVisible()
-  await file.click()
+  await file.dblclick()
   await expect(page.locator('.monaco-editor .view-line').first()).toBeVisible()
 
   const toggle = page.locator('.editor-btn.wrap-toggle')

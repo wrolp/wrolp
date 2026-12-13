@@ -49,7 +49,7 @@ async function openIni(page: Page) {
   await page.goto('/')
   await page.locator('.connection-item').click()
   await selectRailMode(page, 'files')
-  await page.locator('.tree-row.file', { hasText: name }).click()
+  await page.locator('.tree-row.file', { hasText: name }).dblclick()
   await expect(page.locator('.monaco-editor')).toBeVisible()
 }
 

@@ -53,7 +53,7 @@ async function openFile(page: Page) {
   await page.goto('/')
   await page.locator('.connection-item').click()
   await selectRailMode(page, 'files')
-  await page.locator('.tree-row.file', { hasText: 'notes.txt' }).click()
+  await page.locator('.tree-row.file', { hasText: 'notes.txt' }).dblclick()
   await expect(page.locator('.monaco-editor')).toBeVisible()
 }
 
@@ -108,7 +108,7 @@ test('a container file names the container, not the host connection', async ({ p
   await selectRailMode(page, 'containers')
   await page.locator('.docker-item', { hasText: DOCKER_LOCAL.name }).locator('.docker-name').click()
   await selectRailMode(page, 'files')
-  await page.locator('.tree-row.file', { hasText: 'notes.txt' }).click()
+  await page.locator('.tree-row.file', { hasText: 'notes.txt' }).dblclick()
   await expect(page.locator('.monaco-editor')).toBeVisible()
   const origin = page.locator('.editor-origin')
   await expect(origin).toBeVisible()
