@@ -2601,6 +2601,24 @@ export default function App() {
     }
   }, [loadHostIndex])
 
+  // The remote shells' own history, read over SSH on every connect. In memory
+  // only — shell history can hold secrets, so it never goes to SQLite, and the
+  // backend simply re-reads it next session. Keyed by fingerprint like the index.
+  const [hostHistoryByDevice, setHostHistoryByDevice] = useState<Record<string, string[]>>({})
+
+  useEffect(() => {
+    const unlisten = listen<{ fingerprint: string; commands: string[] }>(
+      'host-history-updated',
+      (event) => {
+        const { fingerprint, commands } = event.payload
+        setHostHistoryByDevice((prev) => ({ ...prev, [fingerprint]: commands }))
+      },
+    )
+    return () => {
+      unlisten.then((fn) => fn())
+    }
+  }, [])
+
   // One pool per (tab, connection, device) triple, rebuilt only when the histories,
   // the library or the device index change. Returning the same array from render to
   // render matters more than it looks: a terminal reads it through a ref per
@@ -2623,6 +2641,7 @@ export default function App() {
           snippets: cmdLibrary.snippets,
           sets: cmdLibrary.sets,
           tabHistory: cmdHistoryByTab[tabId] ?? [],
+          deviceHistory: fingerprint ? (hostHistoryByDevice[fingerprint] ?? []) : [],
           globalHistory: globalCmdHistory,
           connectionId,
           hostIndex: fingerprint ? (hostIndexByDevice[fingerprint] ?? []) : [],
@@ -2634,7 +2653,7 @@ export default function App() {
     // A fresh index for one device invalidates only the pools that name it, but the
     // cache is cheap to rebuild and keyed per tab, so dropping it wholesale on any
     // change is simpler than tracking which entries held which device.
-  }, [cmdHistoryByTab, cmdLibrary, globalCmdHistory, hostIndexByDevice])
+  }, [cmdHistoryByTab, cmdLibrary, globalCmdHistory, hostIndexByDevice, hostHistoryByDevice])
 
   // ---------------------------------------------------------------------------
   // Terminal split layout (Phase 2). The tree is ephemeral (tabIds are

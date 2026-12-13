@@ -816,8 +816,20 @@ pub async fn connect(
         .and_then(|g| g.as_ref().map(|s| s.fingerprint.clone()));
       if let Some(fp) = index_fingerprint {
         let app_for_index = app_handle.clone();
+        let fp_for_history = fp.clone();
         tauri::async_runtime::spawn(async move {
           crate::host_commands::maybe_collect(&app_for_index, tid, &fp, "ssh", None).await;
+        });
+        // The device's own shell history, read on every connect: it is what lets
+        // a fresh session suggest the commands this machine is actually used for.
+        // Delivered as an event only — in memory, never SQLite.
+        let app_for_history = app_handle.clone();
+        tauri::async_runtime::spawn(async move {
+          if let Err(e) =
+            crate::host_history::collect_for_tab(&app_for_history, tid, &fp_for_history).await
+          {
+            eprintln!("[host_history] auto-read failed for tab={tid}: {e}");
+          }
         });
       }
 

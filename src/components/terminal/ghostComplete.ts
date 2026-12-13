@@ -72,6 +72,13 @@ export interface GhostPoolInput {
   sets: readonly CommandSetDto[]
   /** This terminal's history, newest first. */
   tabHistory: readonly string[]
+  /**
+   * The remote shell's own history, read over SSH on connect and keyed by the
+   * device's fingerprint. Still `history` — it is what the user actually ran —
+   * but it sits between this tab's history and the cross-tab one: a command
+   * typed on *this* box is a better guess than one that happened elsewhere.
+   */
+  deviceHistory?: readonly string[]
   /** The persisted cross-tab history, newest first. */
   globalHistory: readonly CommandHistoryEntry[]
   /** Scope for the two libraries: a `null` entry is general and always applies. */
@@ -112,6 +119,9 @@ export function buildGhostPool(input: GhostPoolInput): GhostCandidate[] {
     for (const command of set.commands) push(command, 'set', set.name)
   }
   for (const command of input.tabHistory) push(command, 'history', '')
+  // The device's own shell history (read on connect), so a fresh session starts
+  // from what this machine is actually used for rather than from nothing.
+  for (const command of input.deviceHistory ?? []) push(command, 'history', '')
   for (const entry of input.globalHistory) push(entry.command, 'history', '')
   // Last, so a name that is also in the history keeps its history rank and badge;
   // the index is only ever supposed to reach things the other pools do not know.

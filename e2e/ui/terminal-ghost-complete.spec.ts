@@ -947,6 +947,44 @@ test('a command installed on the device is offered even though it was never run'
   expect(await sentInput(page)).not.toContain('\r')
 })
 
+test('a command from the device’s own shell history is offered', async ({ page }) => {
+  // The backend reads the remote shell's history on connect and ships it over
+  // `host-history-updated`: a fresh session then suggests what the machine is
+  // actually used for, which no local pool could know.
+  await openTerminal(page)
+  const tabId = Number((await invokedCalls(page)).find((c) => c.cmd === 'connect')!.args.tabId)
+  const fingerprint = 'SHA256:devhistorydevhistorydevhistorydevhis'
+  await emitTauriEvent(page, 'host-identified', {
+    tabId,
+    fingerprint,
+    kind: 'ssh',
+    host: 'demo.local',
+    port: 22,
+    username: 'root',
+    isNew: false,
+    changed: false,
+    previousFingerprint: null,
+  })
+  // The identity handler attaches the fingerprint to the tab; the pool is keyed
+  // on it, so give that state a beat before the history event lands on top.
+  await expect
+    .poll(async () => {
+      const cmds = (await invokedCalls(page)).map((c) => c.cmd)
+      return cmds.filter((c) => c === 'list_host_commands').length
+    })
+    .toBeGreaterThanOrEqual(1)
+  await emitTauriEvent(page, 'host-history-updated', {
+    fingerprint,
+    commands: ['kubectl get pods -n kube-system', 'journalctl -u nginx --since today'],
+  })
+
+  await page.keyboard.type('kubectl g', { delay: 60 })
+  await expect(ghost(page)).toHaveText('et pods -n kube-system')
+  // And the list names its source, the same as every other pool.
+  await page.keyboard.press('Alt+/')
+  await expect(rows(page).first()).toHaveText('kubectl get pods -n kube-systemhistory')
+})
+
 /** Write to the row the way the shell would, with no keystroke involved. */
 const pushShellOutput = (page: Page, text: string) =>
   page.evaluate(

@@ -81,6 +81,24 @@ test('the pool merges the histories and the library, newest and curated first', 
   expect(pool[3]).toEqual({ command: 'git commit -m x', source: 'history', label: '' })
 })
 
+test('the device’s own history ranks between this tab’s and the global one', () => {
+  // All three pools are `history`, so the tie-break is pool order: what was run
+  // on this machine beats what was run somewhere else, and this tab's own lines
+  // beat both.
+  const pool = buildGhostPool({
+    snippets: [],
+    sets: [],
+    tabHistory: ['git push --follow-tags'],
+    deviceHistory: ['git push origin main'],
+    globalHistory: [history('git push --force-with-lease')],
+  })
+  expect(matchGhost(pool, 'git pu').map((c) => c.command)).toEqual([
+    'git push --follow-tags',
+    'git push origin main',
+    'git push --force-with-lease',
+  ])
+})
+
 test('a connection-scoped command is not offered on another connection', () => {
   const library = {
     snippets: [

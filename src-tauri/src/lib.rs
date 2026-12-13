@@ -26,6 +26,7 @@ mod git_host;
 mod helm;
 mod host_analysis;
 mod host_commands;
+mod host_history;
 mod host_identity;
 mod k8s_forward;
 mod k8s_fs;
