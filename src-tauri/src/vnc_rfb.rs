@@ -128,6 +128,12 @@ pub const DEFAULT_PORT: u16 = 5900;
 /// boundary.
 pub const MAX_CUT_TEXT_BYTES: u32 = 4 * 1024 * 1024;
 
+/// Prefix for handshake failures that retrying cannot fix: the server rejected
+/// our credentials, or refused the auth offer outright. The frontend strips it
+/// for display and suppresses automatic reconnects for these — retrying bad
+/// credentials only burns attempts (and gets the client blacklisted).
+pub const AUTH_FAILURE_MARK: &str = "auth-failed: ";
+
 /// A cursor shape from the Cursor pseudo-encoding.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CursorShape {
@@ -193,6 +199,11 @@ fn decode_cut_text(bytes: &[u8]) -> String {
     Ok(text) => text.to_string(),
     Err(_) => bytes.iter().map(|&b| b as char).collect(),
   }
+}
+
+/// Tag an error as an authentication failure — see [`AUTH_FAILURE_MARK`].
+fn auth_failed(message: impl Into<String>) -> String {
+  format!("{AUTH_FAILURE_MARK}{}", message.into())
 }
 
 // ---------------------------------------------------------------------------
@@ -1223,7 +1234,17 @@ impl RfbClient {
     )
     .await?;
 
-    let chosen = pick_auth(&st_list, auth)?;
+    // A zero-length list is the server refusing the connection (RFB 3.8): the
+    // usual cause is this client's address being blacklisted after repeated
+    // authentication failures, and every further attempt extends it.
+    if st_count[0] == 0 {
+      return Err(auth_failed(
+        "VNC server refused the connection before authentication \
+         (it may be blacklisting this client after repeated auth failures)",
+      ));
+    }
+
+    let chosen = pick_auth(&st_list, auth).map_err(auth_failed)?;
     // The Apple SRP/RSA1 branches glue the selector byte to their first
     // message: screensharingd parses whatever arrived with the selector, and a
     // standalone byte is read back as the type byte again on some versions.
@@ -1263,7 +1284,9 @@ impl RfbClient {
     let code = u32::from_be_bytes(result);
     if code != 0 {
       // If the server sent 0, the next read would be ServerInit — no message body.
-      return Err(format!("VNC auth rejected by server (code 0x{code:08x})"));
+      return Err(auth_failed(format!(
+        "VNC auth rejected by server (code 0x{code:08x})"
+      )));
     }
 
     // 5. ClientInit. `shared=1` means other clients may also connect; a server
@@ -1351,10 +1374,10 @@ impl RfbClient {
     if ver[0] != VENCRYPT_MAJOR || ver[1] < VENCRYPT_MINOR {
       // 0.0 tells the server we cannot agree, then bail out.
       let _ = self.stream.write_all(&[0, 0]).await;
-      return Err(format!(
+      return Err(auth_failed(format!(
         "Unsupported VeNCrypt version from server: {}.{} (need 0.2)",
         ver[0], ver[1]
-      ));
+      )));
     }
     self
       .stream
@@ -1371,7 +1394,7 @@ impl RfbClient {
     )
     .await?;
     if result[0] != 0 {
-      return Err("VeNCrypt server rejected version 0.2".to_string());
+      return Err(auth_failed("VeNCrypt server rejected version 0.2"));
     }
 
     let mut count = [0u8];
@@ -1384,7 +1407,7 @@ impl RfbClient {
     .await?;
     let n = count[0] as usize;
     if n == 0 {
-      return Err("VeNCrypt server offered no sub-types".to_string());
+      return Err(auth_failed("VeNCrypt server offered no sub-types"));
     }
     let mut raw = vec![0u8; n * 4];
     read_exact_with_timeout(
@@ -1411,10 +1434,10 @@ impl RfbClient {
     .find(|t| offered.contains(t))
     .ok_or_else(|| {
       let list: Vec<String> = offered.iter().map(|t| t.to_string()).collect();
-      format!(
+      auth_failed(format!(
         "VeNCrypt server offered no supported sub-type (got [{}]; supported: X509Vnc=261, X509None=260, VncAuth=2)",
         list.join(", ")
-      )
+      ))
     })?;
     self
       .stream
@@ -1456,7 +1479,7 @@ impl RfbClient {
     )
     .await?;
     if ready[0] == 0 {
-      return Err("VeNCrypt server failed to initialise TLS".to_string());
+      return Err(auth_failed("VeNCrypt server failed to initialise TLS"));
     }
 
     let raw = std::mem::replace(&mut self.stream, Box::new(NullIo));
@@ -1630,7 +1653,7 @@ impl RfbClient {
       &client_e,
     );
     if server_hash != expected {
-      return Err("RA2 server key verification failed".to_string());
+      return Err(auth_failed("RA2 server key verification failed"));
     }
 
     let mut subtype = [0u8; 1];
@@ -1651,7 +1674,11 @@ impl RfbClient {
         creds.extend_from_slice(user.as_bytes());
       }
       2 => creds.push(0), // RA2Pass: empty username field
-      other => return Err(format!("Unknown RA2 credential subtype {other}")),
+      other => {
+        return Err(auth_failed(format!(
+          "Unknown RA2 credential subtype {other}"
+        )))
+      }
     }
     if pass.len() > 255 {
       return Err("RA2 password is too long".to_string());
@@ -1824,15 +1851,17 @@ impl RfbClient {
     // password/account was rejected.
     let outer = read_u32_framed(&mut self.stream, "macOS SRP verdict").await?;
     if outer.len() < 8 {
-      return Err("macOS SRP login refused (check the account name and password)".to_string());
+      return Err(auth_failed(
+        "macOS SRP login refused (check the account name and password)",
+      ));
     }
     let inner = unframe_sasl(&outer, "macOS SRP verdict")?;
     let mut r = SliceReader::new(inner);
     let m2 = r.u8_prefixed()?;
     if m2 != computed.m2 {
-      return Err(
-        "macOS SRP server proof mismatch — the server does not know this account".to_string(),
-      );
+      return Err(auth_failed(
+        "macOS SRP server proof mismatch — the server does not know this account",
+      ));
     }
     Ok(())
   }
@@ -1897,7 +1926,9 @@ impl RfbClient {
     // Server SRP challenge inside the RSA1 outer framing.
     let outer = read_u32_framed(&mut self.stream, "macOS RSA SRP challenge").await?;
     if outer.len() < 9 {
-      return Err("macOS RSA login refused (check the account name and password)".to_string());
+      return Err(auth_failed(
+        "macOS RSA login refused (check the account name and password)",
+      ));
     }
     let payload = unwrap_mac_rsa_outer(&outer)?;
     let challenge = parse_mac_srp_challenge(payload)?;
@@ -1927,15 +1958,17 @@ impl RfbClient {
     // Final proof: { os(M2) os(server_random) utf8("") u32(0) }.
     let outer = read_u32_framed(&mut self.stream, "macOS RSA verdict").await?;
     if outer.len() < 9 {
-      return Err("macOS RSA login refused (check the account name and password)".to_string());
+      return Err(auth_failed(
+        "macOS RSA login refused (check the account name and password)",
+      ));
     }
     let payload = unwrap_mac_rsa_outer(&outer)?;
     let mut r = SliceReader::new(payload);
     let m2 = r.u8_prefixed()?;
     if m2 != computed.m2 {
-      return Err(
-        "macOS RSA server proof mismatch — the server does not know this account".to_string(),
-      );
+      return Err(auth_failed(
+        "macOS RSA server proof mismatch — the server does not know this account",
+      ));
     }
     Ok(())
   }
@@ -1954,7 +1987,7 @@ impl RfbClient {
     )
     .await?;
 
-    let pass = password.ok_or_else(|| "VNC password is required for VNC Auth".to_string())?;
+    let pass = password.ok_or_else(|| auth_failed("VNC password is required for VNC Auth"))?;
     let response = des_vnc_response(pass, &challenge);
     self
       .stream

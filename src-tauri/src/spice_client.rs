@@ -30,6 +30,12 @@ use tokio::sync::Notify;
 use crate::ssh_session::{SpicePortMsg, SshHandler};
 use crate::vnc_rfb::{FullFrame, RfbStream, ScreenRect, UpdateRect};
 
+/// Tag an error as an authentication failure, reusing the VNC client's marker:
+/// the frontend stops auto-reconnecting when it sees the prefix.
+fn auth_failed(message: impl Into<String>) -> String {
+  format!("{}{}", crate::vnc_rfb::AUTH_FAILURE_MARK, message.into())
+}
+
 // ---------------------------------------------------------------------------
 // Protocol constants
 // ---------------------------------------------------------------------------
@@ -522,9 +528,9 @@ impl Channel {
       .map_err(|_| format!("SPICE channel {channel_type}: auth result timed out"))??;
     let result = u32::from_le_bytes(link_result);
     if result != 0 {
-      return Err(format!(
+      return Err(auth_failed(format!(
         "SPICE channel {channel_type}: authentication failed (link result {result}); check the ticket password"
-      ));
+      )));
     }
     eprintln!("[spice] channel type {channel_type} link ok");
     Ok(Self {

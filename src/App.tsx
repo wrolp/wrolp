@@ -375,6 +375,17 @@ const SPLIT_GAP = 4
 // grown backoff must survive.
 const AUTO_RETRY_STABLE_MS = 10_000
 
+// The backend prefixes handshake errors that a retry cannot fix — bad or
+// missing credentials, or a server refusing the auth offer outright. Such an
+// attempt fails identically next time, and servers that blacklist after
+// repeated failures only get worse, so these never auto-retry.
+const AUTH_FAILURE_MARK = 'auth-failed: '
+const isAuthFailure = (message: string | undefined): message is string =>
+  message !== undefined && message.startsWith(AUTH_FAILURE_MARK)
+/** Drop the marker: it is plumbing, not something to show the user. */
+const stripAuthMark = (message: string | undefined): string | undefined =>
+  isAuthFailure(message) ? message.slice(AUTH_FAILURE_MARK.length) : message
+
 /** Human-readable byte size (KB / MB / GB) for the Settings → Database row. */
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
@@ -4286,6 +4297,10 @@ export default function App() {
       'connection-closed',
       (event) => {
         const tid = event.payload.tabId
+        // VNC/SPICE also send `message` — the actual poll/decode error — which
+        // beats the bare `vnc-error`/`spice-error` reason.
+        const reason = event.payload.message ?? event.payload.reason
+        const authFailed = isAuthFailure(reason)
         setTabs((prev) =>
           prev.map((t) =>
             t.tabId === tid &&
@@ -4296,9 +4311,7 @@ export default function App() {
                   // Keep the backend's readable reason (if any) instead of a generic
                   // string: the terminal line it also writes can be dropped together
                   // with the cleared output buffer, so this is the surviving copy.
-                  // VNC/SPICE also send `message` — the actual poll/decode error —
-                  // which beats the bare `vnc-error`/`spice-error` reason.
-                  errorMessage: event.payload.message ?? event.payload.reason,
+                  errorMessage: stripAuthMark(reason),
                 }
               : t,
           ),
@@ -4307,6 +4320,12 @@ export default function App() {
         // keepalive/retry path.
         const tab = tabsRef.current.find((t) => t.tabId === tid)
         if (tab && (tab.tabType === 'vnc' || tab.tabType === 'spice')) {
+          // A rejected credential will be rejected again; stop the loop and
+          // leave the error page (with Retry) to the user.
+          if (authFailed) {
+            resetAutoRetry(tid)
+            return
+          }
           // Only a session that stayed up counts as recovered: clearing the
           // counter here is what makes the next retry start back at 1 s. A
           // session that dies right after connecting is flapping, and its grown
@@ -7463,8 +7482,13 @@ export default function App() {
                 config={tabConn ?? null}
                 reconnectTrigger={reconnectKeys[tab.tabId] || 0}
                 onStatusChange={(status, errorMessage) => {
+                  const authFailed = status === 'error' && isAuthFailure(errorMessage)
                   setTabs((prev) =>
-                    prev.map((t) => (t.tabId === tab.tabId ? { ...t, status, errorMessage } : t)),
+                    prev.map((t) =>
+                      t.tabId === tab.tabId
+                        ? { ...t, status, errorMessage: stripAuthMark(errorMessage) }
+                        : t,
+                    ),
                   )
                   // Failed canvas opens retry on their own. A resolved handshake
                   // starts the stability clock instead of clearing the backoff —
@@ -7472,6 +7496,11 @@ export default function App() {
                   if (status === 'connected') {
                     canvasConnectedAtRef.current[tab.tabId] = Date.now()
                     clearAutoRetryDisplay(tab.tabId)
+                  } else if (authFailed) {
+                    // Credentials are the one failure a retry cannot fix — and
+                    // on servers that blacklist, replaying them is harmful.
+                    // Keep whatever attempt count is displayed off; Retry stays.
+                    resetAutoRetry(tab.tabId)
                   } else {
                     scheduleAutoRetry(tab.tabId)
                   }

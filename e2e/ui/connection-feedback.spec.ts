@@ -442,6 +442,39 @@ test('a canvas tab that cannot connect retries without unmounting its placeholde
   await expect(page.locator('.terminal-placeholder')).toBeVisible()
 })
 
+for (const remote of [
+  { label: 'VNC', command: 'connect_vnc', connection: VNC_CONN },
+  { label: 'SPICE', command: 'connect_spice', connection: SPICE_CONN },
+]) {
+  test(`${remote.label} authentication failures stop the automatic retry`, async ({ page }) => {
+    const reason = `auth-failed: ${remote.label} auth rejected by server (wrong password)`
+    await installTauriMock(page, {
+      connections: [remote.connection],
+      // Fails every attempt: a retry would keep failing identically.
+      failCommands: { [remote.command]: reason },
+    })
+    await page.goto('/')
+    await page.locator('.connection-item').click()
+
+    const placeholder = page.locator('.terminal-placeholder')
+    await expect(placeholder).toBeVisible()
+    // The marker is plumbing: the user sees the reason without the prefix.
+    await expect(placeholder).toContainText(`${remote.label} auth rejected by server`)
+    await expect(placeholder).not.toContainText('auth-failed:')
+
+    // Past two backoff steps (1 s, 2 s). The old unconditional schedule would
+    // already be on attempt 3 here — and on a server that blacklists, each of
+    // those attempts makes the next one worse.
+    await page.waitForTimeout(2600)
+    expect(await countInvoked(page, remote.command)).toBe(1)
+    await expect(page.getByText('Auto-reconnecting', { exact: false })).toHaveCount(0)
+
+    // Manual retry stays available: only the automatic loop is suppressed.
+    await placeholder.locator('.terminal-placeholder-reconnect').click()
+    await expect.poll(() => countInvoked(page, remote.command)).toBe(2)
+  })
+}
+
 test('a flapping canvas session backs off instead of retrying every second', async ({ page }) => {
   await installTauriMock(page, { connections: [VNC_CONN] })
   await page.goto('/')
