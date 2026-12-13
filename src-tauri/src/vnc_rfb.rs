@@ -2291,7 +2291,9 @@ impl RfbReader {
       ENC_HEXTILE => self.decode_hextile(x, y, w, h, full_frame).await,
       ENC_CURSOR => {
         // Cursor pseudo-rect: hotspot in (x, y), pixels in the current pixel
-        // format. A 0×0 rect means "hide the cursor" and carries no pixels.
+        // format, then a 1-bit-per-pixel visibility mask (MSB first, rows
+        // padded to whole bytes). A 0×0 rect means "hide the cursor" and
+        // carries no payload.
         if w == 0 || h == 0 {
           self.pending_cursor = Some(CursorShape::default());
           return Ok(());
@@ -2302,9 +2304,22 @@ impl RfbReader {
         read_exact(&mut self.stream, &mut buf)
           .await
           .map_err(|e| format!("VNC read Cursor pixels failed: {e}"))?;
+        // The mask must be consumed even though only the alpha matters here:
+        // leaving it unread desyncs the stream on every cursor-shape change,
+        // which is what made the session drop the moment the mouse moved.
+        let mask_row = w.div_ceil(8) as usize;
+        let mut mask = vec![0u8; mask_row * h as usize];
+        read_exact(&mut self.stream, &mut mask)
+          .await
+          .map_err(|e| format!("VNC read Cursor mask failed: {e}"))?;
+        let row_px = w as usize;
         let mut rgba = Vec::with_capacity(px * 4);
-        for p in buf.chunks_exact(bpp) {
-          rgba.extend_from_slice(&self.pixel_rgba(p));
+        for (i, p) in buf.chunks_exact(bpp).enumerate() {
+          let mut c = self.pixel_rgba(p);
+          let col = i % row_px;
+          let bit = (mask[(i / row_px) * mask_row + col / 8] >> (7 - col % 8)) & 1;
+          c[3] = if bit == 1 { 0xff } else { 0 };
+          rgba.extend_from_slice(&c);
         }
         self.pending_cursor = Some(CursorShape {
           hot_x: x as u16,
@@ -2576,7 +2591,11 @@ impl RfbReader {
       1 => {
         // Palette: colour count minus one, the TPIXEL palette, then indexes —
         // 1 bit per pixel for two colours, 8 bits otherwise, MSB first, each
-        // row padded to a byte boundary. Indexes always use zlib stream 1.
+        // row padded to a byte boundary. Indexes ride the zlib stream named by
+        // the control byte like any other basic rect: TigerVNC keeps them
+        // continuous per stream (2-colour on stream 1, indexed on stream 2);
+        // decoders that hardcode stream 1 desync the moment an indexed rect
+        // arrives.
         let mut count = [0u8; 1];
         read_exact(&mut self.stream, &mut count)
           .await
@@ -2589,7 +2608,7 @@ impl RfbReader {
         let bits = if ncolors == 2 { 1 } else { 8 };
         let row_bytes = (w as usize * bits).div_ceil(8);
         let indexes = self
-          .read_tight_payload(1, row_bytes * h as usize, zlib)
+          .read_tight_payload(stream_id, row_bytes * h as usize, zlib)
           .await?;
         let mut rgba = Vec::with_capacity(rect_px * 4);
         for row in 0..h as usize {
@@ -4339,18 +4358,137 @@ mod encoding_tests {
     assert_eq!(px(&frame, 3, 1), [255, 0, 0, 255]);
   }
 
-  /// Cursor pseudo-rect: decoded into the event, never drawn into the frame.
+  /// TigerVNC routes palette indexes through the stream named by the control
+  /// byte — 1 for two-colour rects, 2 for indexed ones — and keeps each stream
+  /// continuous for the whole session. This mixes an indexed rect, a large
+  /// two-colour rect and another indexed rect exactly like a real desktop
+  /// update; hardcoding stream 1 for palette indexes poisons that inflater and
+  /// the two-colour payload then fails to inflate (or worse, desyncs).
+  #[tokio::test]
+  async fn tight_palette_uses_the_control_byte_stream() {
+    use flate2::{Compress, Compression, FlushCompress};
+
+    fn deflate_chunk(enc: &mut Compress, data: &[u8]) -> Vec<u8> {
+      let mut out = Vec::new();
+      let mut in_pos = 0usize;
+      let mut buf = [0u8; 4096];
+      loop {
+        let before_in = enc.total_in() as usize;
+        let before_out = enc.total_out() as usize;
+        enc
+          .compress(&data[in_pos..], &mut buf, FlushCompress::Sync)
+          .unwrap();
+        let consumed = enc.total_in() as usize - before_in;
+        let produced = enc.total_out() as usize - before_out;
+        in_pos += consumed;
+        out.extend_from_slice(&buf[..produced]);
+        if produced < buf.len() {
+          break;
+        }
+      }
+      out
+    }
+
+    fn tight_len(mut n: usize) -> Vec<u8> {
+      let mut out = vec![];
+      loop {
+        let mut b = (n & 0x7f) as u8;
+        n >>= 7;
+        if n > 0 {
+          b |= 0x80;
+        }
+        out.push(b);
+        if n == 0 {
+          return out;
+        }
+      }
+    }
+
+    let (client, mut server) = tokio::io::duplex(65536);
+    let mut reader = make_reader(Box::new(client), 20, 8);
+
+    // Indexed palette rect: ctrl 0x60 = stream 2 + explicit filter, filter 1.
+    let indexed_palette = |count: u8, pal: &[[u8; 3]]| {
+      let mut p = vec![0x60, 1, count];
+      for c in pal {
+        p.extend_from_slice(c);
+      }
+      p
+    };
+    let idx_pal = [[255u8, 0, 0], [0, 255, 0], [0, 0, 255]];
+    let idx1: Vec<u8> = vec![0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0];
+    let idx2: Vec<u8> = vec![2, 2, 1, 1, 0, 0, 2, 2, 1, 1, 0, 0, 2, 1, 0, 2];
+
+    // Two-colour rect on stream 1: ctrl 0x50, filter 1, two TPIXEL colours,
+    // then 16x8 1-bit indexes (2 bytes per row, 16 bytes total — zlib path).
+    let mono_pal = [[10u8, 20, 30], [200, 100, 50]];
+    let mono_rows: Vec<u8> = std::iter::repeat_n([0x80u8, 0x00], 8).flatten().collect();
+
+    let mut stream2 = Compress::new(Compression::default(), true);
+    let mut stream1 = Compress::new(Compression::default(), true);
+    let chunk_idx1 = deflate_chunk(&mut stream2, &idx1);
+    let chunk_mono = deflate_chunk(&mut stream1, &mono_rows);
+    let chunk_idx2 = deflate_chunk(&mut stream2, &idx2);
+
+    let mut r1 = indexed_palette(2, &idx_pal);
+    r1.extend_from_slice(&tight_len(chunk_idx1.len()));
+    r1.extend_from_slice(&chunk_idx1);
+
+    let mut rm = vec![0x50, 1, 1];
+    for c in &mono_pal {
+      rm.extend_from_slice(c);
+    }
+    rm.extend_from_slice(&tight_len(chunk_mono.len()));
+    rm.extend_from_slice(&chunk_mono);
+
+    let mut r3 = indexed_palette(2, &idx_pal);
+    r3.extend_from_slice(&tight_len(chunk_idx2.len()));
+    r3.extend_from_slice(&chunk_idx2);
+
+    feed(
+      &mut server,
+      &update_packet(&[
+        (0, 0, 4, 4, ENC_TIGHT, r1),
+        (4, 0, 16, 8, ENC_TIGHT, rm),
+        (0, 4, 4, 4, ENC_TIGHT, r3),
+      ]),
+    )
+    .await;
+
+    let mut frame = FullFrame::blank(20, 8);
+    let event = reader.poll(&mut frame).await.unwrap();
+    assert!(event.frame);
+    assert_eq!(px(&frame, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&frame, 1, 0), [0, 255, 0, 255]);
+    assert_eq!(px(&frame, 0, 4), [0, 0, 255, 255]);
+    // Mono rect: first pixel's bit is set (0x80) so it takes palette[1].
+    assert_eq!(px(&frame, 4, 0), [200, 100, 50, 255]);
+    assert_eq!(px(&frame, 5, 0), [10, 20, 30, 255]);
+    assert_eq!(px(&frame, 0, 7), [0, 0, 255, 255]); // idx2 row 3 col 0
+  }
+
+  /// Cursor pseudo-rect: decoded into the event, never drawn into the frame,
+  /// and its trailing visibility mask is consumed so following rects in the
+  /// same update stay aligned.
   #[tokio::test]
   async fn cursor_pseudo_rect_is_surfaced_not_drawn() {
     let (client, mut server) = tokio::io::duplex(1024);
     let mut reader = make_reader(Box::new(client), 8, 8);
 
-    // 2×2 cursor, hotspot (1, 1), all magenta in BGRA.
+    // 2×2 cursor, hotspot (1, 1), all magenta BGRA plus a 2-row mask:
+    // (0,0) and (1,1) visible, (1,0) and (0,1) transparent.
     let mut payload = Vec::new();
     payload.extend(std::iter::repeat_n([255u8, 0, 255, 0], 4).flatten());
+    payload.extend_from_slice(&[0b1000_0000, 0b0100_0000]);
+    // A raw rect behind the cursor rect: if the mask were left unread this
+    // header would be parsed from mask bytes and the poll would fail.
+    let raw = vec![9u8, 9, 9, 255];
     feed(
       &mut server,
-      &update_packet(&[(1, 1, 2, 2, ENC_CURSOR, payload)]),
+      &update_packet(&[
+        (1, 1, 2, 2, ENC_CURSOR, payload),
+        (5, 5, 1, 1, ENC_RAW, raw),
+      ]),
     )
     .await;
 
@@ -4361,7 +4499,12 @@ mod encoding_tests {
     assert_eq!((cursor.hot_x, cursor.hot_y), (1, 1));
     assert_eq!((cursor.width, cursor.height), (2, 2));
     assert_eq!(&cursor.rgba[0..4], &[255, 0, 255, 255]);
+    assert_eq!(cursor.rgba[3], 255); // mask bit set → visible
+    assert_eq!(cursor.rgba[7], 0); // (1,0) transparent
+    assert_eq!(cursor.rgba[11], 0); // (0,1) transparent
+    assert_eq!(cursor.rgba[15], 255); // (1,1) visible
     assert_eq!(px(&frame, 1, 1), [0, 0, 0, 255]); // untouched blank frame
+    assert_eq!(px(&frame, 5, 5), [9, 9, 9, 255]); // aligned after the mask
   }
 
   /// Xinerama pseudo-rect: u32 count followed by 8-byte screen records.
