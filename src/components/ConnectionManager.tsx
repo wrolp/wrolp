@@ -2275,7 +2275,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                             )}
                           </li>
                         ))}
-                      </ul>
+                      </OverlayScrollList>
                     )}
                   </div>
                 </div>
@@ -2334,7 +2334,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                               {b.note && <span className="baud-note">{b.note}</span>}
                             </li>
                           ))}
-                        </ul>
+                        </OverlayScrollList>
                       )}
                     </div>
                     <button
@@ -2776,21 +2776,6 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 </div>
               )}
               {kind === 'vnc' && (
-                <div className="form-group">
-                  <label>{t('vncUsername')}</label>
-                  <input
-                    className="form-input"
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    placeholder={t('vncUsernamePlaceholder')}
-                    autoComplete="off"
-                  />
-                  <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
-                    {t('vncUsernameHelp')}
-                  </div>
-                </div>
-              )}
-              {kind === 'vnc' && (
                 <>
                   <div className="form-group">
                     <label>{t('vncColorDepth')}</label>
@@ -2959,7 +2944,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                           ),
                         })}
                       </li>
-                    </ul>
+                    </OverlayScrollList>
                   )}
                 </div>
                 <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>{t('vncViaHint')}</div>

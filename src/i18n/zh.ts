@@ -248,13 +248,9 @@ const zh: Partial<Record<TranslationKey, string>> = {
   vncAuthPrefVencrypt: '优先 VeNCrypt（TLS + 密码）',
   vncAuthPrefNone: '不认证',
   vncAuthPrefHelp:
-    '自动模式先尝试 VNC 密码，其次 VeNCrypt，最后无认证。「优先 VeNCrypt」会在服务端支持时选用 X509Vnc 的 TLS 子类型；「UltraVNC RA2」与「macOS」优先使用对应登录（Mac 上为 SRP 或 RSA1），用户名栏用于这两类认证。',
+    '自动模式先尝试 VNC 密码，其次 VeNCrypt，最后无认证。「优先 VeNCrypt」会在服务端支持时选用 X509Vnc 的 TLS 子类型；「UltraVNC RA2」与「macOS」优先使用对应登录（Mac 上为 SRP 或 RSA1），使用上方「用户名」栏。普通 VNC 认证只需密码。',
   vncAuthPrefRa2: 'UltraVNC RA2（RSA-AES）',
   vncAuthPrefMacos: 'macOS（SRP / RSA1）',
-  vncUsername: '用户名（RA2 / macOS）',
-  vncUsernamePlaceholder: '账户名',
-  vncUsernameHelp:
-    '用于 UltraVNC RA2 的用户名/密码交换与 macOS 屏幕共享（ARD）握手；普通 VNC 认证只需密码。',
   vncColorDepth: '颜色深度',
   vncColorDepth32: '32 位（全彩）',
   vncColorDepth16: '16 位（RGB565，带宽减半）',
