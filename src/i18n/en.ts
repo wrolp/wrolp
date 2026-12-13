@@ -453,6 +453,9 @@ const en = {
   sftpAs: 'SFTP as: {user}',
   sftpUserTtl: 'Reverts to the original user after 15 minutes idle',
   rootDirectory: 'Root directory: {path}',
+  dirCount: '{n} folder(s)',
+  fileCount: '{n} file(s)',
+  selectedCount: 'Selected: {files} file(s) · {dirs} folder(s)',
   deleteProgress: '{done} / {total} files',
   noContainers: 'No containers (or docker not available)',
 

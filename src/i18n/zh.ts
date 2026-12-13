@@ -447,6 +447,9 @@ const zh: Partial<Record<TranslationKey, string>> = {
   sftpAs: 'SFTP 用户：{user}',
   sftpUserTtl: '闲置 15 分钟后自动恢复为原始用户',
   rootDirectory: '根目录：{path}',
+  dirCount: '{n} 个目录',
+  fileCount: '{n} 个文件',
+  selectedCount: '已选 {files} 个文件 · {dirs} 个目录',
   deleteProgress: '已删除 {done} / {total} 个文件',
   noContainers: '无容器（或 docker 不可用）',
 

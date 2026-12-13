@@ -74,6 +74,16 @@ async function openFileWithExpandedDir(page: Page) {
   await expect(dir).toBeVisible()
   await dir.click()
   await expect(page.locator('.tree-row.file', { hasText: 'inner.txt' })).toBeVisible()
+  // Counts come free from the listing just fetched — one subfolder, one file.
+  await expect(dir.locator('.tree-count')).toHaveText('0 folder(s) · 1 file(s)')
+  // The status line summarizes the browsed directory's own children …
+  await expect(page.locator('.file-count-bar .file-dir-count')).toHaveText(
+    '1 folder(s) · 1 file(s)',
+  )
+  // … and, since clicking the folder selected it, the selected-kind counts.
+  await expect(page.locator('.file-count-bar .file-sel-count')).toHaveText(
+    'Selected: 0 file(s) · 1 folder(s)',
+  )
 
   await page.locator('.tree-row.file', { hasText: 'notes.txt' }).click()
   await expect(page.locator('.tab-item', { hasText: 'notes.txt' })).toHaveCount(1)

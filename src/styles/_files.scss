@@ -298,6 +298,31 @@
     flex-direction: column;
   }
 
+  // Summary of the browsed directory's direct children, pinned under the panel.
+  .file-count-bar {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    flex-shrink: 0;
+    padding: 2px 8px;
+    border-top: 1px solid $border;
+    background: $bg-primary;
+    font-size: var(--fs-xs);
+    color: $text-muted;
+
+    .file-dir-count {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .file-sel-count {
+      flex-shrink: 0;
+      white-space: nowrap;
+      color: $text-secondary;
+    }
+  }
+
   .file-list {
     flex: 1;
     overflow-y: scroll;

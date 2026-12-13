@@ -2038,6 +2038,12 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
               copied
             </span>
           )}
+          {node.isDir && node.children && (
+            <span className="tree-size tree-count">
+              {t('dirCount', { n: node.children.filter((c) => c.isDir).length })} ·{' '}
+              {t('fileCount', { n: node.children.filter((c) => !c.isDir).length })}
+            </span>
+          )}
           {node.isDir ? null : <span className="tree-size">{formatSize(node.size)}</span>}
           {node.loading && (
             <span className="tree-spinner">
@@ -2054,6 +2060,25 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   // empty path bar next to a live up button explains neither where you are nor
   // where "up" goes — so show the directory recovered from the listing.
   const pathDisplay = currentPath === '.' ? '~ (home)' : currentPath || browsePath
+
+  // The current directory's own children: the panel already holds this listing,
+  // so the counts cost nothing (no extra list call for the summary).
+  const rootDirCount = tree.filter((n) => n.isDir).length
+  const rootFileCount = tree.length - rootDirCount
+  // Selected rows, split by kind. Children of loaded folders are walked too so
+  // a selection kept across collapse/expand still counts.
+  let selDirCount = 0
+  let selFileCount = 0
+  const countSelection = (ns: TreeNode[]) => {
+    for (const n of ns) {
+      if (selPaths.has(n.path)) {
+        if (n.isDir) selDirCount++
+        else selFileCount++
+      }
+      if (n.children) countSelection(n.children)
+    }
+  }
+  countSelection(tree)
 
   return (
     <div
@@ -2532,6 +2557,20 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
                   </div>
                 )}
               </div>
+            </div>
+          )}
+
+          {/* Status line for the browsed directory itself (direct children). */}
+          {!loading && !booting && !error && (
+            <div className="file-count-bar">
+              <span className="file-dir-count">
+                {t('dirCount', { n: rootDirCount })} · {t('fileCount', { n: rootFileCount })}
+              </span>
+              {selPaths.size > 0 && (
+                <span className="file-sel-count">
+                  {t('selectedCount', { files: selFileCount, dirs: selDirCount })}
+                </span>
+              )}
             </div>
           )}
         </>
