@@ -418,6 +418,7 @@ const zh: Partial<Record<TranslationKey, string>> = {
   setAsStartupDirWsl: '将当前目录设为该 WSL 终端的启动目录',
   startupDirNeedsSavedEntry: '请先将该终端保存为本地终端条目，才能设置启动目录',
   jumpTo: '跳转到…',
+  outsideRootMessage: '“{path}”在当前根目录之外。将它设为新的根目录？',
   rootDir: '根目录',
   localDrives: '本地盘符',
   emptyDirectory: '空目录',

@@ -50,6 +50,7 @@ import {
 } from '../lib/transferQueue'
 import { Icon } from './Icon'
 import { FsErrorCard } from './FsErrorCard'
+import { ConfirmDialog } from './ConfirmDialog'
 import { EllipsisLine } from './EllipsisLine'
 import { isTransientFsError } from '../lib/fsError'
 import { useI18n } from '../i18n'
@@ -466,6 +467,9 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
 
   const [currentPath, setCurrentPath] = useState(defaultPath)
   const [rootPath, setRootPath] = useState(defaultPath)
+  // Path typed into the path bar that lies outside the root; the dialog asks
+  // whether switching roots is intended.
+  const [outsideRootPrompt, setOutsideRootPrompt] = useState<string | null>(null)
   const [tree, setTree] = useState<TreeNode[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -1767,10 +1771,8 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
     if (norm === (currentPath === '.' ? '' : currentPath)) return
     if (isWithinRoot(norm, rootPath)) {
       loadRootDir(norm, true)
-    } else if (
-      window.confirm(`"${norm}" is outside the current root directory.\nSet it as the new root?`)
-    ) {
-      setRoot(norm)
+    } else {
+      setOutsideRootPrompt(norm)
     }
   }
   const cancelEditPath = () => setEditingPath(false)
@@ -2980,6 +2982,20 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
             </div>
           </div>
         </div>
+      )}
+
+      {outsideRootPrompt && (
+        <ConfirmDialog
+          title={t('rootDir')}
+          message={t('outsideRootMessage', { path: outsideRootPrompt })}
+          confirmLabel={t('ok')}
+          cancelLabel={t('cancel')}
+          onConfirm={() => {
+            setRoot(outsideRootPrompt)
+            setOutsideRootPrompt(null)
+          }}
+          onCancel={() => setOutsideRootPrompt(null)}
+        />
       )}
     </div>
   )

@@ -424,6 +424,7 @@ const en = {
   startupDirNeedsSavedEntry:
     'Save this terminal as a Local Terminal first to set its startup directory',
   jumpTo: 'Jump to…',
+  outsideRootMessage: '"{path}" is outside the current root directory. Set it as the new root?',
   rootDir: 'Root directory',
   localDrives: 'Local drives',
   emptyDirectory: 'Empty directory',
