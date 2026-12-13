@@ -4263,38 +4263,43 @@ export default function App() {
   // still says "connecting" and is dropped, leaving a green dot for a session
   // that never opened. `reason` is the backend's readable failure text.
   useEffect(() => {
-    const unlisten = listen<{ tabId: number; reason?: string }>('connection-closed', (event) => {
-      const tid = event.payload.tabId
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.tabId === tid &&
-          (t.status === 'connected' || t.status === 'suspect' || t.status === 'connecting')
-            ? {
-                ...t,
-                status: 'disconnected',
-                // Keep the backend's readable reason (if any) instead of a generic
-                // string: the terminal line it also writes can be dropped together
-                // with the cleared output buffer, so this is the surviving copy.
-                errorMessage: event.payload.reason,
-              }
-            : t,
-        ),
-      )
-      // Canvas tabs recover on their own; terminals keep their existing
-      // keepalive/retry path.
-      const tab = tabsRef.current.find((t) => t.tabId === tid)
-      if (tab && (tab.tabType === 'vnc' || tab.tabType === 'spice')) {
-        // Only a session that stayed up counts as recovered: clearing the
-        // counter here is what makes the next retry start back at 1 s. A
-        // session that dies right after connecting is flapping, and its grown
-        // backoff must survive.
-        const connectedAt = canvasConnectedAtRef.current[tid]
-        if (connectedAt != null && Date.now() - connectedAt >= AUTO_RETRY_STABLE_MS) {
-          resetAutoRetry(tid)
+    const unlisten = listen<{ tabId: number; reason?: string; message?: string }>(
+      'connection-closed',
+      (event) => {
+        const tid = event.payload.tabId
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.tabId === tid &&
+            (t.status === 'connected' || t.status === 'suspect' || t.status === 'connecting')
+              ? {
+                  ...t,
+                  status: 'disconnected',
+                  // Keep the backend's readable reason (if any) instead of a generic
+                  // string: the terminal line it also writes can be dropped together
+                  // with the cleared output buffer, so this is the surviving copy.
+                  // VNC/SPICE also send `message` — the actual poll/decode error —
+                  // which beats the bare `vnc-error`/`spice-error` reason.
+                  errorMessage: event.payload.message ?? event.payload.reason,
+                }
+              : t,
+          ),
+        )
+        // Canvas tabs recover on their own; terminals keep their existing
+        // keepalive/retry path.
+        const tab = tabsRef.current.find((t) => t.tabId === tid)
+        if (tab && (tab.tabType === 'vnc' || tab.tabType === 'spice')) {
+          // Only a session that stayed up counts as recovered: clearing the
+          // counter here is what makes the next retry start back at 1 s. A
+          // session that dies right after connecting is flapping, and its grown
+          // backoff must survive.
+          const connectedAt = canvasConnectedAtRef.current[tid]
+          if (connectedAt != null && Date.now() - connectedAt >= AUTO_RETRY_STABLE_MS) {
+            resetAutoRetry(tid)
+          }
+          scheduleAutoRetry(tid)
         }
-        scheduleAutoRetry(tid)
-      }
-    })
+      },
+    )
     return () => {
       unlisten.then((fn) => fn())
     }
