@@ -472,8 +472,12 @@ const en = {
   removeFromList: 'Remove from the list',
   pauseTransfers: 'Pause transfers',
   resumeTransfers: 'Resume transfers',
+  pauseTransfer: 'Pause',
+  resumeTransfer: 'Resume',
   noTransfers: 'No transfers yet — upload or download from the file panel.',
   transferSummary: '{active} active · {done} done · {failed} failed · {total} total',
+  transferElapsed: 'Elapsed {time}',
+  transferEta: '~{time} left',
   paused: 'Paused',
   // Dual-pane file transfer (v8-P5).
   dualPane: 'Dual pane',

@@ -41,12 +41,16 @@ import { formatSize } from '../lib/format'
 import {
   useTransferRows,
   useUpdateTransferRows,
+  useTransferClock,
   dismissTransferRows,
-  formatSpeed,
+  formatDuration,
+  transferElapsedMs,
+  transferEtaMs,
   type TransferRow,
 } from '../lib/transferQueue'
 import { Icon } from './Icon'
 import { FsErrorCard } from './FsErrorCard'
+import { EllipsisLine } from './EllipsisLine'
 import { isTransientFsError } from '../lib/fsError'
 import { useI18n } from '../i18n'
 
@@ -524,7 +528,6 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   } | null>(null)
   const [copyRenameValue, setCopyRenameValue] = useState('')
   const [copyRenameError, setCopyRenameError] = useState('')
-  const [paused, setPaused] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   // Directory row currently under a dragged item (highlight + drop target).
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null)
@@ -534,6 +537,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   // The rows are the app-wide queue (v8-P4): the drawer's transfer tab reads the
   // same list, so closing this panel no longer discards what is in flight.
   const transferRows = useTransferRows()
+  const transferNow = useTransferClock(transferRows)
   const setTransferRows = useUpdateTransferRows()
   // Keys of rows the user cancelled. The sequential transfer loops consult it
   // to skip cancelled queued files and to mark an aborted in-flight file as
@@ -965,7 +969,6 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   const uploadFiles = useCallback(
     async (paths: string[], baseDir?: string) => {
       setError('')
-      setPaused(false)
       // `baseDir` is the directory the files should be uploaded into; when
       // omitted the currently browsed directory is used.
       const targetDir = baseDir && baseDir.length > 0 ? baseDir : currentPath
@@ -1016,7 +1019,6 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
         }
       })
       if (firstError) setError(firstError)
-      setPaused(false)
       reloadDirectory(targetDir)
     },
     [target, currentPath, reloadDirectory],
@@ -1033,7 +1035,6 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   const uploadLocalPaths = useCallback(
     async (localPaths: string[], baseDir?: string) => {
       setError('')
-      setPaused(false)
       const targetDir = baseDir && baseDir.length > 0 ? baseDir : currentPath
       const rows: TransferRow[] = localPaths.map((localPath) => {
         const normalizedPath = localPath.replace(/\\/g, '/')
@@ -1081,7 +1082,6 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
         }
       })
       if (firstError) setError(firstError)
-      setPaused(false)
       reloadDirectory(targetDir)
     },
     [target, currentPath, reloadDirectory],
@@ -1440,7 +1440,6 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
     for (const node of targets) {
       const parent = getParentDir(node.path)
       if (node.isDir && showDirProgress) {
-        setPaused(false)
         const key = `delete:${node.path}`
         setTransferRows((prev) =>
           mergeRows(prev, [
@@ -1499,7 +1498,6 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
           defaultPath: node.name,
         })
         if (!folder) return
-        setPaused(false)
         setTransferRows((prev) =>
           mergeRows(prev, [
             {
@@ -1547,7 +1545,6 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
     try {
       const filePath = await save({ title: t('saveFileAs'), defaultPath: node.name })
       if (filePath) {
-        setPaused(false)
         setTransferRows((prev) =>
           mergeRows(prev, [
             {
@@ -1618,7 +1615,6 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
 
   const downloadFilesInto = async (items: { file: TreeNode; localPath: string }[]) => {
     setError('')
-    setPaused(false)
     const rows: TransferRow[] = items.map(({ file }) => ({
       // Key by the remote path so same-named files from different directories
       // each get their own row.
@@ -1658,7 +1654,6 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
         setError(`Download ${file.name} failed: ${e}`)
       }
     }
-    setPaused(false)
   }
 
   const handleEdit = (node: TreeNode) => {
@@ -1784,14 +1779,36 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
     else if (e.key === 'Escape') cancelEditPath()
   }
 
+  /** Header button: pause/resume every pausable transfer this panel shows.
+      Row-level buttons (below) target one file via its backend transfer id. */
   const togglePause = async () => {
     if (sessionTabId == null) return
-    if (paused) {
-      setPaused(false)
-      await resumeTransfer(sessionTabId)
-    } else {
-      setPaused(true)
-      await pauseTransfer(sessionTabId)
+    const live = transferRows.filter(
+      (r) => r.ownerTabId === tabId && isLiveTransfer(r) && r.transferId != null,
+    )
+    if (live.length === 0) return
+    const next = !live.every((r) => r.paused)
+    const keys = new Set(live.map((r) => r.key))
+    setTransferRows((prev) => prev.map((r) => (keys.has(r.key) ? { ...r, paused: next } : r)))
+    try {
+      if (next) await pauseTransfer(sessionTabId)
+      else await resumeTransfer(sessionTabId)
+    } catch {
+      setTransferRows((prev) => prev.map((r) => (keys.has(r.key) ? { ...r, paused: !next } : r)))
+    }
+  }
+
+  /** Pause/resume one file. The row carries the control id from its progress
+      ticks; the flag is on the row so the drawer shows the same state. */
+  const togglePauseRow = async (row: TransferRow) => {
+    if (row.tabId == null || row.transferId == null) return
+    const next = !row.paused
+    setTransferRows((prev) => prev.map((r) => (r.key === row.key ? { ...r, paused: next } : r)))
+    try {
+      if (next) await pauseTransfer(row.tabId, row.transferId)
+      else await resumeTransfer(row.tabId, row.transferId)
+    } catch {
+      setTransferRows((prev) => prev.map((r) => (r.key === row.key ? { ...r, paused: !next } : r)))
     }
   }
 
@@ -1812,7 +1829,6 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
         /* ignore — the loop will mark the row as cancelled/error itself */
       }
     }
-    setPaused(false)
     setTransferRows((prev) =>
       prev.map((r) =>
         r.key === row.key || (row.status === 'active' && r.status === 'active')
@@ -1873,6 +1889,10 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   const visibleTransferRows = panelTransferRows
     .filter((r) => isLiveTransfer(r) || !r.dismissed)
     .sort((a, b) => Number(isLiveTransfer(b)) - Number(isLiveTransfer(a)))
+  // Rows the header pause button can act on: live transfers with a backend
+  // control id (target-based transfers never get one).
+  const livePausable = visibleTransferRows.filter((r) => isLiveTransfer(r) && r.transferId != null)
+  const allPaused = livePausable.length > 0 && livePausable.every((r) => r.paused)
   useEffect(() => {
     const timers = dismissTimersRef.current
     const settled = transferRows.filter(
@@ -2403,16 +2423,16 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
                     ? t('transfers')
                     : t('transfersComplete')}
                 </span>
-                {sessionTabId != null &&
-                  visibleTransferRows.some((r) => r.op !== 'delete' && isLiveTransfer(r)) && (
-                    <button
-                      className="file-pause-btn"
-                      onClick={togglePause}
-                      title={paused ? 'Resume' : 'Pause'}
-                    >
-                      {paused ? <Icon name="play" /> : <Icon name="pause" />}
-                    </button>
-                  )}
+                {sessionTabId != null && livePausable.length > 0 && (
+                  <button
+                    className="file-pause-btn"
+                    onClick={togglePause}
+                    title={allPaused ? t('resumeTransfer') : t('pauseTransfer')}
+                    aria-label={allPaused ? t('resumeTransfer') : t('pauseTransfer')}
+                  >
+                    {allPaused ? <Icon name="play" /> : <Icon name="pause" />}
+                  </button>
+                )}
               </div>
               <div className="file-transfers-body-wrap">
                 <div
@@ -2422,60 +2442,85 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
                   onMouseEnter={onTransfersMouseEnter}
                   onMouseLeave={onTransfersMouseLeave}
                 >
-                  {visibleTransferRows.map((row) => (
-                    <div key={row.key} className={`file-transfer-row ${row.status}`}>
-                      <div className="file-transfer-info">
-                        <div className="file-transfer-name" title={row.filename}>
-                          {row.filename}
+                  {visibleTransferRows.map((row) => {
+                    const elapsed = transferElapsedMs(row, transferNow)
+                    const paused = !!row.paused && isLiveTransfer(row)
+                    const eta = transferEtaMs(row)
+                    return (
+                      <div key={row.key} className={`file-transfer-row ${row.status}`}>
+                        <div className="file-transfer-info">
+                          <div className="file-transfer-name" title={row.filename}>
+                            {row.filename}
+                          </div>
+                          <div className="file-transfer-bar">
+                            <div
+                              className="file-transfer-fill"
+                              style={
+                                row.total > 0
+                                  ? {
+                                      width: `${Math.min(100, (row.transferred / row.total) * 100)}%`,
+                                      animation: 'none',
+                                    }
+                                  : row.status === 'active'
+                                    ? undefined
+                                    : undefined
+                              }
+                            />
+                          </div>
+                          <EllipsisLine className="file-transfer-meta">
+                            {row.status === 'error' && (
+                              <span className="file-transfer-error">✗ {t('failed')}</span>
+                            )}
+                            {row.status === 'cancelled' && (
+                              <span className="file-transfer-cancelled">✕ {t('cancelled')}</span>
+                            )}
+                            {row.status === 'done' && <span>✓</span>}
+                            {row.status === 'queued' && <span>· · ·</span>}
+                            {row.total > 0 && (
+                              <span>
+                                {' '}
+                                {row.op === 'delete'
+                                  ? t('deleteProgress', {
+                                      done: row.transferred,
+                                      total: row.total,
+                                    })
+                                  : `${formatSize(row.transferred)} / ${formatSize(row.total)}`}
+                                {row.speed && row.status === 'active' && !paused
+                                  ? ` · ${row.speed}`
+                                  : ''}
+                              </span>
+                            )}
+                            {elapsed != null && (
+                              <span>
+                                {`${row.total > 0 ? ' · ' : ''}${formatDuration(elapsed)}`}
+                              </span>
+                            )}
+                            {eta != null && <span>{` · ~${formatDuration(eta)}`}</span>}
+                            {paused && <span>{` · ${t('paused')}`}</span>}
+                          </EllipsisLine>
                         </div>
-                        <div className="file-transfer-bar">
-                          <div
-                            className="file-transfer-fill"
-                            style={
-                              row.total > 0
-                                ? {
-                                    width: `${Math.min(100, (row.transferred / row.total) * 100)}%`,
-                                    animation: 'none',
-                                  }
-                                : row.status === 'active'
-                                  ? undefined
-                                  : undefined
-                            }
-                          />
-                        </div>
-                        <div className="file-transfer-meta">
-                          {row.status === 'error' && (
-                            <span className="file-transfer-error">✗ {t('failed')}</span>
-                          )}
-                          {row.status === 'cancelled' && (
-                            <span className="file-transfer-cancelled">✕ {t('cancelled')}</span>
-                          )}
-                          {row.status === 'done' && <span>✓</span>}
-                          {row.status === 'queued' && <span>· · ·</span>}
-                          {row.total > 0 && (
-                            <span>
-                              {' '}
-                              {row.op === 'delete'
-                                ? t('deleteProgress', {
-                                    done: row.transferred,
-                                    total: row.total,
-                                  })
-                                : `${formatSize(row.transferred)} / ${formatSize(row.total)} · ${row.speed}`}
-                            </span>
-                          )}
-                        </div>
+                        {isLiveTransfer(row) && row.transferId != null && (
+                          <button
+                            className="file-transfer-pause"
+                            title={paused ? t('resumeTransfer') : t('pauseTransfer')}
+                            aria-label={paused ? t('resumeTransfer') : t('pauseTransfer')}
+                            onClick={() => togglePauseRow(row)}
+                          >
+                            <Icon name={paused ? 'play' : 'pause'} />
+                          </button>
+                        )}
+                        {(row.status === 'active' || row.status === 'queued') && (
+                          <button
+                            className="file-transfer-cancel"
+                            title={t('cancelTransfer')}
+                            onClick={() => cancelTransferRow(row)}
+                          >
+                            ✕
+                          </button>
+                        )}
                       </div>
-                      {(row.status === 'active' || row.status === 'queued') && (
-                        <button
-                          className="file-transfer-cancel"
-                          title={t('cancelTransfer')}
-                          onClick={() => cancelTransferRow(row)}
-                        >
-                          ✕
-                        </button>
-                      )}
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
                 {transfersThumbHeight > 0 && (
                   <div className={`sidebar-scrollbar${transfersShowThumb ? ' show' : ''}`}>

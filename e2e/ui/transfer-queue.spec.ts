@@ -1,6 +1,11 @@
 import { test, expect, type Page } from './helpers/fixtures'
 import { selectRailMode } from './helpers/sections'
-import { installTauriMock, type MockConnection } from './helpers/tauriMock'
+import {
+  installTauriMock,
+  emitTauriEvent,
+  invokedCalls,
+  type MockConnection,
+} from './helpers/tauriMock'
 
 // v8-P4: the drawer's transfer queue.
 //
@@ -35,11 +40,12 @@ const REMOTE_FILE = {
   modified: '',
 }
 
-async function boot(page: Page) {
+async function boot(page: Page, opts: { holdUpload?: boolean } = {}) {
   await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
   await installTauriMock(page, {
     connections: CONNS,
     pollOutputChunks: [['root@demo:~$ ']],
+    ...(opts.holdUpload ? { holdUpload: true } : {}),
     fileEntries: [REMOTE_FILE],
     filesByDir: { '': [LOCAL_FILE] },
     // Selecting a file row opens it in the editor, and the read has to answer.
@@ -103,6 +109,50 @@ test('rows outlive the panel that started them', async ({ page }) => {
   await page.waitForTimeout(3000)
   await expect(page.locator('.dq-row')).toHaveCount(1)
   await expect(page.locator('.dq-note')).toContainText('0 active · 1 done · 0 failed')
+
+  // Elapsed was stamped when the row went active and froze when it settled —
+  // the queue's once-a-second clock must not keep a finished row's time running.
+  const meta = page.locator('.dq-row.done .dq-meta')
+  await expect(meta).toContainText(/Elapsed \d+:\d{2}/)
+  const frozen = await meta.textContent()
+  await page.waitForTimeout(1500)
+  await expect(meta).toHaveText(frozen ?? '')
+})
+
+test('a live row pauses and resumes on its own transfer id', async ({ page }) => {
+  await boot(page, { holdUpload: true })
+  await startOneTransfer(page)
+  await queueTab(page).click()
+  const row = page.locator('.dq-row').first()
+  await expect(row).toHaveClass(/active/)
+  // Until a tick names the backend transfer there is nothing per-file to
+  // pause: only the tab-wide cancel offers itself.
+  await expect(row.locator('.dq-act')).toHaveCount(1)
+
+  await emitTauriEvent(page, 'transfer-progress', {
+    tabId: 1,
+    id: 'tr-9',
+    op: 'upload',
+    filename: 'deploy.ps1',
+    transferred: 1024,
+    total: 2048,
+    elapsed: 300,
+  })
+  const pause = row.locator('.dq-act[aria-label="Pause"]')
+  await expect(pause).toBeVisible()
+  await pause.click()
+  await expect(row.locator('.dq-meta')).toContainText('Paused')
+  expect(await invokedCalls(page)).toContainEqual({
+    cmd: 'pause_transfer',
+    args: { tabId: 1, transferId: 'tr-9' },
+  })
+
+  await row.locator('.dq-act[aria-label="Resume"]').click()
+  await expect(row.locator('.dq-act[aria-label="Pause"]')).toBeVisible()
+  expect(await invokedCalls(page)).toContainEqual({
+    cmd: 'resume_transfer',
+    args: { tabId: 1, transferId: 'tr-9' },
+  })
 })
 
 test('filters count the queue, and clear finished empties it', async ({ page }) => {

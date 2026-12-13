@@ -841,6 +841,9 @@
   color: $text-muted;
   font-size: var(--fs-xs);
   font-variant-numeric: tabular-nums;
+  // One line per row; a narrow drawer clips the tail instead of wrapping.
+  white-space: nowrap;
+  overflow: hidden;
 }
 
 .dq-ok {

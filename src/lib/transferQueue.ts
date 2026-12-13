@@ -1,4 +1,4 @@
-import { useCallback, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 import { listen } from '@tauri-apps/api/event'
 
 /**
@@ -25,12 +25,30 @@ export interface TransferRow {
   transferred: number
   total: number
   speed: string
+  /** Throughput behind `speed`, for the ETA estimate. 0 when not yet known. */
+  speedBps?: number
   /**
-   * The session/jump tab the transfer runs under. Pause and cancel are per-tab
-   * in the backend, so the drawer's controls need it; rows created before the
-   * queue was hoisted (or from a tab that has since closed) leave it undefined.
+   * When the row actually went in flight (epoch ms), and when it settled.
+   * Stamped centrally by the store: `startedAt` on the first non-queued state,
+   * `endedAt` on done/error/cancelled, which freezes the elapsed figure.
+   */
+  startedAt?: number
+  endedAt?: number
+  /**
+   * The session/jump tab the transfer runs under. Cancel is per-tab in the
+   * backend, so the drawer's controls need it; rows created before the queue
+   * was hoisted (or from a tab that has since closed) leave it undefined.
    */
   tabId?: number
+  /**
+   * Backend identity of the in-flight transfer (from the progress tick), so a
+   * pause can target this one file instead of every transfer in the tab. Only
+   * control-backed transfers (SSH session ones) report it; target-based rows
+   * cannot be paused and carry no id.
+   */
+  transferId?: string
+  /** Paused from the UI; cleared centrally when the row settles. */
+  paused?: boolean
   /**
    * The UI tab whose file panel started the row — the only panel allowed to
    * list it. `tabId` above cannot serve that purpose: it is the *backend*
@@ -49,6 +67,8 @@ export interface TransferRow {
 /** Payload of the backend's `transfer-progress` event. */
 interface TransferProgress {
   tabId: number
+  /** Per-transfer id (`TransferControl::id`), present on control-backed transfers. */
+  id?: string
   op: 'upload' | 'download' | 'directory' | 'delete' | 'upload-dir'
   filename: string
   transferred: number
@@ -68,6 +88,31 @@ export const formatSpeed = (bytesPerSec: number): string => {
   return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`
 }
 
+/** Clock-style duration for elapsed/ETA figures: 0:42, 3:07, 1:02:33. */
+export const formatDuration = (ms: number): string => {
+  const total = Math.max(0, Math.round(ms / 1000))
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = String(total % 60).padStart(2, '0')
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${s}`
+  return `${m}:${s}`
+}
+
+/** Frozen elapsed time once settled, live time since `startedAt` until then. */
+export function transferElapsedMs(row: TransferRow, now: number): number | null {
+  if (row.status === 'queued' || row.startedAt == null) return null
+  return (row.endedAt ?? now) - row.startedAt
+}
+
+/** Remaining bytes at the current rate; null until both are known. */
+export function transferEtaMs(row: TransferRow): number | null {
+  if (row.paused) return null
+  if (row.status !== 'active' || !row.speedBps || row.speedBps <= 0) return null
+  const remaining = row.total - row.transferred
+  if (remaining <= 0) return null
+  return (remaining / row.speedBps) * 1000
+}
+
 /**
  * Last progress sample per row, for the throughput figure. A cumulative average
  * (`bytes / elapsed`) lags badly — it keeps reporting the slow start of a
@@ -78,14 +123,23 @@ export const formatSpeed = (bytesPerSec: number): string => {
 const lastSample = new Map<string, { bytes: number; at: number }>()
 const SPEED_WINDOW_MS = 200
 
-function speedFor(key: string, bytes: number, elapsedMs: number): string {
+function speedFor(
+  key: string,
+  bytes: number,
+  elapsedMs: number,
+): Pick<TransferRow, 'speed' | 'speedBps'> {
   const now = performance.now()
   const prev = lastSample.get(key)
   lastSample.set(key, { bytes, at: now })
   if (prev && now - prev.at >= SPEED_WINDOW_MS && bytes > prev.bytes) {
-    return formatSpeed((bytes - prev.bytes) / ((now - prev.at) / 1000))
+    const bps = (bytes - prev.bytes) / ((now - prev.at) / 1000)
+    return { speed: formatSpeed(bps), speedBps: bps }
   }
-  return elapsedMs >= 500 ? formatSpeed(bytes / (elapsedMs / 1000)) : ''
+  if (elapsedMs >= 500 && bytes > 0) {
+    const bps = bytes / (elapsedMs / 1000)
+    return { speed: formatSpeed(bps), speedBps: bps }
+  }
+  return { speed: '', speedBps: 0 }
 }
 
 /* ---------- store ---------- */
@@ -103,18 +157,49 @@ export function getTransferRows(): TransferRow[] {
   return rows
 }
 
+const isTerminal = (s: TransferStatus) => s === 'done' || s === 'error' || s === 'cancelled'
+
+/**
+ * Stamp lifecycle timestamps on a changed queue: `startedAt` the first time a
+ * row leaves `queued`, `endedAt` when it settles. Done centrally so every row
+ * source (panel, dual pane, progress events) gets elapsed/ETA without
+ * threading timestamps through each call site. Previous stamps are kept, so
+ * later updates (dismiss, late progress) cannot reset the clock.
+ */
+function stampLifecycle(next: TransferRow[], prev: TransferRow[], now: number): TransferRow[] {
+  const prevByKey = new Map(prev.map((r) => [r.key, r]))
+  return next.map((r) => {
+    const p = prevByKey.get(r.key)
+    let out = r
+    if (out.startedAt == null && out.status !== 'queued') {
+      out = { ...out, startedAt: p?.startedAt ?? now }
+    }
+    if (isTerminal(out.status)) {
+      if (out.paused) out = { ...out, paused: false }
+      if (out.endedAt == null) out = { ...out, endedAt: p?.endedAt ?? now }
+    } else if (out.endedAt != null) {
+      // Back in flight (e.g. a retried row): a stale end would freeze elapsed.
+      out = { ...out, endedAt: undefined }
+    }
+    return out
+  })
+}
+
 /** Replace the whole queue. Takes an updater with the same shape as a state setter. */
 export function updateTransferRows(updater: (prev: TransferRow[]) => TransferRow[]): void {
   const next = updater(rows)
   if (next === rows) return
-  rows = next
+  rows = stampLifecycle(next, rows, Date.now())
   emit()
 }
 
 /** Append rows, replacing any that share a key (React keys stay unique). */
 export function addTransferRows(next: TransferRow[]): void {
   const keys = new Set(next.map((r) => r.key))
-  rows = [...rows.filter((r) => !keys.has(r.key)), ...next]
+  // Replaced rows are new transfers (a re-upload reuses the key), so they get
+  // fresh stamps — never the old row's elapsed window.
+  const fresh = stampLifecycle(next, [], Date.now())
+  rows = [...rows.filter((r) => !keys.has(r.key)), ...fresh]
   emit()
 }
 
@@ -219,10 +304,11 @@ async function startListening() {
           r.key === target.key
             ? {
                 ...r,
+                ...(p.id ? { transferId: p.id } : {}),
                 filename: p.relativePath || p.filename,
                 transferred: p.doneBytes ?? r.transferred,
                 total: p.totalBytes ?? r.total,
-                speed: speedFor(target.key, p.doneBytes ?? 0, p.elapsed),
+                ...speedFor(target.key, p.doneBytes ?? 0, p.elapsed),
                 status: 'active',
               }
             : r,
@@ -276,10 +362,11 @@ async function startListening() {
           r.key === target.key
             ? {
                 ...r,
+                ...(p.id ? { transferId: p.id } : {}),
                 filename: p.relativePath || r.filename,
                 transferred: p.doneBytes ?? r.transferred,
                 total: p.totalBytes ?? r.total,
-                speed: speedFor(target.key, p.doneBytes ?? 0, p.elapsed),
+                ...speedFor(target.key, p.doneBytes ?? 0, p.elapsed),
                 status: 'active',
               }
             : r,
@@ -304,9 +391,10 @@ async function startListening() {
         r.key === target.key
           ? {
               ...r,
+              ...(p.id ? { transferId: p.id } : {}),
               transferred: p.transferred,
               total: p.total,
-              speed: speedFor(target.key, p.transferred, p.elapsed),
+              ...speedFor(target.key, p.transferred, p.elapsed),
               status: 'active',
             }
           : r,
@@ -337,4 +425,20 @@ export function useTransferRows(): TransferRow[] {
 /** A setter with the state-setter signature, so call sites read as before. */
 export function useUpdateTransferRows(): (updater: (prev: TransferRow[]) => TransferRow[]) => void {
   return updateTransferRows
+}
+
+/**
+ * A `Date.now()` that refreshes once a second while any row is in flight, so
+ * elapsed/ETA move even between progress ticks (a slow or stalled link sends
+ * them seconds apart, and a paused transfer sends none at all).
+ */
+export function useTransferClock(rows: TransferRow[]): number {
+  const live = rows.some((r) => r.status === 'active' || r.status === 'queued')
+  const [, setTick] = useState(0)
+  useEffect(() => {
+    if (!live) return
+    const id = setInterval(() => setTick((n) => n + 1), 1000)
+    return () => clearInterval(id)
+  }, [live])
+  return Date.now()
 }

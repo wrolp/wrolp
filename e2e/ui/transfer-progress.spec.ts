@@ -1,6 +1,6 @@
 import { test, expect, type Page } from './helpers/fixtures'
 import { selectRailMode } from './helpers/sections'
-import { installTauriMock, emitTauriEvent } from './helpers/tauriMock'
+import { installTauriMock, emitTauriEvent, invokedCalls } from './helpers/tauriMock'
 
 // The backend ticks `transfer-progress` while a file moves; the row is only
 // informative if those ticks reach it as bytes + speed. Uploads had no ticks at
@@ -29,12 +29,15 @@ async function boot(page: Page) {
   await expect(page.locator('.file-panel')).toBeVisible()
 }
 
-test('an upload tick fills in transferred / total and the speed', async ({ page }) => {
+test('an upload tick fills in transferred / total, the speed, elapsed and ETA', async ({
+  page,
+}) => {
   await boot(page)
   await page.locator('.file-panel .icon-btn[aria-label="Upload"]').click()
   await expect(row(page)).toHaveCount(1)
-  // Before any tick there is nothing honest to show: no bar, no speed.
-  await expect(row(page).locator('.file-transfer-meta')).toHaveText('')
+  // Before any tick there is nothing honest to show but the clock: no bar, no
+  // speed, no ETA.
+  await expect(row(page).locator('.file-transfer-meta')).toHaveText(/^\d+:\d{2}$/)
 
   await emitTauriEvent(page, 'transfer-progress', {
     tabId: 1,
@@ -46,6 +49,47 @@ test('an upload tick fills in transferred / total and the speed', async ({ page 
   })
 
   await expect(row(page)).toHaveClass(/active/)
-  await expect(row(page).locator('.file-transfer-meta')).toContainText('5.0 MB / 10.0 MB')
-  await expect(row(page).locator('.file-transfer-meta')).toContainText('MB/s')
+  const meta = row(page).locator('.file-transfer-meta')
+  await expect(meta).toContainText('5.0 MB / 10.0 MB')
+  await expect(meta).toContainText('MB/s')
+  // Elapsed · ETA as bare clock values — the inline row stays one truncated
+  // line, so labels only live in the drawer.
+  // First tick: no delta sample yet, so the cumulative average (5 MB in 0.5 s)
+  // gives the ETA of the remaining 5 MB.
+  await expect(meta).toContainText(/· \d+:\d{2} · ~0:01$/)
+
+  // A line that fits carries no tooltip; squeezed under its natural width it
+  // ellipsizes and the native title reveals the full meta line.
+  await expect(meta).not.toHaveAttribute('title')
+  await page.addStyleTag({ content: '.file-transfer-meta { max-width: 64px; }' })
+  await expect(meta).toHaveAttribute('title', /5\.0 MB \/ 10\.0 MB/)
+
+  // A tick that carries the backend transfer id (a control-backed transfer)
+  // gives the row its own pause button; the invoke targets that one control —
+  // not the whole tab.
+  await emitTauriEvent(page, 'transfer-progress', {
+    tabId: 1,
+    id: 'tr-1',
+    op: 'upload',
+    filename: 'app.log',
+    transferred: 6 * 1024 * 1024,
+    total: 10 * 1024 * 1024,
+    elapsed: 600,
+  })
+  const pause = row(page).locator('.file-transfer-pause')
+  await expect(pause).toHaveAttribute('aria-label', 'Pause')
+  await pause.click()
+  await expect(pause).toHaveAttribute('aria-label', 'Resume')
+  await expect(meta).toContainText('Paused')
+  expect(await invokedCalls(page)).toContainEqual({
+    cmd: 'pause_transfer',
+    args: { tabId: 1, transferId: 'tr-1' },
+  })
+
+  await pause.click()
+  await expect(pause).toHaveAttribute('aria-label', 'Pause')
+  expect(await invokedCalls(page)).toContainEqual({
+    cmd: 'resume_transfer',
+    args: { tabId: 1, transferId: 'tr-1' },
+  })
 })

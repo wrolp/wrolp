@@ -9,11 +9,12 @@ use russh_sftp::client::error::Error as SftpError;
 /// loop's 64KB so both transfers move at the same visible rate.
 const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Whether the destination already existed before an upload created it.
+/// Whether the destination already existed before a transfer created it.
 ///
-/// A cancelled upload must not delete a pre-existing file: `create()` truncates
-/// it, so removing it afterwards would destroy the user's original data. The
-/// partial content is left behind in that case, which is the lesser evil.
+/// A cancelled transfer must not delete a pre-existing file: `create()`
+/// truncates it, so removing it afterwards would destroy the user's original
+/// data. The partial content is left behind in that case, which is the lesser
+/// evil.
 pub(crate) async fn destination_existed(
   sftp: &russh_sftp::client::SftpSession,
   path: &str,
@@ -21,10 +22,11 @@ pub(crate) async fn destination_existed(
   sftp.metadata(path).await.is_ok()
 }
 
-/// Whether an aborted upload may delete its destination.
+/// Whether an aborted transfer may delete its destination.
 ///
-/// Only files this upload created are safe to remove. Pure so the rule is
-/// unit-tested without an SFTP server.
+/// Only files this transfer created are safe to remove. Pure so the rule is
+/// unit-tested without an SFTP server; downloads apply it to the local file
+/// with a plain `metadata` check.
 pub(crate) fn may_discard_partial(existed_before: bool) -> bool {
   !existed_before
 }
@@ -566,6 +568,18 @@ async fn copy_remote_into_local<F: FnMut(u64)>(
   }
 }
 
+/// Delete a half-written local file left by a failed or cancelled download, but
+/// only one this download created (`create()` truncates a pre-existing file, so
+/// removing it would lose the user's data). Errors are ignored: the original
+/// failure is what the UI needs to hear about. Callers must close the write
+/// handle first — Windows refuses to delete a file still open for writing.
+async fn discard_partial_download(path: &std::path::Path, existed_before: bool) {
+  if !may_discard_partial(existed_before) {
+    return;
+  }
+  let _ = tokio::fs::remove_file(path).await;
+}
+
 #[tauri::command]
 pub async fn download_file(
   app: tauri::AppHandle,
@@ -575,11 +589,7 @@ pub async fn download_file(
   local_path: String,
 ) -> Result<bool, String> {
   // Set up pause control
-  let control = Arc::new(TransferControl {
-    paused: AtomicBool::new(false),
-    cancelled: AtomicBool::new(false),
-    notify: tokio::sync::Notify::new(),
-  });
+  let control = Arc::new(TransferControl::new());
   {
     let mut controls = state.transfer_controls.lock().map_err(|e| e.to_string())?;
     controls.entry(tab_id).or_default().push(control.clone());
@@ -600,91 +610,107 @@ pub async fn download_file(
   if let Some(parent) = std::path::Path::new(&local_path).parent() {
     let _ = tokio::fs::create_dir_all(parent).await;
   }
+  // A target that already existed is truncated by `create()` below; it must not
+  // be deleted if this download aborts (same rule as uploads).
+  let existed_before = tokio::fs::metadata(&local_path).await.is_ok();
   let mut out = tokio::fs::File::create(&local_path)
     .await
     .map_err(|e| format!("Failed to create local file '{}': {}", local_path, e))?;
 
-  let start = std::time::Instant::now();
-  let mut offset: u64 = 0;
-  // Identity of the remote file from the first attempt. A reconnect that
-  // reports a different size or mtime means the file changed while we were
-  // away: the bytes on disk no longer belong to it, so the download restarts
-  // from zero rather than splicing two versions together.
-  let mut stamp: Option<(u64, Option<u32>)> = None;
-  let mut consecutive_failures = 0u32;
-  let mut attempts = 0u32;
+  let outcome: Result<bool, String> = async {
+    let start = std::time::Instant::now();
+    let mut offset: u64 = 0;
+    // Identity of the remote file from the first attempt. A reconnect that
+    // reports a different size or mtime means the file changed while we were
+    // away: the bytes on disk no longer belong to it, so the download restarts
+    // from zero rather than splicing two versions together.
+    let mut stamp: Option<(u64, Option<u32>)> = None;
+    let mut consecutive_failures = 0u32;
+    let mut attempts = 0u32;
 
-  loop {
-    attempts += 1;
-    // A pause entered before the retry parks here; a cancel aborts.
-    check_pause(&control).await?;
-    let offset_before = offset;
+    loop {
+      attempts += 1;
+      // A pause entered before the retry parks here; a cancel aborts.
+      check_pause(&control).await?;
+      let offset_before = offset;
 
-    let attempt: Result<(), CopyError> = async {
-      let sftp = open_sftp_session(&state, &app, tab_id)
-        .await
-        .map_err(CopyError::Retry)?;
-      let metadata = sftp
-        .metadata(&remote_path)
-        .await
-        .map_err(|e| classify_client_error(e, "Failed to stat remote file"))?;
-      let size = metadata.size.unwrap_or(0);
-      let this_stamp = (size, metadata.mtime);
-      if stamp.is_some_and(|prev| prev != this_stamp || size < offset) {
-        offset = 0;
-        out.set_len(0).await.map_err(|e| {
-          CopyError::Fatal(format!(
-            "Failed to reset local file '{}': {}",
-            local_path, e
-          ))
-        })?;
-      }
-      stamp = Some(this_stamp);
-
-      copy_remote_into_local(
-        &sftp,
-        &remote_path,
-        &mut out,
-        &mut offset,
-        &control,
-        &local_path,
-        |transferred| {
-          let _ = app.emit(
-            "transfer-progress",
-            serde_json::json!({
-              "tabId": tab_id,
-              "op": "download",
-              "filename": &filename,
-              "transferred": transferred,
-              "total": size,
-              "elapsed": start.elapsed().as_millis()
-            }),
-          );
-        },
-      )
-      .await
-    }
-    .await;
-
-    match attempt {
-      Ok(()) => {
-        out
-          .flush()
+      let attempt: Result<(), CopyError> = async {
+        let sftp = open_sftp_session(&state, &app, tab_id)
           .await
-          .map_err(|e| format!("Failed to flush local file '{}': {}", local_path, e))?;
-        return Ok(true);
+          .map_err(CopyError::Retry)?;
+        let metadata = sftp
+          .metadata(&remote_path)
+          .await
+          .map_err(|e| classify_client_error(e, "Failed to stat remote file"))?;
+        let size = metadata.size.unwrap_or(0);
+        let this_stamp = (size, metadata.mtime);
+        if stamp.is_some_and(|prev| prev != this_stamp || size < offset) {
+          offset = 0;
+          out.set_len(0).await.map_err(|e| {
+            CopyError::Fatal(format!(
+              "Failed to reset local file '{}': {}",
+              local_path, e
+            ))
+          })?;
+        }
+        stamp = Some(this_stamp);
+
+        copy_remote_into_local(
+          &sftp,
+          &remote_path,
+          &mut out,
+          &mut offset,
+          &control,
+          &local_path,
+          |transferred| {
+            let _ = app.emit(
+              "transfer-progress",
+              serde_json::json!({
+                "tabId": tab_id,
+                "id": &control.id,
+                "op": "download",
+                "filename": &filename,
+                "transferred": transferred,
+                "total": size,
+                "elapsed": start.elapsed().as_millis()
+              }),
+            );
+          },
+        )
+        .await
       }
-      Err(err) => {
-        let delay = retry_or_give_up(
-          err,
-          offset > offset_before,
-          &mut consecutive_failures,
-          attempts,
-        )?;
-        tokio::time::sleep(delay).await;
+      .await;
+
+      match attempt {
+        Ok(()) => {
+          out
+            .flush()
+            .await
+            .map_err(|e| format!("Failed to flush local file '{}': {}", local_path, e))?;
+          return Ok(true);
+        }
+        Err(err) => {
+          let delay = retry_or_give_up(
+            err,
+            offset > offset_before,
+            &mut consecutive_failures,
+            attempts,
+          )?;
+          tokio::time::sleep(delay).await;
+        }
       }
     }
   }
+  .await;
+
+  // Close the handle before touching the path — Windows refuses to delete an
+  // open file. Cancelling or giving up leaves the target half-written; remove
+  // it only when this download created it.
+  drop(out);
+  if outcome.is_err() {
+    discard_partial_download(std::path::Path::new(&local_path), existed_before).await;
+  }
+  outcome
 }
 
 /// Accept exactly one path component coming from a remote SFTP server.
@@ -779,11 +805,7 @@ pub async fn download_directory(
   local_dir: String,
 ) -> Result<DirDownloadSummary, String> {
   // Set up pause control
-  let control = Arc::new(TransferControl {
-    paused: AtomicBool::new(false),
-    cancelled: AtomicBool::new(false),
-    notify: tokio::sync::Notify::new(),
-  });
+  let control = Arc::new(TransferControl::new());
   {
     let mut controls = state.transfer_controls.lock().map_err(|e| e.to_string())?;
     controls.entry(tab_id).or_default().push(control.clone());
@@ -833,6 +855,7 @@ pub async fn download_directory(
     if let Some(parent) = local_path.parent() {
       let _ = tokio::fs::create_dir_all(parent).await;
     }
+    let existed_before = tokio::fs::metadata(&local_path).await.is_ok();
     let mut out = tokio::fs::File::create(&local_path).await.map_err(|e| {
       format!(
         "Failed to create local file '{}': {}",
@@ -842,76 +865,93 @@ pub async fn download_directory(
     })?;
 
     let local_label = local_path.display().to_string();
-    let mut offset = 0u64;
-    let mut consecutive_failures = 0u32;
-    let mut attempts = 0u32;
-    // Set by a failed attempt so the next pass reconnects before reopening the
-    // remote file — the walk is already done, only the connection is lost.
-    let mut needs_reconnect = false;
-    loop {
-      attempts += 1;
-      check_pause(&control).await?;
-      if needs_reconnect {
-        match open_sftp_session(&state, &app, tab_id).await {
-          Ok(fresh) => sftp = fresh,
-          Err(e) => {
+    let outcome: Result<u64, String> = async {
+      let mut offset = 0u64;
+      let mut consecutive_failures = 0u32;
+      let mut attempts = 0u32;
+      // Set by a failed attempt so the next pass reconnects before reopening
+      // the remote file — the walk is already done, only the connection is lost.
+      let mut needs_reconnect = false;
+      loop {
+        attempts += 1;
+        check_pause(&control).await?;
+        if needs_reconnect {
+          match open_sftp_session(&state, &app, tab_id).await {
+            Ok(fresh) => sftp = fresh,
+            Err(e) => {
+              let delay = retry_or_give_up(
+                CopyError::Retry(e),
+                false,
+                &mut consecutive_failures,
+                attempts,
+              )?;
+              tokio::time::sleep(delay).await;
+              continue;
+            }
+          }
+        }
+        let offset_before = offset;
+        let base_bytes = done_bytes;
+        let result = copy_remote_into_local(
+          &sftp,
+          remote_path,
+          &mut out,
+          &mut offset,
+          &control,
+          &local_label,
+          |transferred| {
+            let _ = app.emit(
+              "transfer-progress",
+              serde_json::json!({
+                "tabId": tab_id,
+                "id": &control.id,
+                "op": "directory",
+                "dirName": dir_name,
+                "filename": rel,
+                "relativePath": rel,
+                "transferred": transferred,
+                "total": size,
+                "doneFiles": done_files,
+                "totalFiles": total_files,
+                "doneBytes": base_bytes + transferred,
+                "totalBytes": total_bytes,
+                "elapsed": start.elapsed().as_millis()
+              }),
+            );
+          },
+        )
+        .await;
+        match result {
+          Ok(()) => return Ok(offset),
+          Err(err) => {
+            needs_reconnect = matches!(err, CopyError::Retry(_));
             let delay = retry_or_give_up(
-              CopyError::Retry(e),
-              false,
+              err,
+              offset > offset_before,
               &mut consecutive_failures,
               attempts,
             )?;
             tokio::time::sleep(delay).await;
-            continue;
           }
         }
       }
-      let offset_before = offset;
-      let base_bytes = done_bytes;
-      let result = copy_remote_into_local(
-        &sftp,
-        remote_path,
-        &mut out,
-        &mut offset,
-        &control,
-        &local_label,
-        |transferred| {
-          let _ = app.emit(
-            "transfer-progress",
-            serde_json::json!({
-              "tabId": tab_id,
-              "op": "directory",
-              "dirName": dir_name,
-              "filename": rel,
-              "relativePath": rel,
-              "transferred": transferred,
-              "total": size,
-              "doneFiles": done_files,
-              "totalFiles": total_files,
-              "doneBytes": base_bytes + transferred,
-              "totalBytes": total_bytes,
-              "elapsed": start.elapsed().as_millis()
-            }),
-          );
-        },
-      )
-      .await;
-      match result {
-        Ok(()) => break,
-        Err(err) => {
-          needs_reconnect = matches!(err, CopyError::Retry(_));
-          let delay = retry_or_give_up(
-            err,
-            offset > offset_before,
-            &mut consecutive_failures,
-            attempts,
-          )?;
-          tokio::time::sleep(delay).await;
-        }
+    }
+    .await;
+
+    drop(out);
+    match outcome {
+      Ok(bytes) => {
+        done_bytes += bytes;
+        done_files += 1;
+      }
+      Err(e) => {
+        // Only the file in flight is incomplete when this aborts; files finished
+        // earlier in the walk are real downloads and stay. The created directory
+        // skeleton is left behind too — part of it may have pre-existed.
+        discard_partial_download(&local_path, existed_before).await;
+        return Err(e);
       }
     }
-    done_bytes += offset;
-    done_files += 1;
   }
 
   Ok(DirDownloadSummary {
@@ -932,11 +972,7 @@ pub async fn upload_file(
   remote_path: String,
 ) -> Result<bool, String> {
   // Set up pause control
-  let control = Arc::new(TransferControl {
-    paused: AtomicBool::new(false),
-    cancelled: AtomicBool::new(false),
-    notify: tokio::sync::Notify::new(),
-  });
+  let control = Arc::new(TransferControl::new());
   {
     let mut controls = state.transfer_controls.lock().map_err(|e| e.to_string())?;
     controls.entry(tab_id).or_default().push(control.clone());
@@ -1001,6 +1037,7 @@ pub async fn upload_file(
         "transfer-progress",
         serde_json::json!({
           "tabId": tab_id,
+          "id": &control.id,
           "op": "upload",
           "filename": &filename,
           "transferred": written,
@@ -1097,11 +1134,7 @@ pub async fn upload_file_bytes(
   file_data: Vec<u8>,
 ) -> Result<bool, String> {
   // Set up pause control
-  let control = Arc::new(TransferControl {
-    paused: AtomicBool::new(false),
-    cancelled: AtomicBool::new(false),
-    notify: tokio::sync::Notify::new(),
-  });
+  let control = Arc::new(TransferControl::new());
   {
     let mut controls = state.transfer_controls.lock().map_err(|e| e.to_string())?;
     controls.entry(tab_id).or_default().push(control.clone());
@@ -1148,6 +1181,7 @@ pub async fn upload_file_bytes(
         "transfer-progress",
         serde_json::json!({
           "tabId": tab_id,
+          "id": &control.id,
           "op": "upload",
           "filename": &filename,
           "transferred": written,
@@ -1231,11 +1265,7 @@ pub async fn delete_file(
 
   if is_dir {
     // Set up pause/cancel control so the directory delete can be aborted.
-    let control = Arc::new(TransferControl {
-      paused: AtomicBool::new(false),
-      cancelled: AtomicBool::new(false),
-      notify: tokio::sync::Notify::new(),
-    });
+    let control = Arc::new(TransferControl::new());
     {
       let mut controls = state.transfer_controls.lock().map_err(|e| e.to_string())?;
       controls.entry(tab_id).or_default().push(control.clone());
@@ -1301,12 +1331,30 @@ mod tests {
   use super::*;
 
   #[test]
-  fn a_cancelled_upload_only_deletes_files_it_created() {
+  fn an_aborted_transfer_only_deletes_files_it_created() {
     // A fresh destination is a half-written file we own: remove it.
     assert!(may_discard_partial(false));
     // `create()` truncated an existing file; deleting it would destroy the
     // user's original data, so the partial content has to stay.
     assert!(!may_discard_partial(true));
+  }
+
+  #[tokio::test]
+  async fn discard_partial_download_removes_only_created_files() {
+    let dir = std::env::temp_dir().join(format!("wrolp-dl-{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+
+    let created = dir.join("created.bin");
+    tokio::fs::write(&created, b"half").await.unwrap();
+    discard_partial_download(&created, false).await;
+    assert!(!tokio::fs::try_exists(&created).await.unwrap());
+
+    let existing = dir.join("existing.bin");
+    tokio::fs::write(&existing, b"original").await.unwrap();
+    discard_partial_download(&existing, true).await;
+    assert!(tokio::fs::try_exists(&existing).await.unwrap());
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
   }
 
   #[test]

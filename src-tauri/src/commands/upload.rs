@@ -93,11 +93,7 @@ pub async fn upload_start(
   batch_id: Option<u64>,
 ) -> Result<u64, String> {
   // Set up pause control (kept registered until `upload_end`).
-  let control = Arc::new(TransferControl {
-    paused: AtomicBool::new(false),
-    cancelled: AtomicBool::new(false),
-    notify: tokio::sync::Notify::new(),
-  });
+  let control = Arc::new(TransferControl::new());
   {
     let mut controls = state.transfer_controls.lock().map_err(|e| e.to_string())?;
     controls.entry(tab_id).or_default().push(control.clone());
@@ -192,11 +188,7 @@ pub async fn target_upload_start(
         written: 0,
         tab_id: None,
         started: std::time::Instant::now(),
-        control: Arc::new(TransferControl {
-          paused: AtomicBool::new(false),
-          cancelled: AtomicBool::new(false),
-          notify: tokio::sync::Notify::new(),
-        }),
+        control: Arc::new(TransferControl::new()),
       },
     );
   Ok(upload_id)
@@ -261,6 +253,7 @@ pub async fn upload_chunk(
         "transfer-progress",
         serde_json::json!({
           "tabId": tab_id,
+          "id": &sess.control.id,
           "op": "upload",
           "filename": &sess.filename,
           "transferred": sess.written,
@@ -921,11 +914,7 @@ pub async fn upload_local_dir(
   remote_dir: String,
 ) -> Result<DirUploadSummary, String> {
   // Set up pause control (registered until this command returns).
-  let control = Arc::new(TransferControl {
-    paused: AtomicBool::new(false),
-    cancelled: AtomicBool::new(false),
-    notify: tokio::sync::Notify::new(),
-  });
+  let control = Arc::new(TransferControl::new());
   {
     let mut controls = state.transfer_controls.lock().map_err(|e| e.to_string())?;
     controls.entry(tab_id).or_default().push(control.clone());
@@ -935,6 +924,9 @@ pub async fn upload_local_dir(
   let sftp = open_sftp_session(&state, &app, tab_id).await?;
   let remote_parent = resolve_sftp_path(&sftp, &remote_dir).await?;
   let dir_key = local_dir.replace('\\', "/");
+  // The closure below is `move`, so the id is cloned out of the control the
+  // command still uses for pause/cancel.
+  let control_id = control.id.clone();
   let start = std::time::Instant::now();
   let on_progress =
     move |rel: &str, done_bytes: u64, total_bytes: u64, done_files: u64, total_files: u64| {
@@ -942,6 +934,7 @@ pub async fn upload_local_dir(
         "transfer-progress",
         serde_json::json!({
           "tabId": tab_id,
+          "id": &control_id,
           "op": "upload-dir",
           "dirName": dir_key,
           "relativePath": rel,
@@ -1419,23 +1412,35 @@ pub async fn get_sftp_user(
 // ==================== Transfer Pause/Resume ====================
 
 #[tauri::command]
-pub async fn pause_transfer(state: tauri::State<'_, AppState>, tab_id: u32) -> Result<(), String> {
+pub async fn pause_transfer(
+  state: tauri::State<'_, AppState>,
+  tab_id: u32,
+  transfer_id: Option<String>,
+) -> Result<(), String> {
   let controls = state.transfer_controls.lock().map_err(|e| e.to_string())?;
   if let Some(list) = controls.get(&tab_id) {
     for ctrl in list {
-      ctrl.paused.store(true, Ordering::SeqCst);
+      if control_selected(ctrl, transfer_id.as_deref()) {
+        ctrl.paused.store(true, Ordering::SeqCst);
+      }
     }
   }
   Ok(())
 }
 
 #[tauri::command]
-pub async fn resume_transfer(state: tauri::State<'_, AppState>, tab_id: u32) -> Result<(), String> {
+pub async fn resume_transfer(
+  state: tauri::State<'_, AppState>,
+  tab_id: u32,
+  transfer_id: Option<String>,
+) -> Result<(), String> {
   let controls = state.transfer_controls.lock().map_err(|e| e.to_string())?;
   if let Some(list) = controls.get(&tab_id) {
     for ctrl in list {
-      ctrl.paused.store(false, Ordering::SeqCst);
-      ctrl.notify.notify_one();
+      if control_selected(ctrl, transfer_id.as_deref()) {
+        ctrl.paused.store(false, Ordering::SeqCst);
+        ctrl.notify.notify_one();
+      }
     }
   }
   Ok(())

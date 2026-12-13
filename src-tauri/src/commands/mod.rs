@@ -218,6 +218,13 @@ pub(crate) fn remove_control(
   list.len() != before
 }
 
+/// Whether a pause/resume request targets this control. No transfer id means
+/// tab-wide (pause/resume every transfer the tab is running); a given id only
+/// matches the one control whose id it carries.
+pub(crate) fn control_selected(control: &TransferControl, transfer_id: Option<&str>) -> bool {
+  transfer_id.map_or(true, |id| control.id == id)
+}
+
 /// RAII guard to remove a transfer control from state on drop.
 ///
 /// `disarm()` transfers that responsibility to a longer-lived owner — a
@@ -533,14 +540,9 @@ pub use window::*;
 #[cfg(test)]
 mod tests {
   use super::*;
-  use std::sync::atomic::AtomicBool;
 
   fn control() -> Arc<TransferControl> {
-    Arc::new(TransferControl {
-      paused: AtomicBool::new(false),
-      cancelled: AtomicBool::new(false),
-      notify: tokio::sync::Notify::new(),
-    })
+    Arc::new(TransferControl::new())
   }
 
   #[test]
@@ -560,6 +562,19 @@ mod tests {
     assert!(!entry_is_ours(Some(6), 5));
     // Session already removed from the map: nobody owns it.
     assert!(!entry_is_ours(None, 5));
+  }
+
+  #[test]
+  fn control_selected_tab_wide_or_by_exact_id() {
+    let a = control();
+    let b = control();
+    assert_ne!(a.id, b.id);
+    // No id: tab-wide, selects every control of the tab.
+    assert!(control_selected(&a, None));
+    assert!(control_selected(&b, None));
+    // A given id only selects the control that carries it.
+    assert!(control_selected(&a, Some(&a.id)));
+    assert!(!control_selected(&a, Some(&b.id)));
   }
 
   #[test]

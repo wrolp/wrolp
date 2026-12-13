@@ -1092,11 +1092,31 @@ pub struct FileMeta {
   pub modified: String,
 }
 
-/// Per-tab transfer pause/resume/cancel control
+/// Per-transfer pause/resume/cancel control
 pub struct TransferControl {
+  /// Unique per in-flight transfer and echoed in `transfer-progress`, so the
+  /// UI can pause/resume one file instead of every transfer in the tab.
+  pub id: String,
   pub paused: AtomicBool,
   pub cancelled: AtomicBool,
   pub notify: tokio::sync::Notify,
+}
+
+impl TransferControl {
+  pub fn new() -> Self {
+    Self {
+      id: uuid::Uuid::new_v4().to_string(),
+      paused: AtomicBool::new(false),
+      cancelled: AtomicBool::new(false),
+      notify: tokio::sync::Notify::new(),
+    }
+  }
+}
+
+impl Default for TransferControl {
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 /// Shareable handle to the transfer-control registry.

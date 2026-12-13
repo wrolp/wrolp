@@ -635,6 +635,32 @@
       }
     }
 
+    // Per-file pause/resume, shown once the row has a backend transfer id.
+    .file-transfer-pause {
+      flex: none;
+      width: 16px;
+      height: 16px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
+      border: none;
+      border-radius: var(--r-1);
+      background: none;
+      color: $text-dim;
+      cursor: pointer;
+
+      svg {
+        width: 11px;
+        height: 11px;
+      }
+
+      &:hover {
+        background: $bg-hover;
+        color: $text-primary;
+      }
+    }
+
     .file-transfer-name {
       font-size: var(--fs-xs);
       color: $text-primary;
@@ -664,6 +690,11 @@
     .file-transfer-meta {
       font-size: var(--fs-xs);
       color: $text-dim;
+      // The line is bytes · speed · elapsed · ETA; a narrow panel clips the
+      // tail instead of wrapping to a second line.
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .file-transfer-error {

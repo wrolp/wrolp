@@ -3,6 +3,10 @@ import { useI18n } from '../i18n'
 import { formatSize } from '../lib/format'
 import {
   useTransferRows,
+  useTransferClock,
+  transferElapsedMs,
+  transferEtaMs,
+  formatDuration,
   updateTransferRows,
   removeTransferRow,
   clearFinishedTransfers,
@@ -10,6 +14,7 @@ import {
 } from '../lib/transferQueue'
 import { pauseTransfer, resumeTransfer, cancelTransfer } from '../commands'
 import { Icon } from './Icon'
+import { EllipsisLine } from './EllipsisLine'
 
 /**
  * The drawer's transfer queue.
@@ -27,9 +32,8 @@ const isLive = (r: TransferRow) => r.status === 'active' || r.status === 'queued
 export const TransferQueue: React.FC = () => {
   const { t } = useI18n()
   const rows = useTransferRows()
+  const now = useTransferClock(rows)
   const [filter, setFilter] = useState<Filter>('all')
-  // Pause is per-tab in the backend, so the queue remembers it per tab too.
-  const [pausedTabs, setPausedTabs] = useState<Set<number>>(new Set())
 
   const counts = useMemo(
     () => ({
@@ -48,17 +52,20 @@ export const TransferQueue: React.FC = () => {
     return rows
   }, [rows, filter])
 
-  const togglePause = async (tabId: number) => {
-    if (pausedTabs.has(tabId)) {
-      setPausedTabs((prev) => {
-        const next = new Set(prev)
-        next.delete(tabId)
-        return next
-      })
-      await resumeTransfer(tabId)
-    } else {
-      setPausedTabs((prev) => new Set(prev).add(tabId))
-      await pauseTransfer(tabId)
+  /** Pause/resume one file: the row carries the backend control id from its
+      progress ticks. The flag lives on the row so the drawer and the file
+      panel show the same paused state. */
+  const togglePause = async (row: TransferRow) => {
+    if (row.tabId == null || row.transferId == null) return
+    const next = !row.paused
+    updateTransferRows((prev) => prev.map((r) => (r.key === row.key ? { ...r, paused: next } : r)))
+    try {
+      if (next) await pauseTransfer(row.tabId, row.transferId)
+      else await resumeTransfer(row.tabId, row.transferId)
+    } catch {
+      updateTransferRows((prev) =>
+        prev.map((r) => (r.key === row.key ? { ...r, paused: !next } : r)),
+      )
     }
   }
 
@@ -133,8 +140,10 @@ export const TransferQueue: React.FC = () => {
       ) : (
         <div className="dq-list">
           {visible.map((row) => {
-            const paused = row.tabId != null && pausedTabs.has(row.tabId)
+            const paused = !!row.paused && isLive(row)
             const pct = row.total > 0 ? Math.min(100, (row.transferred / row.total) * 100) : 0
+            const elapsed = transferElapsedMs(row, now)
+            const eta = transferEtaMs(row)
             return (
               <div key={row.key} className={`dq-row ${row.status}`}>
                 <span className={`dq-dir ${row.op}`}>
@@ -159,13 +168,17 @@ export const TransferQueue: React.FC = () => {
                   <div className="dq-track">
                     <div className="dq-fill" style={{ width: `${pct}%` }} />
                   </div>
-                  <div className="dq-meta">
+                  <EllipsisLine className="dq-meta">
                     {row.total > 0 && (
                       <span>
                         {formatSize(row.transferred)} / {formatSize(row.total)}
                       </span>
                     )}
-                    {row.speed && row.status === 'active' && <span>{row.speed}</span>}
+                    {row.speed && row.status === 'active' && !paused && <span>{row.speed}</span>}
+                    {elapsed != null && (
+                      <span>{t('transferElapsed', { time: formatDuration(elapsed) })}</span>
+                    )}
+                    {eta != null && <span>{t('transferEta', { time: formatDuration(eta) })}</span>}
                     {row.status === 'done' && <span className="dq-ok">✓</span>}
                     {row.status === 'error' && <span className="dq-err">✗ {t('failed')}</span>}
                     {row.status === 'cancelled' && (
@@ -173,20 +186,22 @@ export const TransferQueue: React.FC = () => {
                     )}
                     {row.status === 'queued' && <span>· · ·</span>}
                     {paused && <span>{t('paused')}</span>}
-                  </div>
+                  </EllipsisLine>
                 </div>
                 <div className="dq-right">
                   {isLive(row) && row.tabId != null && (
                     <>
-                      <button
-                        type="button"
-                        className="dq-act"
-                        onClick={() => togglePause(row.tabId!)}
-                        title={paused ? t('resumeTransfers') : t('pauseTransfers')}
-                        aria-label={paused ? t('resumeTransfers') : t('pauseTransfers')}
-                      >
-                        <Icon name={paused ? 'play' : 'pause'} size={13} />
-                      </button>
+                      {row.transferId != null && (
+                        <button
+                          type="button"
+                          className="dq-act"
+                          onClick={() => togglePause(row)}
+                          title={paused ? t('resumeTransfer') : t('pauseTransfer')}
+                          aria-label={paused ? t('resumeTransfer') : t('pauseTransfer')}
+                        >
+                          <Icon name={paused ? 'play' : 'pause'} size={13} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="dq-act"

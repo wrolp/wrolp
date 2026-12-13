@@ -861,12 +861,12 @@ export async function saveLayout(layout: string): Promise<void> {
 
 // ===== Transfer Control =====
 
-export async function pauseTransfer(tabId: number): Promise<void> {
-  await invoke('pause_transfer', { tabId })
+export async function pauseTransfer(tabId: number, transferId?: string): Promise<void> {
+  await invoke('pause_transfer', { tabId, transferId: transferId ?? null })
 }
 
-export async function resumeTransfer(tabId: number): Promise<void> {
-  await invoke('resume_transfer', { tabId })
+export async function resumeTransfer(tabId: number, transferId?: string): Promise<void> {
+  await invoke('resume_transfer', { tabId, transferId: transferId ?? null })
 }
 
 export async function cancelTransfer(tabId: number): Promise<void> {

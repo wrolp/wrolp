@@ -465,8 +465,12 @@ const zh: Partial<Record<TranslationKey, string>> = {
   removeFromList: '从列表中移除',
   pauseTransfers: '暂停传输',
   resumeTransfers: '继续传输',
+  pauseTransfer: '暂停',
+  resumeTransfer: '继续',
   noTransfers: '暂无传输 — 在文件面板里上传或下载即可。',
   transferSummary: '{active} 进行中 · {done} 已完成 · {failed} 失败 · 共 {total}',
+  transferElapsed: '耗时 {time}',
+  transferEta: '剩余约 {time}',
   paused: '已暂停',
   // 双栏文件传输（v8-P5）。
   dualPane: '双栏',
