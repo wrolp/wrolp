@@ -12,7 +12,7 @@ import type {
   TunnelInfo,
 } from '../types'
 import { isWslShell } from '../lib/pasteGuard'
-import { OverlayScroll } from './OverlayScroll'
+import { OverlayScroll, OverlayScrollList } from './OverlayScroll'
 import { isDismissKey } from '../lib/keybindings'
 import {
   saveConnection as saveConn,
@@ -1838,13 +1838,16 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
     const el = vncViaComboRef.current
     if (!el) return
     const r = el.getBoundingClientRect()
-    // Clipping ancestor is the modal itself, not the viewport.
-    const modal = el.closest('.conn-editor-modal') as HTMLElement | null
-    const modalRect = modal?.getBoundingClientRect()
-    const limitTop = Math.max(8, modalRect ? modalRect.top + 8 : 8)
+    // The clipping ancestor is the scrolling body, not the modal: the header
+    // and footer sit between the body's visible edges and the modal's, so a
+    // modal-based measurement let a list run under them with its first or last
+    // rows cut off.
+    const body = el.closest('.conn-editor-body') ?? el.closest('.conn-editor-modal')
+    const bodyRect = body?.getBoundingClientRect()
+    const limitTop = Math.max(8, bodyRect ? bodyRect.top + 8 : 8)
     const limitBottom = Math.min(
       window.innerHeight - 8,
-      modalRect ? modalRect.bottom - 8 : window.innerHeight - 8,
+      bodyRect ? bodyRect.bottom - 8 : window.innerHeight - 8,
     )
     const above = r.top - limitTop
     const below = limitBottom - r.bottom
@@ -1855,11 +1858,6 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   }, [])
   // Group headers toggle their section; a search always shows its matches.
   const [collapsedViaGroups, setCollapsedViaGroups] = useState<Record<string, boolean>>({})
-  // Every open starts at the top — the pinned same-host section lives there.
-  const vncViaListRef = useRef<HTMLUListElement>(null)
-  useEffect(() => {
-    if (showVncViaList) vncViaListRef.current?.scrollTo({ top: 0 })
-  }, [showVncViaList])
   const sshConnections = useMemo(
     () =>
       connections.filter(
@@ -2261,7 +2259,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                       </button>
                     )}
                     {showPortList && filteredSerialPorts.length > 0 && (
-                      <ul className="serial-port-suggestions">
+                      <OverlayScrollList className="serial-port-suggestions">
                         {filteredSerialPorts.map((p) => (
                           <li
                             key={p.name}
@@ -2322,7 +2320,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                         </button>
                       )}
                       {showBaudList && filteredBaudRates.length > 0 && (
-                        <ul className="baud-rate-suggestions">
+                        <OverlayScrollList className="baud-rate-suggestions">
                           {filteredBaudRates.map((b) => (
                             <li
                               key={b.value}
@@ -2923,8 +2921,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                     </button>
                   )}
                   {showVncViaList && (
-                    <ul
-                      ref={vncViaListRef}
+                    <OverlayScrollList
                       className={`serial-port-suggestions vnc-via-suggestions${viaDropUp ? ' drop-up' : ''}`}
                       style={{ maxHeight: viaListMaxH }}
                     >

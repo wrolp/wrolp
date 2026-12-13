@@ -11,8 +11,8 @@ import { useRef, useState, useCallback, useEffect } from 'react'
  *   const { listRef, thumbHeight, thumbTop, showThumb, updateThumb,
  *           onScroll, onThumbMouseDown, onMouseEnter, onMouseLeave } = useCustomScrollbar()
  */
-export function useCustomScrollbar() {
-  const listRef = useRef<HTMLDivElement>(null)
+export function useCustomScrollbar<T extends HTMLElement = HTMLDivElement>() {
+  const listRef = useRef<T>(null)
   const [thumbHeight, setThumbHeight] = useState(0)
   const [thumbTop, setThumbTop] = useState(0)
   const [showThumb, setShowThumb] = useState(false)

@@ -107,11 +107,12 @@ test('a VNC connection can be saved to run through an SSH tunnel', async ({ page
   const suggestions = page.locator('.vnc-via-suggestions')
   await expect(suggestions).toBeVisible()
   // The field sits near the modal's bottom edge: the list must open upward
-  // (drop-up) instead of being clipped by it.
+  // (drop-up). The clipping ancestor is the scrolling body, not the modal —
+  // measuring against the modal let the list run under the header / footer.
   const ulBox = (await suggestions.boundingBox())!
-  const modalBox = (await page.locator('.conn-editor-modal').boundingBox())!
-  expect(ulBox.y).toBeGreaterThanOrEqual(modalBox.y)
-  expect(ulBox.y + ulBox.height).toBeLessThanOrEqual(modalBox.y + modalBox.height + 1)
+  const bodyBox = (await page.locator('.conn-editor-body').boundingBox())!
+  expect(ulBox.y).toBeGreaterThanOrEqual(bodyBox.y)
+  expect(ulBox.y + ulBox.height).toBeLessThanOrEqual(bodyBox.y + bodyBox.height + 1)
   const groupNames = suggestions.locator('.vnc-via-group-name')
   // The same-host SSH connection is pinned in its own top section instead of
   // being buried in its group (Vault has no other members, so it disappears).
@@ -151,6 +152,51 @@ test('a VNC connection can be saved to run through an SSH tunnel', async ({ page
   expect(saved.kind).toBe('vnc')
   expect(saved.vncViaConnectionId).toBe('b2')
   expect(saved.vncViaRemoteHost).toBe('127.0.0.1')
+})
+
+test('the tunnel picker stays inside the scrolled form body', async ({ page }) => {
+  // Short window: the form body scrolls under the header and footer. With the
+  // body scrolled to its end, the picker sits high with little real room
+  // above; measuring against the modal (header included) overshot and let the
+  // list's first rows be clipped by the body's top edge.
+  await page.setViewportSize({ width: 1280, height: 620 })
+  await installTauriMock(page, {
+    connections: [
+      DEMO_CONN,
+      ...Array.from({ length: 18 }, (_, i) => ({
+        id: `j${i}`,
+        name: `Jump ${i}`,
+        host: `j${i}.local`,
+        port: 22,
+        username: 'root',
+        group: 'Jump',
+      })),
+    ],
+    commandSnippets: [],
+  })
+  await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
+  await page.goto('/')
+
+  await page.getByRole('button', { name: 'New SSH connection' }).click()
+  await page.locator('.auth-type-toggle label', { hasText: 'VNC' }).click()
+  await page.locator('.conn-editor-modal input[placeholder="192.168.1.100"]').fill('vnc.local')
+
+  const body = page.locator('.conn-editor-body')
+  await body.evaluate((el) => {
+    el.scrollTop = el.scrollHeight
+  })
+  const viaInput = page.locator('.conn-editor-modal .vnc-via-input')
+  await viaInput.click()
+  const suggestions = page.locator('.vnc-via-suggestions')
+  await expect(suggestions).toBeVisible()
+
+  const box = (await suggestions.boundingBox())!
+  const bodyBox = (await body.boundingBox())!
+  expect(box.y).toBeGreaterThanOrEqual(bodyBox.y)
+  expect(box.y + box.height).toBeLessThanOrEqual(bodyBox.y + bodyBox.height)
+
+  await suggestions.locator('li', { hasText: 'Jump 0' }).click()
+  await expect(viaInput).toHaveValue(/Jump 0/)
 })
 
 test('duplicating an SSH connection keeps it available as a tunnel host', async ({ page }) => {

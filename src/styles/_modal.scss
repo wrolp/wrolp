@@ -618,15 +618,17 @@
       }
     }
 
-    scrollbar-width: thin;
+    // Scrolling goes through the shared JS overlay thumb (OverlayScrollList):
+    // a native bar in this shell is an OS overlay that never paints. The reel
+    // rides a sticky ruler `<li>`, which must not inherit the row layout.
+    > li.overlay-scrollbar {
+      display: block;
+      padding: 0;
+      cursor: default;
 
-    &::-webkit-scrollbar {
-      width: 8px;
-    }
-
-    &::-webkit-scrollbar-thumb {
-      background: rgba($text-primary, 0.25);
-      border-radius: 4px;
+      &:hover {
+        background: transparent;
+      }
     }
 
     &.drop-up {
@@ -693,6 +695,17 @@
         flex-shrink: 0;
         font-size: var(--fs-xs);
         color: $text-secondary;
+      }
+    }
+
+    // Same overlay thumb as the port / tunnel pickers.
+    > li.overlay-scrollbar {
+      display: block;
+      padding: 0;
+      cursor: default;
+
+      &:hover {
+        background: transparent;
       }
     }
   }
