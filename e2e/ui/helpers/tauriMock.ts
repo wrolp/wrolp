@@ -289,6 +289,10 @@ export interface TauriMockOptions {
    * long enough for a spec to feed it `transfer-progress` events.
    */
   holdUpload?: boolean
+  /** Fail the first N upload_file/target_upload_file calls (retry/resume tests). */
+  uploadFailTimes?: number
+  /** Fail the first N download_file/target_download_file calls. */
+  downloadFailTimes?: number
   /**
    * Answer to `git_probe`. Omitted means "git is installed", which is the state a
    * spec needs to reach the repository picker; `{ installed: false }` renders the
@@ -605,6 +609,8 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
     // Commands that can take arbitrarily long (the subnet scan) hold their
     // resolution here so a test can look at the UI while they are still running.
     let finishPendingCall: (() => void) | null = null
+    let remainingUploadFailures = opts.uploadFailTimes ?? 0
+    let remainingDownloadFailures = opts.downloadFailTimes ?? 0
     // Hand-over buffers for float windows (`float_scrollback_put` / `take` and
     // `float_context_put` / `take`), keyed by session tabId.
     const floatScrollback = new Map<number, string>()
@@ -1202,12 +1208,20 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
           }
           case 'download_file':
           case 'target_download_file':
+            if (remainingDownloadFailures > 0) {
+              remainingDownloadFailures -= 1
+              throw new Error('simulated download failure')
+            }
             if (!opts.holdDownload) return true
             return new Promise<boolean>((resolve) => {
               finishPendingCall = () => resolve(true)
             })
           case 'upload_file':
           case 'target_upload_file':
+            if (remainingUploadFailures > 0) {
+              remainingUploadFailures -= 1
+              throw new Error('simulated upload failure')
+            }
             if (!opts.holdUpload) return true
             return new Promise<boolean>((resolve) => {
               finishPendingCall = () => resolve(true)

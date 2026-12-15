@@ -13,6 +13,7 @@ import {
   type TransferRow,
 } from '../lib/transferQueue'
 import { pauseTransfer, resumeTransfer, cancelTransfer } from '../commands'
+import { retryTransferRow } from '../lib/transferRetry'
 import { Icon } from './Icon'
 import { EllipsisLine } from './EllipsisLine'
 
@@ -145,7 +146,11 @@ export const TransferQueue: React.FC = () => {
             const elapsed = transferElapsedMs(row, now)
             const eta = transferEtaMs(row)
             return (
-              <div key={row.key} className={`dq-row ${row.status}`}>
+              <div
+                key={row.key}
+                className={`dq-row ${row.status}${paused ? ' paused' : ''}`}
+                title={row.error ?? undefined}
+              >
                 <span className={`dq-dir ${row.op}`}>
                   <Icon
                     name={row.op === 'download' || row.op === 'directory' ? 'download' : 'upload'}
@@ -212,6 +217,17 @@ export const TransferQueue: React.FC = () => {
                         <Icon name="x" size={13} />
                       </button>
                     </>
+                  )}
+                  {(row.status === 'error' || row.status === 'cancelled') && row.retry && (
+                    <button
+                      type="button"
+                      className="dq-act dq-retry"
+                      onClick={() => void retryTransferRow(row)}
+                      title={row.transferred > 0 ? t('resumeTransfer') : t('retry')}
+                      aria-label={row.transferred > 0 ? t('resumeTransfer') : t('retry')}
+                    >
+                      <Icon name="refresh" size={13} />
+                    </button>
                   )}
                   {!isLive(row) && (
                     <button

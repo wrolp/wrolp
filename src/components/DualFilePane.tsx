@@ -91,6 +91,19 @@ export const DualFilePane: React.FC<DualFilePaneProps> = ({
             speed: '',
             tabId: transferTabId,
             ownerTabId: tabId,
+            retry: item.isDir
+              ? {
+                  kind: 'upload-dir' as const,
+                  target: remoteFs,
+                  localPath: item.path,
+                  remoteDir: dst.path,
+                }
+              : {
+                  kind: 'upload-file' as const,
+                  target: remoteFs,
+                  localPath: item.path,
+                  remotePath: join(dst.path, item.name),
+                },
           }
         : {
             key: item.isDir ? `directory:${item.path}` : `download:${item.path}`,
@@ -102,6 +115,19 @@ export const DualFilePane: React.FC<DualFilePaneProps> = ({
             speed: '',
             tabId: transferTabId,
             ownerTabId: tabId,
+            retry: item.isDir
+              ? {
+                  kind: 'download-dir' as const,
+                  target: remoteFs,
+                  remoteDir: item.path,
+                  localDir: dst.path,
+                }
+              : {
+                  kind: 'download-file' as const,
+                  target: remoteFs,
+                  remotePath: item.path,
+                  localPath: join(dst.path, item.name),
+                },
           }
     })
     addTransferRows(rows)
@@ -122,7 +148,7 @@ export const DualFilePane: React.FC<DualFilePaneProps> = ({
         }
         patchRow(row.key, { status: 'done' })
       } catch (e) {
-        patchRow(row.key, { status: 'error', speed: '' })
+        patchRow(row.key, { status: 'error', speed: '', error: String(e) })
         if (!firstError) firstError = `${item.name}: ${e}`
       }
     }

@@ -50,6 +50,7 @@ import {
   transferEtaMs,
   type TransferRow,
 } from '../lib/transferQueue'
+import { retryTransferRow } from '../lib/transferRetry'
 import { Icon } from './Icon'
 import { FsErrorCard } from './FsErrorCard'
 import { ConfirmDialog } from './ConfirmDialog'
@@ -1158,6 +1159,12 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
           speed: '',
           tabId: sessionTabId ?? undefined,
           ownerTabId: tabId,
+          retry: {
+            kind: 'upload-file',
+            target,
+            localPath,
+            remotePath: join(targetDir, fileName),
+          },
         }
       })
       setTransferRows((prev) => mergeRows(prev, rows))
@@ -1183,7 +1190,13 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
           const cancelled = cancelledKeysRef.current.has(rows[i].key)
           setTransferRows((prev) =>
             prev.map((r) =>
-              r.key === rows[i].key ? { ...r, status: cancelled ? 'cancelled' : 'error' } : r,
+              r.key === rows[i].key
+                ? {
+                    ...r,
+                    status: cancelled ? 'cancelled' : 'error',
+                    error: cancelled ? undefined : String(e),
+                  }
+                : r,
             ),
           )
           if (!cancelled && !firstError) firstError = `Upload ${fileName} failed: ${e}`
@@ -1220,6 +1233,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
           speed: '',
           tabId: sessionTabId ?? undefined,
           ownerTabId: tabId,
+          retry: { kind: 'upload-dir', target, localPath, remoteDir: targetDir },
         }
       })
       setTransferRows((prev) => mergeRows(prev, rows))
@@ -1246,7 +1260,13 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
           const cancelled = cancelledKeysRef.current.has(key)
           setTransferRows((prev) =>
             prev.map((r) =>
-              r.key === key ? { ...r, status: cancelled ? 'cancelled' : 'error' } : r,
+              r.key === key
+                ? {
+                    ...r,
+                    status: cancelled ? 'cancelled' : 'error',
+                    error: cancelled ? undefined : String(e),
+                  }
+                : r,
             ),
           )
           if (!cancelled && !firstError) firstError = `Upload ${rows[i].filename} failed: ${e}`
@@ -1823,7 +1843,13 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
           const cancelled = cancelledKeysRef.current.has(key)
           setTransferRows((prev) =>
             prev.map((r) =>
-              r.key === key ? { ...r, status: cancelled ? 'cancelled' : 'error' } : r,
+              r.key === key
+                ? {
+                    ...r,
+                    status: cancelled ? 'cancelled' : 'error',
+                    error: cancelled ? undefined : String(e),
+                  }
+                : r,
             ),
           )
           if (!cancelled && !firstError) firstError = String(e)
@@ -1870,6 +1896,12 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
               speed: '',
               tabId: sessionTabId ?? undefined,
               ownerTabId: tabId,
+              retry: {
+                kind: 'download-dir',
+                target,
+                remoteDir: node.path,
+                localDir: folder as string,
+              },
             },
           ]),
         )
@@ -1892,7 +1924,13 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
           const cancelled = cancelledKeysRef.current.has(key)
           setTransferRows((prev) =>
             prev.map((r) =>
-              r.key === key ? { ...r, status: cancelled ? 'cancelled' : 'error' } : r,
+              r.key === key
+                ? {
+                    ...r,
+                    status: cancelled ? 'cancelled' : 'error',
+                    error: cancelled ? undefined : String(e),
+                  }
+                : r,
             ),
           )
           if (!cancelled) setError(String(e))
@@ -1917,6 +1955,12 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
               speed: '',
               tabId: sessionTabId ?? undefined,
               ownerTabId: tabId,
+              retry: {
+                kind: 'download-file',
+                target,
+                remotePath: node.path,
+                localPath: filePath as string,
+              },
             },
           ]),
         )
@@ -1934,7 +1978,13 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
           const cancelled = cancelledKeysRef.current.has(key)
           setTransferRows((prev) =>
             prev.map((r) =>
-              r.key === key ? { ...r, status: cancelled ? 'cancelled' : 'error' } : r,
+              r.key === key
+                ? {
+                    ...r,
+                    status: cancelled ? 'cancelled' : 'error',
+                    error: cancelled ? undefined : String(e),
+                  }
+                : r,
             ),
           )
           if (!cancelled) setError(String(e))
@@ -1975,7 +2025,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
 
   const downloadFilesInto = async (items: { file: TreeNode; localPath: string }[]) => {
     setError('')
-    const rows: TransferRow[] = items.map(({ file }) => ({
+    const rows: TransferRow[] = items.map(({ file, localPath }) => ({
       // Key by the remote path so same-named files from different directories
       // each get their own row.
       key: `download:${file.path}`,
@@ -1987,6 +2037,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
       speed: '',
       tabId: sessionTabId ?? undefined,
       ownerTabId: tabId,
+      retry: { kind: 'download-file', target, remotePath: file.path, localPath },
     }))
     setTransferRows((prev) => mergeRows(prev, rows))
     for (let i = 0; i < items.length; i++) {
@@ -2007,7 +2058,13 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
         const cancelled = cancelledKeysRef.current.has(rows[i].key)
         setTransferRows((prev) =>
           prev.map((r) =>
-            r.key === rows[i].key ? { ...r, status: cancelled ? 'cancelled' : 'error' } : r,
+            r.key === rows[i].key
+              ? {
+                  ...r,
+                  status: cancelled ? 'cancelled' : 'error',
+                  error: cancelled ? undefined : String(e),
+                }
+              : r,
           ),
         )
         if (cancelled) continue
@@ -2247,8 +2304,10 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   const allPaused = livePausable.length > 0 && livePausable.every((r) => r.paused)
   useEffect(() => {
     const timers = dismissTimersRef.current
+    // Failed/cancelled rows are actionable (retry/resume), so they stay in the
+    // panel until the user retries them or clears the queue from the drawer.
     const settled = transferRows.filter(
-      (r) => r.ownerTabId === tabId && !isLiveTransfer(r) && !r.dismissed,
+      (r) => r.ownerTabId === tabId && r.status === 'done' && !r.dismissed,
     )
     const settledKeys = new Set(settled.map((r) => r.key))
     // Cancel timers for rows that were removed, restarted, already dropped, or
@@ -2288,6 +2347,24 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
       settledAt.clear()
     }
   }, [])
+  // A retried transfer re-runs from the app-wide queue (possibly from the
+  // drawer with this panel unmounted); refresh the listing it can affect.
+  useEffect(() => {
+    const onFinished = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{
+          ownerTabId?: number
+          target?: TargetRef
+          ok?: boolean
+        }>
+      ).detail
+      if (!detail?.ok || detail.ownerTabId !== tabId) return
+      if (detail.target && JSON.stringify(detail.target) !== targetKey) return
+      void reloadDirectory(currentPath)
+    }
+    window.addEventListener('wrolp-transfer-finished', onFinished)
+    return () => window.removeEventListener('wrolp-transfer-finished', onFinished)
+  }, [tabId, targetKey, currentPath, reloadDirectory])
 
   /* ---- transfers panel drag-to-resize ---- */
   const transfersDragRef = useRef<{ startY: number; startH: number } | null>(null)
@@ -2993,7 +3070,11 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
                     const paused = !!row.paused && isLiveTransfer(row)
                     const eta = transferEtaMs(row)
                     return (
-                      <div key={row.key} className={`file-transfer-row ${row.status}`}>
+                      <div
+                        key={row.key}
+                        className={`file-transfer-row ${row.status}${paused ? ' paused' : ''}`}
+                        title={row.error ?? undefined}
+                      >
                         <div className="file-transfer-info">
                           <div className="file-transfer-name" title={row.filename}>
                             {row.filename}
@@ -3053,6 +3134,17 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
                             onClick={() => togglePauseRow(row)}
                           >
                             <Icon name={paused ? 'play' : 'pause'} />
+                          </button>
+                        )}
+                        {(row.status === 'error' || row.status === 'cancelled') && row.retry && (
+                          <button
+                            type="button"
+                            className="file-transfer-retry"
+                            title={row.transferred > 0 ? t('resumeTransfer') : t('retry')}
+                            aria-label={row.transferred > 0 ? t('resumeTransfer') : t('retry')}
+                            onClick={() => void retryTransferRow(row)}
+                          >
+                            <Icon name="refresh" size={11} />
                           </button>
                         )}
                         {(row.status === 'active' || row.status === 'queued') && (

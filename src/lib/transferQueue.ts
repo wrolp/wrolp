@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 import { listen } from '@tauri-apps/api/event'
+import type { TargetRef } from '../types'
 
 /**
  * The transfer queue.
@@ -14,6 +15,13 @@ import { listen } from '@tauri-apps/api/event'
 
 export type TransferOp = 'upload' | 'download' | 'directory' | 'delete'
 export type TransferStatus = 'queued' | 'active' | 'done' | 'error' | 'cancelled'
+
+/** Serializable recipe for re-running an interrupted transfer from the queue. */
+export type TransferRetry =
+  | { kind: 'upload-file'; target: TargetRef; localPath: string; remotePath: string }
+  | { kind: 'upload-dir'; target: TargetRef; localPath: string; remoteDir: string }
+  | { kind: 'download-file'; target: TargetRef; remotePath: string; localPath: string }
+  | { kind: 'download-dir'; target: TargetRef; remoteDir: string; localDir: string }
 
 /** One row in the transfer list. */
 export interface TransferRow {
@@ -62,6 +70,10 @@ export interface TransferRow {
    * not replay finished rows; the drawer's transfer tab ignores it.
    */
   dismissed?: boolean
+  /** How to re-run this transfer after an error/cancel (absent for delete rows). */
+  retry?: TransferRetry
+  /** Last failure text, shown as the row's tooltip. */
+  error?: string
 }
 
 /** Payload of the backend's `transfer-progress` event. */

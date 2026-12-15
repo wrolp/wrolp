@@ -855,7 +855,8 @@
     }
 
     // Per-file pause/resume, shown once the row has a backend transfer id.
-    .file-transfer-pause {
+    .file-transfer-pause,
+    .file-transfer-retry {
       flex: none;
       width: 16px;
       height: 16px;
@@ -938,6 +939,11 @@
 
     &.cancelled .file-transfer-fill {
       background: $text-dim;
+    }
+
+    &.paused .file-transfer-fill {
+      animation-play-state: paused;
+      opacity: 0.55;
     }
   }
 
