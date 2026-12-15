@@ -22,13 +22,21 @@
   overflow: hidden;
   position: relative;
   border-top: 1px solid $border;
-  transition:
-    box-shadow var(--d-2),
-    border-color var(--d-2);
+  transition: border-color var(--d-2);
 
   &.drag-over {
-    box-shadow: inset 0 0 0 2px $accent-hover;
     border-top-color: $accent-hover;
+
+    // An inset box-shadow paints under child backgrounds, so the opaque path
+    // bar hid the two side edges. The overlay keeps the ring above every row.
+    &::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border: 2px solid $accent-hover;
+      pointer-events: none;
+      z-index: 60;
+    }
   }
 
   // The header itself is `.panel-head.sec` now, and its buttons are `.icon-btn`s,
