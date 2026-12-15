@@ -143,6 +143,8 @@ interface FilePanelProps {
   onEditFile?: (target: TargetRef, path: string) => void
   /** Label of the currently connected server (host:port), shown in the header. */
   serverLabel?: string
+  /** Username the current file target authenticates as, shown in the toolbar. */
+  currentUser?: string | null
   /**
    * Which remote filesystem this panel operates on. Defaults to the tab's main
    * session (`{ kind: 'session', tabId }`). Non-session targets disable
@@ -418,6 +420,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
     onFileModeChange,
     onSelectTarget,
     serverLabel,
+    currentUser = null,
     onBrowseChange,
     showTransfers = true,
   },
@@ -2609,6 +2612,21 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
                   <Icon name="undo" />
                 </button>
               </>
+            ) : currentUser ? (
+              <button
+                type="button"
+                className="file-sftp-user file-sftp-user-btn"
+                title={`${t('currentUser')}: ${currentUser} — ${t('switchSftpUser')}`}
+                aria-label={t('switchSftpUser')}
+                aria-expanded={showSwitchUser}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setShowSwitchUser(!showSwitchUser)
+                }}
+              >
+                <Icon name="user" size={12} />
+                <span className="file-sftp-user-name">{currentUser}</span>
+              </button>
             ) : (
               <button
                 type="button"
@@ -2624,6 +2642,12 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
                 <Icon name="user" />
               </button>
             ))}
+          {sessionTabId == null && currentUser && (
+            <span className="file-sftp-user" title={`${t('currentUser')}: ${currentUser}`}>
+              <Icon name="user" size={12} />
+              <span className="file-sftp-user-name">{currentUser}</span>
+            </span>
+          )}
           <button
             type="button"
             className="icon-btn"

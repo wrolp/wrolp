@@ -103,6 +103,7 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
+    max-width: 100px;
     font-size: var(--fs-xs);
     color: var(--accent-soft-40);
     background: rgba($accent, 0.12);
@@ -110,6 +111,22 @@
     border-radius: var(--r-1);
     padding: 0 5px;
     line-height: 1.4;
+    white-space: nowrap;
+  }
+
+  .file-sftp-user-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .file-sftp-user-btn {
+    cursor: pointer;
+    font-family: inherit;
+
+    &:hover {
+      background: rgba($accent, 0.2);
+    }
   }
 
   // Local toast anchored just below the header and the tools row (both positioned

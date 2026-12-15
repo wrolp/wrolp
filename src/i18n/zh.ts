@@ -522,6 +522,7 @@ const zh: Partial<Record<TranslationKey, string>> = {
   fileShowPermissions: '显示权限',
   filePermissions: '权限',
   fileDateUnknown: '未知日期',
+  currentUser: '当前用户',
   fileMoveConflict: '无法移动“{name}”：目标文件夹中已存在同名项目',
   fileMovedTo: '已将“{name}”移动到 {dest}',
   fileMovedCount: '已将 {count} 个项目移动到 {dest}',

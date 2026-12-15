@@ -533,6 +533,7 @@ const en = {
   fileShowPermissions: 'Show permissions',
   filePermissions: 'Permissions',
   fileDateUnknown: 'Unknown date',
+  currentUser: 'Current user',
   fileMoveConflict:
     'Cannot move "{name}": an item with the same name already exists in the target folder',
   fileMovedTo: 'Moved "{name}" to {dest}',

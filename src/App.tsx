@@ -10106,6 +10106,28 @@ export default function App() {
                           : 'WSL'
                         : undefined
                   : hostLabel
+                const fileConn = fileTarget
+                  ? fileTarget.kind === 'session' ||
+                    fileTarget.kind === 'local' ||
+                    fileTarget.kind === 'wsl'
+                    ? (() => {
+                        const tId = fileTarget.tabId
+                        const t = tabs.find((x) => x.tabId === tId)
+                        return t?.connectionId
+                          ? connections.find((c) => c.id === t.connectionId)
+                          : undefined
+                      })()
+                    : fconn
+                  : fconn
+                const currentUser = fileTarget
+                  ? fileTarget.kind === 'jumpRemote' || fileTarget.kind === 'dockerSsh'
+                    ? fileTarget.auth.username
+                    : fileTarget.kind === 'docker' || fileTarget.kind === 'dockerLocal'
+                      ? (fileTarget.user ?? undefined)
+                      : fileTarget.kind === 'k8sPod'
+                        ? undefined
+                        : fileConn?.username
+                  : fileConn?.username
                 return (
                   <FilePanel
                     key={fileTarget ? JSON.stringify(fileTarget) : 'session'}
@@ -10114,6 +10136,7 @@ export default function App() {
                     isConnected={true}
                     hasSession={sessionConnected}
                     serverLabel={serverLabel}
+                    currentUser={currentUser}
                     defaultPath={
                       isDockerTarget(fileTarget) || fileTarget?.kind === 'k8sPod'
                         ? '/'
