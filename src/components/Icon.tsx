@@ -56,6 +56,8 @@ export type IconName =
   // AI chat's "Chat only" mode: a conversation, explicitly without shell tools.
   | 'messageSquare'
   | 'chevronDown'
+  // File panel sort control (lucide arrow-up-down).
+  | 'sort'
   | 'settings'
   | 'externalLink'
   | 'minimize'
@@ -466,6 +468,15 @@ const PATHS: Record<IconName, ReactNode> = {
   messageSquare: <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />,
   // lucide: chevron-down
   chevronDown: <path d="m6 9 6 6 6-6" />,
+  // lucide: arrow-up-down
+  sort: (
+    <>
+      <path d="m21 16-4 4-4-4" />
+      <path d="M17 20V4" />
+      <path d="m3 8 4-4 4 4" />
+      <path d="M7 4v16" />
+    </>
+  ),
   // lucide: settings
   settings: (
     <>

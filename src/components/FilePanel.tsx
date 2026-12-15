@@ -53,6 +53,20 @@ import { FsErrorCard } from './FsErrorCard'
 import { ConfirmDialog } from './ConfirmDialog'
 import { EllipsisLine } from './EllipsisLine'
 import { isTransientFsError } from '../lib/fsError'
+import {
+  formatFileDate,
+  formatFileDateFull,
+  formatFilePermissions,
+  parseFileModified,
+} from '../lib/fileDate'
+import {
+  loadFileSort,
+  saveFileSort,
+  sortFileNodes,
+  type FileSortKey,
+  type FileSortState,
+} from '../lib/fileSort'
+import { loadFileViewPrefs, saveFileViewPrefs, type FileViewPrefs } from '../lib/fileView'
 import { useI18n } from '../i18n'
 
 /** How many file transfers run at once for a multi-file upload batch. */
@@ -236,6 +250,37 @@ function resolveListedDir(currentPath: string, tree: TreeNode[]): string {
 
 const INTERNAL_DRAG_MIME = 'application/x-wrolp-file'
 
+let nameMeasureCanvas: HTMLCanvasElement | null = null
+const nameWidthCache = new Map<string, number>()
+
+function treeNameFontSpec(): string {
+  const root = getComputedStyle(document.documentElement)
+  const fsUi = parseFloat(root.getPropertyValue('--fs-ui').trim())
+  const size = (Number.isFinite(fsUi) ? fsUi : 12.5) - 0.5
+  const family = getComputedStyle(document.body).fontFamily || 'sans-serif'
+  return `${size}px ${family}`
+}
+
+// Natural width of a name in the row font, so metadata yields space before the
+// filename ellipsizes. Small cushion absorbs subpixel/kerning differences.
+function measureTreeNameWidth(name: string, font: string): number {
+  if (!name) return 0
+  const key = `${font}|${name}`
+  const hit = nameWidthCache.get(key)
+  if (hit != null) return hit
+  if (!nameMeasureCanvas) nameMeasureCanvas = document.createElement('canvas')
+  const ctx = nameMeasureCanvas.getContext('2d')
+  let width = name.length * 6
+  if (ctx) {
+    ctx.font = font
+    width = Math.ceil(ctx.measureText(name).width)
+  }
+  const value = width + 2
+  if (nameWidthCache.size > 2000) nameWidthCache.clear()
+  nameWidthCache.set(key, value)
+  return value
+}
+
 function pathKey(p: string): string {
   const n = normalizePath(p)
   return /^[A-Za-z]:\//.test(n) ? n.toLowerCase() : n
@@ -270,8 +315,6 @@ function hasInternalDragType(e: React.DragEvent): boolean {
   const types = e.dataTransfer?.types
   return types ? Array.from(types).includes(INTERNAL_DRAG_MIME) : false
 }
-
-
 
 // True when `dir` is the directory the *top-level* listing was read from.
 //
@@ -519,6 +562,12 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   // whether switching roots is intended.
   const [outsideRootPrompt, setOutsideRootPrompt] = useState<string | null>(null)
   const [tree, setTree] = useState<TreeNode[]>([])
+  const [fileSort, setFileSort] = useState<FileSortState>(() => loadFileSort())
+  const [fileViewPrefs, setFileViewPrefs] = useState<FileViewPrefs>(() => loadFileViewPrefs())
+  const [sortOpen, setSortOpen] = useState(false)
+  const [sortPos, setSortPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
+  const sortBtnRef = useRef<HTMLButtonElement>(null)
+  const [panelWidth, setPanelWidth] = useState(0)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   // First load of a target: retries stay silent behind a "Loading…" placeholder, so
@@ -604,6 +653,61 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   const panelRef = useRef<HTMLDivElement>(null)
   const contextMenuRef = useRef<HTMLDivElement>(null)
   const [contextMenuStyle, setContextMenuStyle] = useState<React.CSSProperties>({})
+
+  // The date column is shown only when a row still has room for a readable
+  // filename after the fixed metadata columns; resizing the sidebar re-evaluates.
+  useEffect(() => {
+    const el = panelRef.current
+    if (!el) return
+    const update = () => setPanelWidth(el.getBoundingClientRect().width)
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  // Close the sort menu on outside click / Escape.
+  useEffect(() => {
+    if (!sortOpen) return
+    const close = () => setSortOpen(false)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSortOpen(false)
+    }
+    document.addEventListener('click', close)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('click', close)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [sortOpen])
+
+  const sortedTree = useMemo(() => sortFileNodes(tree, fileSort), [tree, fileSort])
+
+  const updateFileSort = (next: FileSortState) => {
+    setFileSort(next)
+    saveFileSort(next)
+  }
+
+  const updateFileViewPrefs = (next: FileViewPrefs) => {
+    setFileViewPrefs(next)
+    saveFileViewPrefs(next)
+  }
+
+  const toggleSortMenu = () => {
+    if (!sortOpen) {
+      const rect = sortBtnRef.current?.getBoundingClientRect()
+      if (rect) {
+        setSortPos({
+          x: Math.max(8, Math.min(window.innerWidth - 180, rect.right - 170)),
+          y: rect.bottom + 4,
+        })
+      }
+    }
+    setSortOpen((v) => !v)
+  }
+
+  const sortKeyLabel = (key: FileSortKey) =>
+    key === 'name' ? t('fileSortName') : key === 'size' ? t('fileSortSize') : t('fileSortModified')
   const [sftpUser, setSftpUser] = useState<string | null>(null)
   const [showSwitchUser, setShowSwitchUser] = useState(false)
   const [switchUsername, setSwitchUsername] = useState('')
@@ -627,11 +731,11 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
     // the panel keeps displaying (and navigating from) the path it was given.
     let path = currentPath
     if (path.length === 0) {
-      const first = tree.find((n) => n.path.includes('/'))
+      const first = sortedTree.find((n) => n.path.includes('/'))
       if (first) path = getParentDir(first.path)
     }
     const selected = [...selPaths].map((p) => {
-      const node = findNode(tree, p)
+      const node = findNode(sortedTree, p)
       return {
         path: p,
         name: node?.name ?? p.split('/').filter(Boolean).pop() ?? p,
@@ -639,7 +743,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
       }
     })
     report({ path, selected })
-  }, [currentPath, selPaths, tree])
+  }, [currentPath, selPaths, sortedTree])
 
   /* ---- sync ---- */
   const syncRef = useRef(syncEnabled)
@@ -1519,9 +1623,9 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
         if (n.children) collect(n.children)
       }
     }
-    collect(tree)
+    collect(sortedTree)
     return out
-  }, [selPaths, tree])
+  }, [selPaths, sortedTree])
 
   // All selected non-directory nodes (used for multi-file download).
   const selectedFiles = useMemo(() => selectedNodes.filter((n) => !n.isDir), [selectedNodes])
@@ -1916,13 +2020,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   // what gives "up" a parent to offer: without it the panel opens on a path with
   // no recoverable ancestry and the button is grey from the very first frame.
   // `onBrowseChange` above already does this to name a transfer destination.
-  const browsePath = (() => {
-    const norm = normalizePath(currentPath)
-    // Already absolute — a POSIX path or a Windows `C:/…`; nothing to recover.
-    if (norm.startsWith('/') || /^[A-Za-z]:\//.test(norm)) return norm
-    const first = tree.find((n) => n.path.includes('/'))
-    return first ? normalizePath(getParentDir(first.path)) : norm
-  })()
+  const browsePath = resolveListedDir(currentPath, tree)
 
   // Where "up" leads, or `null` when there is nowhere to go — a filesystem root:
   // "/", home ("." — the shell resolves it) and a Windows drive root, whose parent
@@ -2217,12 +2315,76 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   }
 
   /* ---- recursive render ---- */
+  // Only Linux/Unix targets expose real permission bits: the local Windows
+  // target reports placeholders and FTP listings carry none.
+  const showPermissions =
+    fileViewPrefs.showPermissions && target.kind !== 'local' && target.kind !== 'ftp'
+  const SIZE_COL_W = 44
+  const META_COL_W = 68
+  const META_MIN_W = 34
+  const COL_GAP = 6
+  const treeNameFont = typeof document !== 'undefined' ? treeNameFontSpec() : '12px sans-serif'
+
+  const visibleRows = useMemo(() => {
+    const out: Array<{ node: TreeNode; depth: number; padLeft: number; nameW: number }> = []
+    const walk = (nodes: TreeNode[], depth: number) => {
+      for (const node of nodes) {
+        const padLeft = 8 + depth * 14
+        out.push({ node, depth, padLeft, nameW: measureTreeNameWidth(node.name, treeNameFont) })
+        if (node.expanded && node.children) walk(node.children, depth + 1)
+      }
+    }
+    walk(sortedTree, 0)
+    return out
+  }, [sortedTree, treeNameFont])
+
+  // Keep the longest visible name (plus its indentation) whole, then divide the
+  // remaining width into aligned columns. Permissions and date are one visual
+  // pair: both truncate to the same width, and both disappear together when even
+  // their minimum width no longer fits.
+  const maxNameNeed = visibleRows.reduce(
+    (max, r) => Math.max(max, r.padLeft + 12 + 18 + COL_GAP + r.nameW),
+    8 + 12 + 18 + COL_GAP + 64,
+  )
+  let colSpare = panelWidth - maxNameNeed
+  const hasFiles = visibleRows.some((r) => !r.node.isDir)
+  const showSizeCol = hasFiles && colSpare >= SIZE_COL_W + COL_GAP
+  if (showSizeCol) colSpare -= SIZE_COL_W + COL_GAP
+  const dateEligible = fileViewPrefs.showDate
+  const permEligible = showPermissions
+  let permColW = 0
+  let dateColW = 0
+  if (permEligible && dateEligible) {
+    const w = Math.min(META_COL_W, Math.floor((colSpare - 2 * COL_GAP) / 2))
+    if (w >= META_MIN_W) {
+      permColW = w
+      dateColW = w
+    }
+  } else if (dateEligible) {
+    const w = Math.min(META_COL_W, colSpare - COL_GAP)
+    if (w >= META_MIN_W) dateColW = w
+  } else if (permEligible) {
+    const w = Math.min(META_COL_W, colSpare - COL_GAP)
+    if (w >= META_MIN_W) permColW = w
+  }
+  const showPermCol = permColW > 0
+  const showDateCol = dateColW > 0
+
   const renderNodes = (nodes: TreeNode[], depth: number): ReactNode[] => {
-    return nodes.map((node) => (
-      <div key={node.path}>
-        <div
-          className={`tree-row ${selPaths.has(node.path) ? 'selected' : ''} ${node.isDir ? 'dir' : 'file'} ${dropTargetPath === node.path ? 'drop-target' : ''} ${copiedNode && copiedNode.path === node.path ? 'copied' : ''} ${draggingPaths.has(node.path) ? 'dragging' : ''}`}
-          style={{ paddingLeft: 8 + depth * 14 }}
+    return nodes.map((node) => {
+      const padLeft = 8 + depth * 14
+      const perm = showPermissions ? formatFilePermissions(node.mode, node.isDir) : null
+      const modifiedMs = parseFileModified(node.modified)
+      const childCounts =
+        node.isDir && node.children
+          ? `${t('dirCount', { n: node.children.filter((c) => c.isDir).length })} · ${t('fileCount', { n: node.children.filter((c) => !c.isDir).length })}`
+          : ''
+      const rowTitle = childCounts ? `${node.path}\n${childCounts}` : node.path
+      return (
+        <div key={node.path}>
+          <div
+            className={`tree-row ${selPaths.has(node.path) ? 'selected' : ''} ${node.isDir ? 'dir' : 'file'} ${dropTargetPath === node.path ? 'drop-target' : ''} ${copiedNode && copiedNode.path === node.path ? 'copied' : ''} ${draggingPaths.has(node.path) ? 'dragging' : ''}`}
+            style={{ paddingLeft: padLeft }}
             draggable
             onDragStart={(e) => {
               const selected = selPaths.has(node.path)
@@ -2261,51 +2423,68 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
               clearDragGhost()
               clearDragHighlight()
             }}
-          onClick={(e) => handleNodeClick(node, e)}
-          onDoubleClick={(e) => handleNodeDoubleClick(node, e)}
-          onContextMenu={(e) => {
-            e.preventDefault()
-            e.stopPropagation()
-            // Right-click on a node: select it (if not already selected) so
-            // "Download N files" always targets the right-clicked item too.
-            setSelPaths((prev) => (prev.has(node.path) ? prev : new Set([node.path])))
-            setContextMenu({ x: e.clientX, y: e.clientY, node })
-          }}
-          // Drop-target resolution lives in the panel's native dragover/drop
-          // listeners (React synthetic events never reach here because the
-          // native listener stops propagation). Only the data attribute is used.
-          data-dir-path={node.isDir ? node.path : undefined}
-          title={node.path}
-        >
-          <span className="tree-icon">
-            {node.isDir ? (
-              <Icon name={node.expanded ? 'folderOpen' : 'folder'} />
-            ) : (
-              <Icon name="file" />
+            onClick={(e) => handleNodeClick(node, e)}
+            onDoubleClick={(e) => handleNodeDoubleClick(node, e)}
+            onContextMenu={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              // Right-click on a node: select it (if not already selected) so
+              // "Download N files" always targets the right-clicked item too.
+              setSelPaths((prev) => (prev.has(node.path) ? prev : new Set([node.path])))
+              setContextMenu({ x: e.clientX, y: e.clientY, node })
+            }}
+            // Drop-target resolution lives in the panel's native dragover/drop
+            // listeners (React synthetic events never reach here because the
+            // native listener stops propagation). Only the data attribute is used.
+            data-dir-path={node.isDir ? node.path : undefined}
+            title={rowTitle}
+          >
+            <span className="tree-icon">
+              {node.isDir ? (
+                <Icon name={node.expanded ? 'folderOpen' : 'folder'} />
+              ) : (
+                <Icon name="file" />
+              )}
+            </span>
+            <span className="tree-name">{node.name}</span>
+            {copiedNode && copiedNode.path === node.path && (
+              <span className="tree-copied-badge" title="Copied — ready to paste">
+                copied
+              </span>
             )}
-          </span>
-          <span className="tree-name">{node.name}</span>
-          {copiedNode && copiedNode.path === node.path && (
-            <span className="tree-copied-badge" title="Copied — ready to paste">
-              copied
-            </span>
-          )}
-          {node.isDir && node.children && (
-            <span className="tree-size tree-count">
-              {t('dirCount', { n: node.children.filter((c) => c.isDir).length })} ·{' '}
-              {t('fileCount', { n: node.children.filter((c) => !c.isDir).length })}
-            </span>
-          )}
-          {node.isDir ? null : <span className="tree-size">{formatSize(node.size)}</span>}
-          {node.loading && (
-            <span className="tree-spinner">
-              <Icon name="refresh" className="spin" />
-            </span>
-          )}
+            {showSizeCol && (
+              <span className="tree-size" style={{ width: SIZE_COL_W }}>
+                {node.isDir ? '' : formatSize(node.size)}
+              </span>
+            )}
+            {showPermCol && (
+              <span
+                className="tree-perm"
+                style={{ width: permColW }}
+                title={perm ? t('filePermissions') : undefined}
+              >
+                {perm ?? ''}
+              </span>
+            )}
+            {showDateCol && (
+              <span
+                className="tree-date"
+                style={{ width: dateColW }}
+                title={modifiedMs != null ? formatFileDateFull(modifiedMs) : t('fileDateUnknown')}
+              >
+                {formatFileDate(modifiedMs)}
+              </span>
+            )}
+            {node.loading && (
+              <span className="tree-spinner">
+                <Icon name="refresh" className="spin" />
+              </span>
+            )}
+          </div>
+          {node.expanded && node.children && renderNodes(node.children, depth + 1)}
         </div>
-        {node.expanded && node.children && renderNodes(node.children, depth + 1)}
-      </div>
-    ))
+      )
+    })
   }
 
   // The local pane's `currentPath` is the empty string (see `browsePath`), and an
@@ -2330,7 +2509,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
       if (n.children) countSelection(n.children)
     }
   }
-  countSelection(tree)
+  countSelection(sortedTree)
 
   return (
     <div
@@ -2603,6 +2782,20 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
                 <Icon name="pin" />
               </span>
             )}
+            <button
+              ref={sortBtnRef}
+              type="button"
+              className={`file-path-sort${sortOpen ? ' open' : ''}`}
+              title={`${t('fileSort')}: ${sortKeyLabel(fileSort.key)} ${fileSort.dir === 'asc' ? '↑' : '↓'}`}
+              aria-label={t('fileSort')}
+              onClick={(e) => {
+                e.stopPropagation()
+                toggleSortMenu()
+              }}
+            >
+              <Icon name="sort" size={12} />
+              <span className="file-path-sort-dir">{fileSort.dir === 'asc' ? '↑' : '↓'}</span>
+            </button>
             <span
               className={`file-path-up${upTarget ? '' : ' disabled'}`}
               onClick={upTarget ? navigateUp : undefined}
@@ -2657,7 +2850,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
               {error && !booting && (
                 <FsErrorCard message={error} onRetry={() => void loadRootDir(currentPath)} />
               )}
-              {!loading && !booting && renderNodes(tree, 0)}
+              {!loading && !booting && renderNodes(sortedTree, 0)}
               {!loading && !booting && tree.length === 0 && !error && (
                 <div className="file-empty">{t('emptyDirectory')}</div>
               )}
@@ -2972,6 +3165,88 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
                 <span className={`docker-state ${c.state}`}>{c.state}</span>
               </div>
             ))}
+        </div>
+      )}
+
+      {/* Sort menu */}
+      {sortOpen && (
+        <div
+          className="context-menu file-sort-menu"
+          style={{ left: sortPos.x, top: sortPos.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {(['name', 'size', 'modified'] as const).map((key) => (
+            <div
+              key={key}
+              className={`context-menu-item${fileSort.key === key ? ' active' : ''}`}
+              onClick={() => {
+                updateFileSort({
+                  key,
+                  dir: fileSort.key === key ? (fileSort.dir === 'asc' ? 'desc' : 'asc') : 'asc',
+                })
+                setSortOpen(false)
+              }}
+            >
+              <span className="file-sort-check">
+                {fileSort.key === key ? <Icon name="check" size={12} /> : null}
+              </span>
+              {sortKeyLabel(key)}
+            </div>
+          ))}
+          <div className="context-menu-divider" />
+          <div
+            className={`context-menu-item${fileSort.dir === 'asc' ? ' active' : ''}`}
+            onClick={() => {
+              updateFileSort({ ...fileSort, dir: 'asc' })
+              setSortOpen(false)
+            }}
+          >
+            <span className="file-sort-check">
+              {fileSort.dir === 'asc' ? <Icon name="check" size={12} /> : null}
+            </span>
+            {t('fileSortAsc')}
+          </div>
+          <div
+            className={`context-menu-item${fileSort.dir === 'desc' ? ' active' : ''}`}
+            onClick={() => {
+              updateFileSort({ ...fileSort, dir: 'desc' })
+              setSortOpen(false)
+            }}
+          >
+            <span className="file-sort-check">
+              {fileSort.dir === 'desc' ? <Icon name="check" size={12} /> : null}
+            </span>
+            {t('fileSortDesc')}
+          </div>
+          <div className="context-menu-divider" />
+          <div
+            className={`context-menu-item${fileViewPrefs.showDate ? ' active' : ''}`}
+            onClick={() =>
+              updateFileViewPrefs({
+                ...fileViewPrefs,
+                showDate: !fileViewPrefs.showDate,
+              })
+            }
+          >
+            <span className="file-sort-check">
+              {fileViewPrefs.showDate ? <Icon name="check" size={12} /> : null}
+            </span>
+            {t('fileShowDate')}
+          </div>
+          <div
+            className={`context-menu-item${fileViewPrefs.showPermissions ? ' active' : ''}`}
+            onClick={() =>
+              updateFileViewPrefs({
+                ...fileViewPrefs,
+                showPermissions: !fileViewPrefs.showPermissions,
+              })
+            }
+          >
+            <span className="file-sort-check">
+              {fileViewPrefs.showPermissions ? <Icon name="check" size={12} /> : null}
+            </span>
+            {t('fileShowPermissions')}
+          </div>
         </div>
       )}
 

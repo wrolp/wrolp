@@ -52,6 +52,19 @@
   }
 }
 
+// Sort menu shown from the path bar control.
+.file-sort-menu {
+  min-width: 168px;
+
+  .file-sort-check {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 12px;
+    flex-shrink: 0;
+  }
+}
+
 .file-panel {
   display: flex;
   flex-direction: column;
@@ -289,9 +302,35 @@
       }
     }
 
+    .file-path-sort {
+      display: inline-flex;
+      align-items: center;
+      gap: 1px;
+      margin-left: auto;
+      padding: 1px 4px;
+      border: 0;
+      border-radius: var(--r-1);
+      background: transparent;
+      color: $text-secondary;
+      cursor: pointer;
+      flex-shrink: 0;
+      line-height: 1;
+
+      &:hover,
+      &.open {
+        background: $bg-hover;
+        color: $text-primary;
+      }
+    }
+
+    .file-path-sort-dir {
+      font-size: var(--fs-xs);
+      line-height: 1;
+    }
+
     // Parent button sits at the right edge of the path bar.
     .file-path-up {
-      margin-left: auto;
+      margin-left: 0;
     }
 
     .file-path-up.disabled {
@@ -445,8 +484,32 @@
 
     .tree-size {
       flex-shrink: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: right;
       font-size: var(--fs-xs);
       color: $text-muted;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .tree-perm,
+    .tree-date {
+      flex-shrink: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-size: var(--fs-xs);
+      color: $text-muted;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .tree-perm {
+      font-family: var(--font-mono, monospace);
+    }
+
+    .tree-date {
+      text-align: right;
     }
 
     .tree-spinner {
