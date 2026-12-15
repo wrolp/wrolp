@@ -555,6 +555,10 @@ impl RemoteFs for SftpFs {
       }
       data.extend_from_slice(&buf[..n]);
     }
+    file
+      .close()
+      .await
+      .map_err(|e| format!("Failed to close '{}': {}", path, e))?;
     Ok(data)
   }
 
@@ -568,6 +572,14 @@ impl RemoteFs for SftpFs {
       .write_all(data)
       .await
       .map_err(|e| format!("Failed to write to '{}': {}", path, e))?;
+    // `write_all` only queues SFTP write requests; closing awaits every
+    // write acknowledgement and the close reply. Dropping the File instead
+    // would return early and let the caller tear down the session with
+    // unacknowledged writes — copy/paste produced truncated files that way.
+    file
+      .close()
+      .await
+      .map_err(|e| format!("Failed to close '{}': {}", path, e))?;
     Ok(())
   }
 
@@ -829,4 +841,111 @@ pub async fn download_dir_recursive(
     done_bytes,
     skipped,
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use russh_sftp::protocol::{FileAttributes, Handle, OpenFlags, Status, StatusCode};
+  use russh_sftp::server::{Handler, StatusReply};
+  use std::sync::atomic::{AtomicBool, Ordering};
+  use std::sync::Mutex;
+  use std::time::Duration;
+
+  #[derive(Debug)]
+  struct TestSftpError(StatusReply);
+
+  impl From<TestSftpError> for StatusReply {
+    fn from(value: TestSftpError) -> Self {
+      value.0
+    }
+  }
+
+  struct SlowWriteServer {
+    data: Arc<Mutex<Vec<u8>>>,
+    closed: Arc<AtomicBool>,
+  }
+
+  impl Handler for SlowWriteServer {
+    type Error = TestSftpError;
+
+    fn unimplemented(&self) -> Self::Error {
+      TestSftpError(StatusReply::new(StatusCode::OpUnsupported))
+    }
+
+    async fn open(
+      &mut self,
+      id: u32,
+      _filename: String,
+      _pflags: OpenFlags,
+      _attrs: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+      Ok(Handle {
+        id,
+        handle: "test-handle".into(),
+      })
+    }
+
+    async fn write(
+      &mut self,
+      id: u32,
+      _handle: String,
+      offset: u64,
+      data: Vec<u8>,
+    ) -> Result<Status, Self::Error> {
+      tokio::time::sleep(Duration::from_millis(60)).await;
+      let mut buf = self.data.lock().unwrap();
+      let start = offset as usize;
+      let end = start + data.len();
+      if buf.len() < end {
+        buf.resize(end, 0);
+      }
+      buf[start..end].copy_from_slice(&data);
+      Ok(Status {
+        id,
+        status_code: StatusCode::Ok,
+        error_message: "Ok".into(),
+        language_tag: "en-US".into(),
+      })
+    }
+
+    async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
+      self.closed.store(true, Ordering::SeqCst);
+      Ok(Status {
+        id,
+        status_code: StatusCode::Ok,
+        error_message: "Ok".into(),
+        language_tag: "en-US".into(),
+      })
+    }
+  }
+
+  #[tokio::test]
+  async fn sftp_write_file_waits_for_pending_writes_and_close() {
+    let (client, server_stream) = tokio::io::duplex(256 * 1024);
+    let data = Arc::new(Mutex::new(Vec::new()));
+    let closed = Arc::new(AtomicBool::new(false));
+    tokio::spawn(russh_sftp::server::run(
+      server_stream,
+      SlowWriteServer {
+        data: data.clone(),
+        closed: closed.clone(),
+      },
+    ));
+    let sftp = SftpSession::new(client).await.expect("sftp session");
+    let fs = SftpFs::new(sftp);
+    let payload: Vec<u8> = (0..90_000).map(|i| (i % 251) as u8).collect();
+    fs.write_file("/copy.bin", &payload)
+      .await
+      .expect("write_file");
+    assert!(
+      closed.load(Ordering::SeqCst),
+      "write_file returned before the remote handle was closed"
+    );
+    assert_eq!(
+      &*data.lock().unwrap(),
+      &payload,
+      "all write chunks must be acknowledged before write_file returns"
+    );
+  }
 }
