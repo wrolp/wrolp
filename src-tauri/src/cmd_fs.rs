@@ -288,6 +288,23 @@ impl<R: Runner> RemoteFs for CmdFs<R> {
     Ok(())
   }
 
+  async fn set_permissions(&self, path: &str, mode: u32) -> Result<(), String> {
+    let inner = vec![
+      "chmod".to_string(),
+      format!("{:04o}", mode & 0o7777),
+      "--".to_string(),
+      self.expand_tilde(path).await?,
+    ];
+    let (_o, err, status) = self.runner.run(&inner, None).await?;
+    if status != 0 {
+      return Err(format!(
+        "Failed to change permissions: {}",
+        String::from_utf8_lossy(&err).trim()
+      ));
+    }
+    Ok(())
+  }
+
   async fn remove_file(&self, path: &str) -> Result<(), String> {
     let inner = vec![
       "rm".to_string(),
@@ -434,5 +451,21 @@ mod tests {
     assert_eq!(meta.size, 4096);
     assert_eq!(meta.mode, "drwxr-xr-x");
     assert_eq!(meta.path, "/etc");
+  }
+
+  #[tokio::test]
+  async fn set_permissions_runs_chmod_with_octal_mode() {
+    let fs = fake("/home/ubuntu");
+    fs.set_permissions("/etc/notes", 0o640).await.unwrap();
+    let runs = fs.runner.runs.lock().unwrap();
+    assert_eq!(
+      runs.last().unwrap(),
+      &vec![
+        "chmod".to_string(),
+        "0640".to_string(),
+        "--".to_string(),
+        "/etc/notes".to_string(),
+      ]
+    );
   }
 }

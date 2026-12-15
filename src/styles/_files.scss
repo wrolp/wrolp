@@ -52,6 +52,71 @@
   }
 }
 
+// Permission editor dialog.
+.file-perm-modal {
+  width: min(360px, calc(100vw - 32px));
+
+  .modal-body {
+    padding: 12px 20px;
+  }
+
+  .file-perm-target {
+    margin-bottom: 10px;
+    font-size: var(--fs-sm);
+    color: $text-secondary;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .file-perm-table {
+    display: grid;
+    grid-template-columns: 64px repeat(3, 1fr);
+    gap: 6px 8px;
+    align-items: center;
+    font-size: var(--fs-sm);
+  }
+
+  .file-perm-head {
+    text-align: center;
+    font-size: var(--fs-xs);
+    color: $text-muted;
+  }
+
+  .file-perm-row-label {
+    color: $text-secondary;
+  }
+
+  .file-perm-check {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .file-perm-octal {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 12px;
+    font-size: var(--fs-sm);
+    color: $text-secondary;
+
+    input {
+      width: 84px;
+      padding: 4px 8px;
+      font-family: var(--font-mono, monospace);
+      font-size: var(--fs-sm);
+    }
+  }
+
+  .file-perm-error {
+    margin-top: 8px;
+    color: #e5484d;
+    font-size: var(--fs-xs);
+  }
+}
+
 // Sort menu shown from the path bar control.
 .file-sort-menu {
   min-width: 168px;

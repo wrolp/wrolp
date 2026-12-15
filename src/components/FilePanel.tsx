@@ -7,6 +7,7 @@ import React, {
   useImperativeHandle,
   useMemo,
   forwardRef,
+  Fragment,
   type ReactNode,
 } from 'react'
 import { listen } from '@tauri-apps/api/event'
@@ -26,6 +27,7 @@ import {
   fsWriteFileContent,
   fsCopy,
   fsPathExists,
+  fsChmod,
   pauseTransfer,
   resumeTransfer,
   cancelTransfer,
@@ -58,6 +60,7 @@ import {
   formatFileDateFull,
   formatFilePermissions,
   parseFileModified,
+  parseFilePermissionBits,
 } from '../lib/fileDate'
 import {
   loadFileSort,
@@ -619,6 +622,11 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   // which looks out of place in the WebView and can be blocked).
   const [renameTarget, setRenameTarget] = useState<TreeNode | null>(null)
   const [renameValue, setRenameValue] = useState('')
+  const [permTarget, setPermTarget] = useState<TreeNode | null>(null)
+  const [permBits, setPermBits] = useState(0)
+  const [permOctal, setPermOctal] = useState('644')
+  const [permError, setPermError] = useState('')
+  const [permSaving, setPermSaving] = useState(false)
   // One entry per selected node: the context menu's single "Delete" pushes the
   // right-clicked node, "Delete N items" pushes the whole multi-selection.
   const [deleteTargets, setDeleteTargets] = useState<TreeNode[]>([])
@@ -1696,6 +1704,50 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
     setRenameTarget(node)
   }
 
+  const formatPermOctal = (bits: number): string => {
+    const value = bits & 0o7777
+    const octal = value.toString(8)
+    return value & 0o7000 ? octal.padStart(4, '0') : octal.padStart(3, '0')
+  }
+
+  const openPermissions = (node: TreeNode) => {
+    setContextMenu(null)
+    const bits = parseFilePermissionBits(node.mode) ?? (node.isDir ? 0o755 : 0o644)
+    setPermTarget(node)
+    setPermBits(bits)
+    setPermOctal(formatPermOctal(bits))
+    setPermError('')
+  }
+
+  const togglePermissionBit = (bit: number) => {
+    const next = permBits ^ bit
+    setPermBits(next)
+    setPermOctal(formatPermOctal(next))
+    setPermError('')
+  }
+
+  const confirmPermissions = async () => {
+    if (!permTarget) return
+    const value = permOctal.trim()
+    if (!/^[0-7]{3,4}$/.test(value) || parseInt(value, 8) > 0o7777) {
+      setPermError(t('filePermOctalInvalid'))
+      return
+    }
+    const node = permTarget
+    setPermSaving(true)
+    try {
+      await fsChmod(target, node.path, parseInt(value, 8))
+      setPermTarget(null)
+      setError('')
+      setFileToast({ kind: 'success', text: t('filePermissionsUpdated', { name: node.name }) })
+      reloadDirectory(getParentDir(node.path))
+    } catch (e) {
+      setPermError(String(e))
+    } finally {
+      setPermSaving(false)
+    }
+  }
+
   const confirmRename = async () => {
     if (!renameTarget) return
     const newName = renameValue.trim()
@@ -2320,8 +2372,8 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   /* ---- recursive render ---- */
   // Only Linux/Unix targets expose real permission bits: the local Windows
   // target reports placeholders and FTP listings carry none.
-  const showPermissions =
-    fileViewPrefs.showPermissions && target.kind !== 'local' && target.kind !== 'ftp'
+  const canEditPermissions = target.kind !== 'local' && target.kind !== 'ftp'
+  const showPermissions = fileViewPrefs.showPermissions && canEditPermissions
   const SIZE_COL_W = 44
   const META_COL_W = 68
   const META_MIN_W = 34
@@ -3339,6 +3391,11 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
               <Icon name="edit" /> Rename
             </div>
           )}
+          {contextMenu.node && canEditPermissions && (
+            <div className="context-menu-item" onClick={() => openPermissions(contextMenu.node!)}>
+              <Icon name="lock" /> {t('filePermissions')}
+            </div>
+          )}
           {contextMenu.node && selectedNodes.length <= 1 && (
             <div
               className="context-menu-item ctx-danger"
@@ -3453,6 +3510,79 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
               <button onClick={() => setCopyRename(null)}>Cancel</button>
               <button className="primary" onClick={() => void confirmCopyRename()}>
                 Copy
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Custom permissions dialog */}
+      {permTarget && (
+        <div className="modal-overlay">
+          <div className="modal file-perm-modal">
+            <div className="modal-title">{t('fileEditPermissions')}</div>
+            <div className="modal-body">
+              <div className="file-perm-target" title={permTarget.path}>
+                {permTarget.name}
+              </div>
+              <div className="file-perm-table">
+                <span />
+                <span className="file-perm-head">{t('filePermRead')}</span>
+                <span className="file-perm-head">{t('filePermWrite')}</span>
+                <span className="file-perm-head">{t('filePermExecute')}</span>
+                {(
+                  [
+                    ['filePermOwner', 0o400, 0o200, 0o100],
+                    ['filePermGroup', 0o040, 0o020, 0o010],
+                    ['filePermOthers', 0o004, 0o002, 0o001],
+                  ] as const
+                ).map(([labelKey, rBit, wBit, xBit]) => (
+                  <Fragment key={labelKey}>
+                    <span className="file-perm-row-label">{t(labelKey)}</span>
+                    {[rBit, wBit, xBit].map((bit) => (
+                      <label key={bit} className="file-perm-check">
+                        <input
+                          type="checkbox"
+                          checked={(permBits & bit) !== 0}
+                          onChange={() => togglePermissionBit(bit)}
+                        />
+                      </label>
+                    ))}
+                  </Fragment>
+                ))}
+              </div>
+              <label className="file-perm-octal">
+                <span>{t('filePermOctal')}</span>
+                <input
+                  className="file-modal-input"
+                  type="text"
+                  inputMode="numeric"
+                  value={permOctal}
+                  maxLength={4}
+                  onChange={(e) => {
+                    const next = e.target.value.trim()
+                    setPermOctal(next)
+                    setPermError('')
+                    if (/^[0-7]{3,4}$/.test(next) && parseInt(next, 8) <= 0o7777) {
+                      setPermBits(parseInt(next, 8))
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void confirmPermissions()
+                    if (e.key === 'Escape') setPermTarget(null)
+                  }}
+                />
+              </label>
+              {permError && <div className="file-perm-error">{permError}</div>}
+            </div>
+            <div className="modal-actions">
+              <button onClick={() => setPermTarget(null)}>{t('cancel')}</button>
+              <button
+                className="primary"
+                disabled={permSaving}
+                onClick={() => void confirmPermissions()}
+              >
+                {t('save')}
               </button>
             </div>
           </div>

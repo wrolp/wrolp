@@ -1254,6 +1254,20 @@ pub async fn rename_file(
 }
 
 #[tauri::command]
+pub async fn chmod_file(
+  app: tauri::AppHandle,
+  state: tauri::State<'_, AppState>,
+  tab_id: u32,
+  path: String,
+  mode: u32,
+) -> Result<bool, String> {
+  let sftp = open_sftp_session(&state, &app, tab_id).await?;
+  let fs = crate::remote_fs::SftpFs::new(sftp);
+  fs.set_permissions(&path, mode).await?;
+  Ok(true)
+}
+
+#[tauri::command]
 pub async fn delete_file(
   app: tauri::AppHandle,
   state: tauri::State<'_, AppState>,

@@ -198,6 +198,21 @@ impl RemoteFs for LocalFs {
     let resolved = self.resolve(path);
     std::fs::remove_dir_all(&resolved).map_err(|e| format!("rmdir {}: {}", resolved.display(), e))
   }
+
+  async fn set_permissions(&self, path: &str, mode: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      let resolved = self.resolve(path);
+      std::fs::set_permissions(&resolved, std::fs::Permissions::from_mode(mode & 0o7777))
+        .map_err(|e| format!("chmod {}: {}", resolved.display(), e))
+    }
+    #[cfg(not(unix))]
+    {
+      let _ = (path, mode);
+      Err("Changing permissions is not supported on this platform".into())
+    }
+  }
 }
 
 impl Default for LocalFs {

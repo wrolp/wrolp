@@ -386,6 +386,19 @@ pub async fn target_rename_file(
 }
 
 #[tauri::command]
+pub async fn target_chmod_file(
+  app: tauri::AppHandle,
+  state: tauri::State<'_, AppState>,
+  target: TargetRef,
+  path: String,
+  mode: u32,
+) -> Result<bool, String> {
+  let fs = build_fs(&app, &state, &target).await?;
+  fs.set_permissions(&path, mode).await?;
+  Ok(true)
+}
+
+#[tauri::command]
 pub async fn target_delete_file(
   app: tauri::AppHandle,
   state: tauri::State<'_, AppState>,

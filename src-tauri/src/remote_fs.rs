@@ -27,6 +27,9 @@ pub trait RemoteFs: Send + Sync {
   async fn rename(&self, from: &str, to: &str) -> Result<(), String>;
   async fn remove_file(&self, path: &str) -> Result<(), String>;
   async fn remove_dir(&self, path: &str) -> Result<(), String>;
+  async fn set_permissions(&self, _path: &str, _mode: u32) -> Result<(), String> {
+    Err("Changing permissions is not supported on this target".into())
+  }
 }
 
 /// Format a unix mtime (seconds) the same way the existing SFTP commands do.
@@ -618,6 +621,18 @@ impl RemoteFs for SftpFs {
       .map_err(|e| format!("Failed to delete directory: {}", e))?;
     Ok(())
   }
+
+  async fn set_permissions(&self, path: &str, mode: u32) -> Result<(), String> {
+    let attrs = russh_sftp::protocol::FileAttributes {
+      permissions: Some(mode & 0o7777),
+      ..Default::default()
+    };
+    self
+      .sftp
+      .set_metadata(path, attrs)
+      .await
+      .map_err(|e| format!("Failed to change permissions: {}", e))
+  }
 }
 
 /// Recursively copy `src` (file or directory) to `dest` on the same remote
@@ -946,6 +961,52 @@ mod tests {
       &*data.lock().unwrap(),
       &payload,
       "all write chunks must be acknowledged before write_file returns"
+    );
+  }
+
+  struct PermissionServer {
+    seen: Arc<Mutex<Option<(String, u32)>>>,
+  }
+
+  impl Handler for PermissionServer {
+    type Error = TestSftpError;
+
+    fn unimplemented(&self) -> Self::Error {
+      TestSftpError(StatusReply::new(StatusCode::OpUnsupported))
+    }
+
+    async fn setstat(
+      &mut self,
+      id: u32,
+      path: String,
+      attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+      *self.seen.lock().unwrap() = Some((path, attrs.permissions.unwrap_or(0)));
+      Ok(Status {
+        id,
+        status_code: StatusCode::Ok,
+        error_message: "Ok".into(),
+        language_tag: "en-US".into(),
+      })
+    }
+  }
+
+  #[tokio::test]
+  async fn sftp_set_permissions_sends_mode_via_setstat() {
+    let (client, server_stream) = tokio::io::duplex(64 * 1024);
+    let seen = Arc::new(Mutex::new(None));
+    tokio::spawn(russh_sftp::server::run(
+      server_stream,
+      PermissionServer { seen: seen.clone() },
+    ));
+    let sftp = SftpSession::new(client).await.expect("sftp session");
+    let fs = SftpFs::new(sftp);
+    fs.set_permissions("/tmp/a.txt", 0o100640)
+      .await
+      .expect("set_permissions");
+    assert_eq!(
+      *seen.lock().unwrap(),
+      Some(("/tmp/a.txt".to_string(), 0o640))
     );
   }
 }

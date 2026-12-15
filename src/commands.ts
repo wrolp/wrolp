@@ -1326,6 +1326,12 @@ export async function fsRenameFile(
     : invoke<boolean>('target_rename_file', { target, oldPath, newPath })
 }
 
+export async function fsChmod(target: TargetRef, path: string, mode: number): Promise<boolean> {
+  return isSession(target)
+    ? invoke<boolean>('chmod_file', { tabId: target.tabId, path, mode })
+    : invoke<boolean>('target_chmod_file', { target, path, mode })
+}
+
 export async function fsDeleteFile(
   target: TargetRef,
   path: string,

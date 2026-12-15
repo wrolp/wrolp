@@ -1224,6 +1224,9 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
           case 'target_write_file':
             if (opts.saveFileError) throw new Error(opts.saveFileError)
             return true
+          case 'chmod_file':
+          case 'target_chmod_file':
+            return true
           case 'sudo_write_file':
             if (opts.sudoWriteError) throw new Error(opts.sudoWriteError)
             return true

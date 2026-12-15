@@ -57,6 +57,29 @@ export function formatFileDateFull(ms: number | null): string {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
 }
 
+/** Parses a backend `mode` into permission bits (`0..0o7777`, preserving
+ *  setuid/setgid/sticky). Returns null when the mode cannot be understood. */
+export function parseFilePermissionBits(raw: string): number | null {
+  const s = raw.trim()
+  if (!s) return null
+  if (/^[0-7]{3,6}$/.test(s)) return parseInt(s, 8) & 0o7777
+  const symbolic = s.replace(/^[dlcbps-]/, '')
+  if (!/^[rwxStTs-]{9}$/.test(symbolic)) return null
+  const group = (triple: string, shift: number) => {
+    let bits = 0
+    if (triple[0] === 'r') bits |= 0o4
+    if (triple[1] === 'w') bits |= 0o2
+    if (triple[2] === 'x' || triple[2] === 's' || triple[2] === 't') bits |= 0o1
+    return bits << shift
+  }
+  let bits =
+    group(symbolic.slice(0, 3), 6) | group(symbolic.slice(3, 6), 3) | group(symbolic.slice(6, 9), 0)
+  if (symbolic[2] === 's' || symbolic[2] === 'S') bits |= 0o4000
+  if (symbolic[5] === 's' || symbolic[5] === 'S') bits |= 0o2000
+  if (symbolic[8] === 't' || symbolic[8] === 'T') bits |= 0o1000
+  return bits
+}
+
 /** Normalizes a backend `mode` into the 10-char `drwxr-xr-x` form. Accepts the
  *  symbolic strings from local/Docker listings and the octal `st_mode` from
  *  SFTP (`"100644"`, `"40755"`). Returns null when no usable mode is present. */
