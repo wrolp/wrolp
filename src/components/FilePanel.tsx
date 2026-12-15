@@ -225,6 +225,54 @@ function normalizePath(p: string): string {
   return p.endsWith('/') ? p.slice(0, -1) : p
 }
 
+// The directory the listing really shows: `.`/`` are only resolved to home by
+// the backend, so recover the absolute parent from the first absolute entry.
+function resolveListedDir(currentPath: string, tree: TreeNode[]): string {
+  const norm = normalizePath(currentPath)
+  if (norm.startsWith('/') || /^[A-Za-z]:\//.test(norm)) return norm
+  const first = tree.find((n) => n.path.includes('/'))
+  return first ? normalizePath(getParentDir(first.path)) : norm
+}
+
+const INTERNAL_DRAG_MIME = 'application/x-wrolp-file'
+
+function pathKey(p: string): string {
+  const n = normalizePath(p)
+  return /^[A-Za-z]:\//.test(n) ? n.toLowerCase() : n
+}
+
+function isSelfOrDescendant(path: string, dir: string): boolean {
+  const p = pathKey(path)
+  const d = pathKey(dir)
+  if (p === d) return true
+  return p.startsWith(d.endsWith('/') ? d : d + '/')
+}
+
+// A node can be moved into `destDir` only when it actually changes parent and
+// the destination is not the node itself or one of its descendants.
+function moveBlockReason(node: TreeNode, destDir: string): 'same-parent' | 'into-self' | null {
+  const dest = pathKey(destDir)
+  if (dest === pathKey(getParentDir(node.path))) return 'same-parent'
+  if (isSelfOrDescendant(dest, node.path)) return 'into-self'
+  return null
+}
+
+// If both a folder and one of its descendants are selected, moving the folder
+// already carries the descendant; keep only the outermost selected nodes.
+function topLevelSelection(nodes: TreeNode[]): TreeNode[] {
+  const dirs = nodes.filter((n) => n.isDir)
+  return nodes.filter(
+    (n) => !dirs.some((d) => d.path !== n.path && isSelfOrDescendant(n.path, d.path)),
+  )
+}
+
+function hasInternalDragType(e: React.DragEvent): boolean {
+  const types = e.dataTransfer?.types
+  return types ? Array.from(types).includes(INTERNAL_DRAG_MIME) : false
+}
+
+
+
 // True when `dir` is the directory the *top-level* listing was read from.
 //
 // The panel may be rooted at a relative path (`.` = home, or a subdirectory)
@@ -535,6 +583,10 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   const [dragOver, setDragOver] = useState(false)
   // Directory row currently under a dragged item (highlight + drop target).
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null)
+  // Tree rows being dragged within this panel (moved on drop).
+  const [draggingPaths, setDraggingPaths] = useState<Set<string>>(new Set())
+  const internalDragRef = useRef<TreeNode[] | null>(null)
+  const dragGhostRef = useRef<HTMLDivElement | null>(null)
   // Per-file transfer rows shown in the bottom progress panel. Both upload and
   // download batches populate this list so the user sees one row per file
   // (filename + progress bar + speed) instead of a single shared progress bar.
@@ -1103,10 +1155,129 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   const rowAt = (el: Element | null): string | null =>
     el?.closest?.('[data-dir-path]')?.getAttribute('data-dir-path') ?? null
 
+  // Resolve where an internal drag would land: a directory row, or the blank
+  // area of the list (the browsed directory). File rows, self/descendant drops
+  // and selections already inside the destination return null so the drop is
+  // refused.
+  const resolveMoveTarget = (
+    el: Element | null,
+    srcs: TreeNode[],
+  ): { dir: string; rowPath: string | null; moves: TreeNode[] } | null => {
+    const dirPath = rowAt(el)
+    let dir: string
+    let rowPath: string | null = null
+    if (dirPath) {
+      dir = dirPath
+      rowPath = dirPath
+    } else if (el?.closest?.('.tree-row')) {
+      return null
+    } else if (el?.closest?.('.file-list')) {
+      dir = resolveListedDir(currentPath, tree)
+    } else {
+      return null
+    }
+    const moves: TreeNode[] = []
+    for (const src of srcs) {
+      const blocked = moveBlockReason(src, dir)
+      if (blocked === 'into-self') return null
+      if (blocked === 'same-parent') continue
+      moves.push(src)
+    }
+    return moves.length > 0 ? { dir, rowPath, moves } : null
+  }
+
+  const moveNodes = async (nodes: TreeNode[], destDir: string) => {
+    const dest = normalizePath(destDir)
+    const items = nodes.map((node) => ({ node, destPath: join(dest, node.name) }))
+    const seen = new Set<string>()
+    for (const item of items) {
+      const key = pathKey(item.destPath)
+      if (seen.has(key)) {
+        const msg = t('fileMoveConflict', { name: item.node.name })
+        setError(msg)
+        setFileToast({ kind: 'error', text: msg })
+        return
+      }
+      seen.add(key)
+      try {
+        if (await fsPathExists(target, item.destPath)) {
+          const msg = t('fileMoveConflict', { name: item.node.name })
+          setError(msg)
+          setFileToast({ kind: 'error', text: msg })
+          return
+        }
+      } catch {
+        // Existence probe failed; let the backend reject a real clash.
+      }
+    }
+
+    const moved: typeof items = []
+    let firstError = ''
+    for (const item of items) {
+      try {
+        await fsRenameFile(target, item.node.path, item.destPath)
+        moved.push(item)
+      } catch (e) {
+        if (!firstError) firstError = String(e)
+      }
+    }
+    if (moved.length === 0) {
+      if (firstError) {
+        setError(firstError)
+        setFileToast({ kind: 'error', text: firstError })
+      }
+      return
+    }
+
+    setSelPaths((prev) => {
+      const next = new Set(prev)
+      for (const item of moved) {
+        for (const p of [...next]) {
+          if (isSelfOrDescendant(p, item.node.path)) next.delete(p)
+        }
+      }
+      return next
+    })
+    if (copiedNode && moved.some((it) => isSelfOrDescendant(copiedNode.path, it.node.path))) {
+      setCopiedNode(null)
+    }
+    const dirs = new Set<string>([dest])
+    for (const item of moved) dirs.add(normalizePath(getParentDir(item.node.path)))
+    if (firstError) {
+      setError(firstError)
+      setFileToast({ kind: 'error', text: firstError })
+    } else {
+      setError('')
+      setFileToast({
+        kind: 'success',
+        text:
+          moved.length === 1
+            ? t('fileMovedTo', { name: moved[0].node.name, dest })
+            : t('fileMovedCount', { count: moved.length, dest }),
+      })
+    }
+    for (const dir of dirs) void reloadDirectory(dir)
+  }
+
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault()
     const el = document.elementFromPoint(e.clientX, e.clientY)
     const inPanel = panelRef.current?.contains(el) ?? false
+    const src = internalDragRef.current
+    if (src) {
+      const hit = inPanel ? resolveMoveTarget(el, src) : null
+      setDragOver(hit != null)
+      setDropTargetPath(hit?.rowPath ?? null)
+      if (e.dataTransfer) e.dataTransfer.dropEffect = hit ? 'move' : 'none'
+      return
+    }
+    if (hasInternalDragType(e)) {
+      // An internal drag from another file panel: not a move within this one.
+      setDragOver(false)
+      setDropTargetPath(null)
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'none'
+      return
+    }
     setDragOver(inPanel)
     setDropTargetPath(inPanel ? rowAt(el) : null)
   }
@@ -1116,6 +1287,11 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   const clearDragHighlight = useCallback(() => {
     setDragOver(false)
     setDropTargetPath(null)
+  }, [])
+
+  const clearDragGhost = useCallback(() => {
+    dragGhostRef.current?.remove()
+    dragGhostRef.current = null
   }, [])
 
   const handleDragLeave = (e: React.DragEvent) => {
@@ -1130,6 +1306,22 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   }
 
   const handleDrop = (e: React.DragEvent) => {
+    const src = internalDragRef.current
+    if (src || hasInternalDragType(e)) {
+      e.preventDefault()
+      e.stopPropagation()
+      if (src) {
+        const el = document.elementFromPoint(e.clientX, e.clientY)
+        const inPanel = panelRef.current?.contains(el) ?? false
+        const hit = inPanel ? resolveMoveTarget(el, src) : null
+        if (hit) void moveNodes(hit.moves, hit.dir)
+      }
+      internalDragRef.current = null
+      setDraggingPaths(new Set())
+      clearDragGhost()
+      clearDragHighlight()
+      return
+    }
     // Record the drop position for the async Rust event. Do NOT preventDefault:
     // the browser's default action navigates to the dropped file, which is how
     // Rust recovers the real local path. Clear the highlight immediately — the
@@ -1147,7 +1339,12 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
     // (dropped, cancelled, or released outside the panel), clear the highlight.
     // This covers native OS drags whose `dragend`/`dragleave` never reach the
     // panel element.
-    const onDragEnd = () => clearDragHighlight()
+    const onDragEnd = () => {
+      internalDragRef.current = null
+      setDraggingPaths(new Set())
+      clearDragGhost()
+      clearDragHighlight()
+    }
     document.addEventListener('dragend', onDragEnd)
     document.addEventListener('drop', onDragEnd)
 
@@ -1173,7 +1370,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
       document.removeEventListener('drop', onDragEnd)
       unlisten?.()
     }
-  }, [uploadLocalPaths, clearDragHighlight])
+  }, [uploadLocalPaths, clearDragHighlight, clearDragGhost])
 
   const handleUpload = async () => {
     setContextMenu(null)
@@ -2024,8 +2221,46 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
     return nodes.map((node) => (
       <div key={node.path}>
         <div
-          className={`tree-row ${selPaths.has(node.path) ? 'selected' : ''} ${node.isDir ? 'dir' : 'file'} ${dropTargetPath === node.path ? 'drop-target' : ''} ${copiedNode && copiedNode.path === node.path ? 'copied' : ''}`}
+          className={`tree-row ${selPaths.has(node.path) ? 'selected' : ''} ${node.isDir ? 'dir' : 'file'} ${dropTargetPath === node.path ? 'drop-target' : ''} ${copiedNode && copiedNode.path === node.path ? 'copied' : ''} ${draggingPaths.has(node.path) ? 'dragging' : ''}`}
           style={{ paddingLeft: 8 + depth * 14 }}
+            draggable
+            onDragStart={(e) => {
+              const selected = selPaths.has(node.path)
+              const sources = topLevelSelection(selected ? selectedNodes : [node])
+              if (!selected) {
+                setSelPaths(new Set([node.path]))
+                lastClickedRef.current = node.path
+              }
+              internalDragRef.current = sources
+              setDraggingPaths(new Set(sources.map((n) => n.path)))
+              e.dataTransfer.effectAllowed = 'move'
+              const paths = sources.map((n) => n.path).join('\n')
+              e.dataTransfer.setData(INTERNAL_DRAG_MIME, paths)
+              e.dataTransfer.setData('text/plain', paths)
+
+              clearDragGhost()
+              const ghost = document.createElement('div')
+              ghost.className = 'file-drag-ghost'
+              const nameEl = document.createElement('span')
+              nameEl.className = 'file-drag-ghost-name'
+              nameEl.textContent = sources[0]?.name ?? node.name
+              ghost.appendChild(nameEl)
+              if (sources.length > 1) {
+                const countEl = document.createElement('span')
+                countEl.className = 'file-drag-ghost-count'
+                countEl.textContent = `+${sources.length - 1}`
+                ghost.appendChild(countEl)
+              }
+              document.body.appendChild(ghost)
+              dragGhostRef.current = ghost
+              e.dataTransfer.setDragImage(ghost, 14, 14)
+            }}
+            onDragEnd={() => {
+              internalDragRef.current = null
+              setDraggingPaths(new Set())
+              clearDragGhost()
+              clearDragHighlight()
+            }}
           onClick={(e) => handleNodeClick(node, e)}
           onDoubleClick={(e) => handleNodeDoubleClick(node, e)}
           onContextMenu={(e) => {

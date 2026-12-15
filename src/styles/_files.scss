@@ -15,6 +15,43 @@
 }
 
 // ===== File Panel =====
+// Custom drag image shown while dragging tree rows inside the panel.
+.file-drag-ghost {
+  position: fixed;
+  top: -1000px;
+  left: -1000px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  padding: 4px 10px;
+  border: 1px solid $border;
+  border-radius: var(--r-2);
+  background: $bg-tertiary;
+  box-shadow: 0 6px 18px var(--shadow-2);
+  color: $text-primary;
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 9999;
+
+  .file-drag-ghost-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .file-drag-ghost-count {
+    flex-shrink: 0;
+    padding: 0 5px;
+    border-radius: var(--r-pill);
+    background: rgba($accent, 0.22);
+    color: var(--accent-soft-40);
+    font-size: var(--fs-xs);
+    line-height: 16px;
+  }
+}
+
 .file-panel {
   display: flex;
   flex-direction: column;
@@ -363,6 +400,10 @@
 
     &.selected {
       background: $bg-active;
+    }
+
+    &.dragging {
+      opacity: 0.5;
     }
 
     &.dir {

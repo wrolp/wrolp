@@ -1192,8 +1192,13 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
           case 'target_file_exists': {
             const path = String(args.path ?? '')
             if (opts.filesByDir && path in opts.filesByDir) return true
-            const entries = (opts.fileEntries ?? []) as Array<{ path?: string }>
-            return entries.some((e) => e.path === path)
+            const inFiles = (entries: unknown[] | undefined) =>
+              (entries ?? []).some((e) => (e as { path?: string }).path === path)
+            if (inFiles(opts.fileEntries)) return true
+            for (const entries of Object.values(opts.filesByDir ?? {})) {
+              if (inFiles(entries)) return true
+            }
+            return false
           }
           case 'download_file':
           case 'target_download_file':

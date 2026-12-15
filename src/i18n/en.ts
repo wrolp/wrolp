@@ -523,6 +523,10 @@ const en = {
   refreshThisFolder: 'Refresh folder',
   rename: 'Rename',
   fileDeleteCount: 'Delete {count} items',
+  fileMoveConflict:
+    'Cannot move "{name}": an item with the same name already exists in the target folder',
+  fileMovedTo: 'Moved "{name}" to {dest}',
+  fileMovedCount: 'Moved {count} items to {dest}',
   fileDeleteMultiConfirm: 'Delete {count} selected items? This cannot be undone.',
   fileEditor: 'File Editor',
   transfers: 'Transfers',
