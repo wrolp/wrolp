@@ -1471,7 +1471,7 @@
   min-width: 0;
   min-height: 0;
   border: 1px solid $border;
-  border-radius: var(--r-3);
+  border-radius: var(--r-1);
   // The card's body is the base colour, which is also what xterm paints its own
   // canvas with (`theme.ts`) — so the terminal no longer shows as a slightly
   // different rectangle inside its own pane.
