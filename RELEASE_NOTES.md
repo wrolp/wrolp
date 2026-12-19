@@ -4,6 +4,41 @@
 
 ---
 
+## v0.0.15 — 2026-12-19
+
+This release turns **SPICE** and **VNC** into full remote desktops — video codecs, audio, USB and smartcard redirection, host-folder sharing, TLS, multi-monitor and expanded authentication — unhides the **BMC (IPMI SOL)** connection kind, extends the network scanner with a ping sweep and UDP scan, and rounds out the file panel and transfer list with drag-move, chmod, sorting, per-file pause and retry.
+
+### Features
+
+- **SPICE console** — plays host audio from the playback channel, shares a host folder over the WebDAV channel, redirects USB devices and smartcard readers into the guest, supports multi-monitor desktops, decodes MJPEG / H.264 / VP8 / VP9 video streams, offers preferred image compression, wraps every channel in TLS and opens read-only.
+- **VNC console** — TLS-wrapped RFB, UltraVNC RA2 / RA2ne / RA2_256 / RA2ne_256, Apple ARD DH and macOS SRP / RSA1 logins, Tight / Hextile / RRE and 16bpp decoding, server cursor shapes, a Xinerama screen picker, continuous updates and selectable colour depth.
+- **Console controls** — a send-keys menu for both VNC and SPICE (Ctrl+Alt+Del, Alt+Tab, Alt+F4 …), zoom controls, a hand tool for panning, PNG screenshots, canvas controls moved into the pane header, and a floating console toolbar that collapses and drags.
+- **Clipboard** — VNC gains RFB cut-text sync and shares a live master switch with SPICE; per-direction switches ("Accept clipboard from the console" / "Send clipboard to the console") live in Settings → Security.
+- **BMC (IPMI SOL)** — the BMC connection kind is visible in the connection editor again, and BMC SOL terminals offer ghost completion.
+- **Network scan** — ICMP ping sweep and UDP port scan, shorthand / multi-line / comma-separated targets in a resizable textarea, per-result save for SSH / Telnet / VNC / SPICE, and RFB detection.
+- **Files** — drag files and folders to move them, date and permissions columns with sorting and view toggles, folder child counts and selected item totals, double-click to open with Explorer-style Shift multi-select, current connection user in the panel, and a chmod permission editor.
+- **Transfers** — pause and resume one file at a time with elapsed and ETA, and retry / resume UI for interrupted transfers.
+- **Terminal** — ghost completion suggests each device's own shell history on SSH connect; Right Arrow applies a new-argument ghost tail; pane border radius reduced to 5px.
+- **Layout** — the sidebar and inspector can be resized freely, the activity rail is narrower, and the tab band sits lower.
+
+### Fixes
+
+- **Terminal** — a dropped session retries from the focused pane on Enter, retry overlays sit above the WebGL canvas, and a late welded repaint row stays out of command history.
+- **VNC / SPICE** — auto-reconnect stops after authentication failures, decoder errors surface in the tab, the canvas box fits the framebuffer aspect ratio, and panes in a float window render as canvases.
+- **VNC** — cursor visibility masks are consumed, palette indexes inflate through the stream named by the control byte, Tight's control byte and colour-map header follow the spec, and RRE-encoded frames decode.
+- **SPICE** — smartcard and usbredir link on their own protocol channels, the VDagent clipboard rides the main channel, and the send-keys and paste buttons no longer overlap.
+- **Files** — SFTP close is awaited so copied files are complete, root switching uses an in-app confirmation dialog, and the drag highlight stays above the path bar.
+- **Connections** — VNC auth uses the shared username field, only the console options section scrolls, serial / baud / tunnel suggestion lists use overlay scrollbars, and the form alignment is fixed.
+- **Settings** — paste-mode and ghost-accept selects fit their labels.
+
+### Internal
+
+- Extended VNC RFB protocol layer (new encodings, security types, TLS wrapping) and SPICE channels (playback, WebDAV, usbredir, smartcard, video codecs, TLS).
+- Added e2e coverage for VNC console tools, macOS SRP / RSA1 login, SPICE send-keys, floating console windows and terminal retry overlays.
+- README updated for the expanded VNC client, SPICE consoles and scan additions; new CodeLLDB F5 launch config for a full dev instance.
+
+---
+
 ## v0.0.14 — 2026-12-06
 
 This release adds two remote-console protocols — **VNC (RFB)** and **SPICE** — next to the terminal, deepens the **Kubernetes** panel, and gives the app a **system tray**, resumable SFTP downloads, and a round of terminal input and rendering fixes. An IPMI SOL console is present but hidden behind a disabled entry until it is verified on real hardware.
