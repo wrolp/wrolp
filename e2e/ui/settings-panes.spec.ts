@@ -87,6 +87,22 @@ test('about is its own pane, last, and holds the updater', async ({ page }) => {
   await expect(check).toBeVisible()
 })
 
+test('the built-in usage pack can be switched off in the Terminal pane', async ({ page }) => {
+  await openSettings(page)
+  await nav(page).filter({ hasText: 'Terminal' }).click()
+  const box = page.locator('input[data-setting="terminal.usagePack"]')
+  await expect(box).toBeChecked()
+  await box.click()
+  await expect(box).not.toBeChecked()
+  // Boolean registry storage uses '1' / '0'.
+  expect(await page.evaluate(() => localStorage.getItem('wrolp-terminal-usage-pack'))).toBe('0')
+  const fetchBox = page.locator('input[data-setting="terminal.usageFetch"]')
+  await expect(fetchBox).toBeChecked()
+  await fetchBox.click()
+  await expect(fetchBox).not.toBeChecked()
+  expect(await page.evaluate(() => localStorage.getItem('wrolp-terminal-usage-fetch'))).toBe('0')
+})
+
 test('the assistant’s own look moved out of General', async ({ page }) => {
   await openSettings(page)
   const card = page.locator('.settings-card', { hasText: 'AI appearance & settings' })

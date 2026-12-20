@@ -195,7 +195,13 @@ test('the cd dropdown retires the grey tail instead of leaving it under the pick
       },
     ],
     commandHistory: [
-      { command: `cd ${DIR}/`, tabType: 'terminal', host: 'demo-node-01', usedAtMs: 2000 },
+      {
+        command: `cd ${DIR}/`,
+        tabType: 'terminal',
+        host: 'demo-node-01',
+        usedAtMs: 2000,
+        count: 1,
+      },
     ],
     filesByDir: {
       '/opt/k3s': [
@@ -403,6 +409,7 @@ const MANY_HISTORY = Array.from({ length: 12 }, (_, i) => ({
   tabType: 'terminal',
   host: 'demo.local',
   usedAtMs: 1000 - i,
+  count: 1,
 }))
 
 test('Alt+/ at an empty prompt lists what is available', async ({ page }) => {
@@ -438,6 +445,7 @@ test('a second Alt+/ lifts the cap and says how many are still hidden', async ({
     tabType: 'terminal',
     host: 'demo.local',
     usedAtMs: 1000,
+    count: 1,
   }))
   await openTerminal(page, { commandHistory: many })
   // Narrow to the 210 history rows so built-in usage templates do not mix in.
@@ -1181,7 +1189,13 @@ test('a flag seen in history is offered as a parameter candidate', async ({ page
     commandSnippets: [],
     commandSets: [],
     commandHistory: [
-      { command: 'customtool --dry-run', tabType: 'terminal', host: 'demo.local', usedAtMs: 10 },
+      {
+        command: 'customtool --dry-run',
+        tabType: 'terminal',
+        host: 'demo.local',
+        usedAtMs: 10,
+        count: 1,
+      },
     ],
   })
   await expect
@@ -1203,4 +1217,39 @@ test('a mutually exclusive reset mode is not offered after another is used', asy
   await openTerminal(page, { commandSnippets: [], commandSets: [] })
   await page.keyboard.type('git reset --soft --m', { delay: 60 })
   await expect(ghost(page)).toBeHidden()
+})
+test('the built-in usage pack switch removes built-in templates and flags', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('wrolp-terminal-usage-pack', 'false'))
+  await openTerminal(page, { commandSnippets: [], commandSets: [] })
+  // Neither the whole-line template nor the flag table from the pack shows up.
+  await page.keyboard.type('git rebase -i ', { delay: 60 })
+  await expect(ghost(page)).toBeHidden()
+})
+
+test('turning the built-in pack off still offers history-learned flags', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('wrolp-terminal-usage-pack', 'false'))
+  await openTerminal(page, {
+    commandSnippets: [],
+    commandSets: [],
+    commandHistory: [
+      {
+        command: 'customtool --dry-run',
+        tabType: 'terminal',
+        host: 'demo.local',
+        usedAtMs: 10,
+        count: 2,
+      },
+    ],
+  })
+  await expect
+    .poll(
+      async () => (await invokedCalls(page)).filter((c) => c.cmd === 'list_command_history').length,
+    )
+    .toBeGreaterThan(0)
+  await page.waitForTimeout(100)
+
+  await page.keyboard.type('customtool --d', { delay: 60 })
+  await expect(ghost(page)).toHaveText('ry-run')
+  await page.keyboard.press('Alt+/')
+  await expect(rows(page).first().locator('.term-ghost-suggest-src')).toHaveText('history flag')
 })

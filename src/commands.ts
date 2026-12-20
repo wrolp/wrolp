@@ -961,7 +961,7 @@ export async function commitCommand(tabId: number, command: string): Promise<boo
 }
 
 /** Add a submitted command to the persisted (cross-tab) history. Re-running it
- *  moves it to the top; the backend keeps the newest 300. */
+ *  moves it to the top and increments its run count; the backend keeps the newest 1000. */
 export async function recordCommandHistory(
   command: string,
   tabType?: string,

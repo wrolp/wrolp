@@ -108,9 +108,15 @@ test('the saved history of every terminal shows below this terminal’s own', as
     connections: [DEMO_CONN],
     pollOutputChunks: [[PROMPT]],
     commandHistory: [
-      { command: 'df -h', tabType: 'terminal', host: 'other.example', usedAtMs: 10 },
+      { command: 'df -h', tabType: 'terminal', host: 'other.example', usedAtMs: 10, count: 1 },
       // Already run here, so it must appear once — in the top section.
-      { command: 'git status', tabType: 'terminal', host: 'other.example', usedAtMs: 20 },
+      {
+        command: 'git status',
+        tabType: 'terminal',
+        host: 'other.example',
+        usedAtMs: 20,
+        count: 1,
+      },
     ],
   })
   await page.goto('/')
@@ -156,8 +162,8 @@ test('the ✕ forgets a command, here and in the saved history', async ({ page }
     connections: [DEMO_CONN],
     pollOutputChunks: [[PROMPT]],
     commandHistory: [
-      { command: 'df -h', tabType: 'terminal', host: 'other.example', usedAtMs: 10 },
-      { command: 'uptime', tabType: 'terminal', host: 'other.example', usedAtMs: 20 },
+      { command: 'df -h', tabType: 'terminal', host: 'other.example', usedAtMs: 10, count: 1 },
+      { command: 'uptime', tabType: 'terminal', host: 'other.example', usedAtMs: 20, count: 1 },
     ],
   })
   await page.goto('/')
@@ -210,6 +216,7 @@ test('a long list scrolls instead of squashing its rows', async ({ page }) => {
       tabType: 'terminal',
       host: 'localhost',
       usedAtMs: 1000 - i,
+      count: 1,
     })),
   })
   await page.goto('/')

@@ -798,6 +798,9 @@ const zh: Partial<Record<TranslationKey, string>> = {
     '输入时用灰色尾巴在光标后面接出最可能的那条命令 —— 候选来自本终端执行过的命令、跨终端历史、你自己添加的命令（命令列表与命令集），以及这台设备上装了哪些命令。→ 补全光标所在的一段，End 写入其余；Alt+/ 打开候选列表，↑↓ 选择，Enter/点击把整条命令放到输入行 —— 只插入，不执行。不接管 Tab，那是 shell 自己的补全。',
   termGhostSuggestHelp:
     '默认开启；终端右键菜单同样可以开关。串口会话不提供 —— 它没有可补全的行编辑器。',
+  termUsagePack: '内置用法包',
+  termUsagePackHelp:
+    '在参数补全中提供内置的常见整行模板与 flag 说明；关闭后仅保留从历史学到的参数。',
   termGhostAccept: '右箭头应用',
   termGhostAcceptWord: '光标所在的一段（End = 整条）',
   termGhostAcceptAll: '整条（End = 最近的一段）',

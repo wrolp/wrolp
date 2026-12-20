@@ -407,7 +407,9 @@ test('the word a ghost accept typed is recorded once, not with the stale typed t
   await installTauriMock(page, {
     localTerminals: [BASH_ENTRY],
     pollOutputChunks: [[PROMPT]],
-    commandHistory: [{ command: 'ls -alh', tabType: 'localShell', host: 'localhost', usedAtMs: 1 }],
+    commandHistory: [
+      { command: 'ls -alh', tabType: 'localShell', host: 'localhost', usedAtMs: 1, count: 1 },
+    ],
   })
   await page.goto('/')
   await page.locator('.conn-item.local-term-item').filter({ hasText: BASH_ENTRY.name }).click()

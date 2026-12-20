@@ -182,6 +182,7 @@ export const TERMINAL_APPEARANCE_KEYS = {
   cdSuggest: 'wrolp-terminal-cd-suggest',
   ghostSuggest: 'wrolp-terminal-ghost-suggest',
   ghostAccept: 'wrolp-terminal-ghost-accept',
+  usagePack: 'wrolp-terminal-usage-pack',
 } as const
 
 export type TerminalCursorStyle = 'block' | 'underline' | 'bar'
@@ -452,6 +453,18 @@ const DEFS: SettingDef[] = [
     storage: { kind: 'localStorage', key: TERMINAL_APPEARANCE_KEYS.ghostSuggest },
     describe:
       'Complete the command you are typing from the terminal history, the commands you added and what is installed on this device: a grey tail after the caret (→ applies it), Alt+/ for the candidate list. Nothing is run — a pick only lands on the input line, and Tab is left to the shell.',
+  },
+  {
+    key: 'terminal.usagePack',
+    kind: 'boolean',
+    group: 'terminal',
+    default: true,
+    // Fallback knowledge, not measured device facts: turning it off removes the
+    // bundled templates/flag notes but keeps flags learned from the user's own
+    // history. ON by default so parameter completion is useful out of the box.
+    storage: { kind: 'localStorage', key: TERMINAL_APPEARANCE_KEYS.usagePack },
+    describe:
+      'Use the built-in command usage pack (common whole-line templates and flag notes) in terminal completion. Flags learned from history still work when off.',
   },
   {
     key: 'terminal.ghostAccept',

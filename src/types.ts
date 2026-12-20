@@ -412,7 +412,7 @@ export interface CommandSnippetDto {
 }
 
 /** One entry of the persisted command history (the terminal pane's 历史
- *  dropdown). Mirrors `db::CommandHistoryDto`, which keeps the newest 300. */
+ *  dropdown). Mirrors `db::CommandHistoryDto`, which keeps the newest 1000. */
 export interface CommandHistoryEntry {
   command: string
   /** Where it was run: `terminal` / `localShell` / `serial` / `telnet`. */
@@ -420,6 +420,8 @@ export interface CommandHistoryEntry {
   /** Host or local-terminal label; empty when the session has no host. */
   host: string
   usedAtMs: number
+  /** How many times this exact command was submitted across sessions. */
+  count: number
 }
 
 /** One row of the persisted "recently used connections" list behind the welcome

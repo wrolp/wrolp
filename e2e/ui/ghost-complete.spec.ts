@@ -45,7 +45,13 @@ const set = (name: string, commands: string[], connectionId: string | null = nul
   }) satisfies CommandSetDto
 
 const history = (command: string) =>
-  ({ command, tabType: 'terminal', host: 'demo.local', usedAtMs: 1 }) satisfies CommandHistoryEntry
+  ({
+    command,
+    tabType: 'terminal',
+    host: 'demo.local',
+    usedAtMs: 1,
+    count: 1,
+  }) satisfies CommandHistoryEntry
 
 test('the pool merges the histories and the library, newest and curated first', () => {
   const pool = buildGhostPool({
@@ -60,10 +66,10 @@ test('the pool merges the histories and the library, newest and curated first', 
     sets: [set('lab', ['kubectl get pods', 'kubectl get pods -A'])],
     tabHistory: ['git commit -m x', 'git commit -m x', 'ls -la'],
     globalHistory: [
-      { command: 'df -h', tabType: 'terminal', host: 'other', usedAtMs: 10 },
+      { command: 'df -h', tabType: 'terminal', host: 'other', usedAtMs: 10, count: 1 },
       // Same command already run here: the per-terminal entry wins, because the
       // pool is newest-first and never repeats a line.
-      { command: 'git commit -m x', tabType: 'terminal', host: 'other', usedAtMs: 20 },
+      { command: 'git commit -m x', tabType: 'terminal', host: 'other', usedAtMs: 20, count: 1 },
     ],
     connectionId: null,
   })

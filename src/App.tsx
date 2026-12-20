@@ -2524,10 +2524,17 @@ export default function App() {
         return { ...prev, [tabId]: [cmd, ...rest].slice(0, 50) }
       })
       // Same rule in the persisted list: refresh the entry, never append a copy.
+      const prior = globalCmdHistoryRef.current.find((e) => e.command === cmd)
       const next = [
-        { command: cmd, tabType, host, usedAtMs: Date.now() },
+        {
+          command: cmd,
+          tabType,
+          host,
+          usedAtMs: Date.now(),
+          count: (prior?.count ?? 0) + 1,
+        },
         ...globalCmdHistoryRef.current.filter((e) => e.command !== cmd),
-      ].slice(0, 300)
+      ].slice(0, 1000)
       globalCmdHistoryRef.current = next
       setGlobalCmdHistory(next)
       void recordCommandHistory(cmd, tabType, host).catch((err) =>
@@ -2654,6 +2661,20 @@ export default function App() {
     }
   }, [])
 
+
+  // Built-in usage pack switch (Settings → Terminal). Turning it off removes the
+  // curated templates/flags but keeps flags learned from history.
+  const [usagePackOn, setUsagePackOn] = useState(
+    () => readSetting('terminal.usagePack')?.value !== false,
+  )
+  useEffect(
+    () =>
+      subscribeAppSettings(() =>
+        setUsagePackOn(readSetting('terminal.usagePack')?.value !== false),
+      ),
+    [],
+  )
+
   // One pool per (tab, connection, device) triple, rebuilt only when the histories,
   // the library or the device index change. Returning the same array from render to
   // render matters more than it looks: a terminal reads it through a ref per
@@ -2680,7 +2701,7 @@ export default function App() {
           globalHistory: globalCmdHistory,
           connectionId,
           hostIndex: fingerprint ? (hostIndexByDevice[fingerprint] ?? []) : [],
-          usage: BUILTIN_USAGE_TEMPLATES,
+          usage: usagePackOn ? BUILTIN_USAGE_TEMPLATES : undefined,
         })
         cache.set(key, pool)
       }
@@ -2689,7 +2710,14 @@ export default function App() {
     // A fresh index for one device invalidates only the pools that name it, but the
     // cache is cheap to rebuild and keyed per tab, so dropping it wholesale on any
     // change is simpler than tracking which entries held which device.
-  }, [cmdHistoryByTab, cmdLibrary, globalCmdHistory, hostIndexByDevice, hostHistoryByDevice])
+  }, [
+    cmdHistoryByTab,
+    cmdLibrary,
+    globalCmdHistory,
+    hostIndexByDevice,
+    hostHistoryByDevice,
+    usagePackOn,
+  ])
 
   // Flag book for parameter-level completion: the same built-in pack plus flags
   // observed in this tab's / device's / global history. Keyed like the pool so
@@ -7765,6 +7793,12 @@ export default function App() {
                             settingKey="terminal.ghostSuggest"
                             label={t('termGhostSuggest')}
                             help={t('termGhostSuggestHelp')}
+                          />
+
+                          <TerminalToggleSetting
+                            settingKey="terminal.usagePack"
+                            label={t('termUsagePack')}
+                            help={t('termUsagePackHelp')}
                           />
 
                           <TerminalGhostAcceptSetting />

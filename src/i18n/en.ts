@@ -840,6 +840,9 @@ const en = {
     'While you type, the likeliest command continues the line in grey after the caret — inferred from what has been run here, the persisted history, the commands you added (the command list and the command sets) and what is installed on this device. → finishes the word at the caret, End types the rest; Alt+/ opens the candidate list, where ↑↓ pick and Enter/click puts the whole command on the input line. Inserted, never run. Tab is never taken — it stays the shell’s own completion.',
   termGhostSuggestHelp:
     'On by default; the terminal’s right-click menu toggles it too. Serial consoles are left out — they have no line editor to complete into.',
+  termUsagePack: 'Built-in usage pack',
+  termUsagePackHelp:
+    'Offer the bundled command usage templates and flag notes in parameter completion. Turn off to keep only flags learned from your own history.',
   termGhostAccept: 'Right arrow applies',
   termGhostAcceptWord: 'the nearest part (End = whole command)',
   termGhostAcceptAll: 'the whole command (End = nearest part)',

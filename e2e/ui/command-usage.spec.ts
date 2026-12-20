@@ -127,6 +127,21 @@ test('compound commands complete the last simple command only', () => {
   expect(matchArgCandidates('git commit --am && echo --a', book)).toEqual([])
 })
 
+test('persisted run counts weight history-learned flags', () => {
+  const pack: UsageCommandDef[] = [{ command: 'demo', flags: [{ token: '--alpha' }] }]
+  // `--zeta` was observed first but only once; `--beta` was run five times and
+  // must still rank first among history extras.
+  const book = buildUsageBook(pack, [
+    [{ command: 'demo --zeta', count: 1 }],
+    [{ command: 'demo --beta', count: 5 }],
+  ])
+  expect(matchArgCandidates('demo --', book).map((m) => [m.flag, m.origin])).toEqual([
+    ['--alpha', 'builtin'],
+    ['--beta', 'history'],
+    ['--zeta', 'history'],
+  ])
+})
+
 test('history adds flags for known commands and learns unknown commands', () => {
   const pack: UsageCommandDef[] = [{ command: 'demo', flags: [{ token: '--alpha' }] }]
   const book = buildUsageBook(pack, [

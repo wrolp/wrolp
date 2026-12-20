@@ -206,6 +206,13 @@ pub fn init_db(data_dir: &std::path::Path) -> Result<DbConn, String> {
         .map_err(|e| format!("Migration failed (sessions.{}): {}", column, e))?;
     }
   }
+  // Migration (usage frequency): older DBs lack the run count on command_history.
+  // Every existing row has been run at least once, so the default 1 is truthful.
+  if !has_column(&conn, "command_history", "count")? {
+    conn
+      .execute_batch("ALTER TABLE command_history ADD COLUMN count INTEGER NOT NULL DEFAULT 1")
+      .map_err(|e| format!("Migration failed (command_history.count): {}", e))?;
+  }
   // Migration (command snippets): older DBs lack connection scoping, the
   // per-command parameter / option definitions (stored as JSON arrays), the
   // user-defined list group label and the free-form description. NULL keeps
@@ -1171,7 +1178,9 @@ pub fn vacuum(conn: &Connection, db_path: &Path) -> Result<(u64, u64), String> {
 // ==================== Command history ====================
 
 /// How many commands the persisted history keeps. Older rows are dropped on write.
-pub const COMMAND_HISTORY_KEEP: i64 = 300;
+/// Widened from 300 to 1000 so frequency (`count`) survives longer before a
+/// rarely used command is trimmed (plan COMMAND-USAGE-LIBRARY-PLAN §11 D1).
+pub const COMMAND_HISTORY_KEEP: i64 = 1000;
 
 /// One entry of the persisted (cross-tab, cross-restart) command history, shown in
 /// the terminal pane's 历史 dropdown.
@@ -1184,6 +1193,8 @@ pub struct CommandHistoryDto {
   /// Host or local-terminal label, empty when the session has no host.
   pub host: String,
   pub used_at_ms: i64,
+  /// How many times this exact command was submitted across sessions.
+  pub count: i64,
 }
 
 /// Record a submitted command. Re-running it refreshes the existing row (the
@@ -1198,9 +1209,10 @@ pub fn record_command(
 ) -> Result<(), String> {
   conn
     .execute(
-      "INSERT INTO command_history (command, tab_type, host, used_at_ms) \
-       VALUES (?1, ?2, ?3, ?4) \
-       ON CONFLICT(command) DO UPDATE SET tab_type = ?2, host = ?3, used_at_ms = ?4",
+      "INSERT INTO command_history (command, tab_type, host, used_at_ms, count) \
+       VALUES (?1, ?2, ?3, ?4, 1) \
+       ON CONFLICT(command) DO UPDATE SET \
+         tab_type = ?2, host = ?3, used_at_ms = ?4, count = command_history.count + 1",
       params![command, tab_type, host, used_at_ms],
     )
     .map_err(|e| e.to_string())?;
@@ -1218,7 +1230,7 @@ pub fn record_command(
 pub fn list_commands(conn: &Connection, limit: i64) -> Result<Vec<CommandHistoryDto>, String> {
   let mut stmt = conn
     .prepare(
-      "SELECT command, tab_type, host, used_at_ms FROM command_history \
+      "SELECT command, tab_type, host, used_at_ms, count FROM command_history \
        ORDER BY used_at_ms DESC LIMIT ?1",
     )
     .map_err(|e| e.to_string())?;
@@ -1229,6 +1241,7 @@ pub fn list_commands(conn: &Connection, limit: i64) -> Result<Vec<CommandHistory
         tab_type: row.get(1)?,
         host: row.get(2)?,
         used_at_ms: row.get(3)?,
+        count: row.get(4)?,
       })
     })
     .map_err(|e| e.to_string())?
@@ -2145,6 +2158,9 @@ mod command_history_tests {
         .map(|e| (e.command.as_str(), e.tab_type.as_str(), e.host.as_str()))
         .collect::<Vec<_>>()
     );
+    // `ls` ran twice; `pwd` once. The frequency survives the row update.
+    assert_eq!(list[0].count, 2);
+    assert_eq!(list[1].count, 1);
   }
 
   #[test]
@@ -2167,6 +2183,8 @@ mod command_history_tests {
 
   #[test]
   fn the_table_is_trimmed_to_the_newest_rows() {
+    // D1 raised COMMAND_HISTORY_KEEP from 300 to 1000 so frequency survives
+    // longer; the newest 1000 rows are kept, which this pins at the new bound.
     let conn = conn_with_schema();
     for i in 0..(COMMAND_HISTORY_KEEP + 25) {
       record_command(&conn, &format!("cmd-{i}"), "terminal", "", i).unwrap();
