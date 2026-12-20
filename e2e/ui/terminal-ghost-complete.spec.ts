@@ -1317,6 +1317,31 @@ test('the usage card opens on Alt+Shift+/, lists flags and inserts only on click
   expect(bytes.join('')).not.toContain('\r')
 })
 
+test('Enter closes the usage card (including its error state) without submitting', async ({
+  page,
+}) => {
+  await openTerminal(page, {
+    commandSnippets: [],
+    commandSets: [],
+    failCommands: {
+      fetch_command_usage: 'No help text available for this command',
+    },
+  })
+  await page.keyboard.type('dir ', { delay: 60 })
+  await page.keyboard.press('Alt+Shift+/')
+  const card = page.locator('.term-usage-card')
+  await expect(card).toBeVisible()
+  await expect(card.locator('.term-usage-error')).toContainText(
+    'Could not read usage: No help text available for this command',
+  )
+
+  await page.keyboard.press('Enter')
+  await expect(card).toHaveCount(0)
+  const bytes = await sentInput(page)
+  expect(bytes.join('')).not.toContain('\r')
+  expect(bytes[bytes.length - 1]).toBe(' ')
+})
+
 test('long usage help keeps the bottom section intact and scrollable', async ({ page }) => {
   const longHelp = [
     'Usage: git demo [options]',

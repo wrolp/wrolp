@@ -5509,6 +5509,13 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
         }
         return openUsageCard()
       }
+      // Enter dismisses the card without submitting the shell line. This also
+      // covers the error state (e.g. "no help text available"), where the card
+      // has nothing more to offer and the user expects Enter to close it.
+      if (usageRef.current && ev.key === 'Enter' && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+        closeUsage()
+        return true
+      }
       // Escape only closes when the card is actually open: a bare Esc must stay
       // readline's META prefix otherwise.
       if (usageRef.current && isDismissKey(ev)) {

@@ -717,14 +717,14 @@ Default shortcut: **`Alt+Shift+/`** (the physical `Alt+?` combination; listed as
 2. Press `Alt+Shift+/`. The command/subcommand is resolved from the line (including unfinished subcommand prefixes such as `git reb` → `git rebase`).
 3. The card shows the command and subcommand, version, origin (`from device` / `local`), synopsis, flags with descriptions, and a scrollable `--help` body.
 4. Click a flag chip to **insert** it into the input line (plus a trailing space). Nothing is executed.
-5. `Esc` closes the card; outside clicks/wheel also close it, while scrolling inside the card stays inside the card. While the card is open you can keep typing.
+5. `Esc` or `Enter` closes the card (including its error state); outside clicks/wheel also close it, while scrolling inside the card stays inside the card. `Enter` only dismisses the card — it does **not** submit the shell line. While the card is open you can keep typing.
 
 On-demand fetch and caching:
 
 - For the card, only this explicit action reads `--version` / `--help` from the connected device (SSH, WSL, or local shell); typing never runs remote commands.
 - If the version is already cached, the card reuses the cached body without fetching `--help`.
 - Turn off **Fetch device usage on demand** (`terminal.usageFetch`) in `Settings → Terminal` to keep the card local-only: it shows a notice instead of reading a body, and nothing is fetched or run. Serial / Telnet / BMC terminals are also local-only. Cached `--help` flags and history-learned flags still work in input completion.
-- The card never takes `Tab`, arrow keys, or `Enter`; it is read-only apart from the chip insertion.
+- The card never takes `Tab` or arrow keys; `Enter` dismisses it without submitting the input line. It is read-only apart from the chip insertion.
 
 ### Clear input line shortcut
 
