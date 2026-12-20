@@ -45,6 +45,11 @@ export function UsageCardPanel({
   useLayoutEffect(() => {
     const el = rootRef.current
     if (!el) return
+    // Drop any previous max-height before measuring: the body is an internal
+    // scroll area, so once max-height is applied root.scrollHeight only ever
+    // reports the current (clipped) height. Measuring under the stale clamp
+    // kept the card stuck at the loading row's height after the help arrived.
+    el.style.maxHeight = ''
     const vh = window.innerHeight
     const vw = window.innerWidth
     const rowH = anchor.cellH || 18

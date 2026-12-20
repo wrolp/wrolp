@@ -1294,6 +1294,12 @@ test('the usage card opens on Alt+Shift+/, lists flags and inserts only on click
   await expect(card.locator('.term-usage-title')).toHaveText('git')
   await expect(card.locator('.term-usage-version')).toHaveText('2.39.5')
   await expect(card.locator('.term-usage-text')).toContainText('Usage: git')
+  // The loading state must not freeze the card at one row once help arrives:
+  // synopsis, flag chips and the help body should all have room to render.
+  await expect.poll(async () => (await card.boundingBox())?.height ?? 0).toBeGreaterThan(120)
+  await expect
+    .poll(async () => (await card.locator('.term-usage-text').boundingBox())?.height ?? 0)
+    .toBeGreaterThan(12)
   const calls = (await invokedCalls(page)).filter((c) => c.cmd === 'fetch_command_usage')
   expect(calls.length).toBeGreaterThan(0)
   expect(calls[0].args.input).toMatchObject({ command: 'git', subcommand: '' })
@@ -1309,6 +1315,56 @@ test('the usage card opens on Alt+Shift+/, lists flags and inserts only on click
   const bytes = await sentInput(page)
   expect(bytes[bytes.length - 1]).toBe('--amend ')
   expect(bytes.join('')).not.toContain('\r')
+})
+
+test('long usage help keeps the bottom section intact and scrollable', async ({ page }) => {
+  const longHelp = [
+    'Usage: git demo [options]',
+    ...Array.from({ length: 40 }, (_, i) => `  line ${i + 1} of the help body`),
+    '  Full documentation at https://example.test/docs',
+  ].join('\n')
+  await openTerminal(page, {
+    commandSnippets: [],
+    commandSets: [],
+    commandUsageDetail: {
+      hash: 'long-help',
+      command: 'git',
+      subcommand: '',
+      version: '2.39.5',
+      synopsis: 'Usage: git demo [options]',
+      text: longHelp,
+      flags: [
+        { token: '--all', description: 'Show all', takesValue: false },
+        { token: '--color', description: 'Colorize output', takesValue: true },
+      ],
+      origin: 'device',
+      bytes: longHelp.length,
+      fetchedAt: 1,
+      lastUsed: 1,
+    },
+  })
+  await page.keyboard.type('git ', { delay: 60 })
+  await page.keyboard.press('Alt+Shift+/')
+  const card = page.locator('.term-usage-card')
+  const pre = card.locator('.term-usage-text')
+  await expect(card).toBeVisible()
+  await expect.poll(async () => (await pre.boundingBox())?.height ?? 0).toBeGreaterThan(250)
+  const body = card.locator('.term-usage-body')
+  await body.evaluate((el) => {
+    el.scrollTop = el.scrollHeight
+  })
+  const box = await card.boundingBox()
+  const lastLine = await pre.evaluate((el) => {
+    const range = document.createRange()
+    const text = el.lastChild
+    if (!text) return 0
+    range.setStart(text, Math.max(0, (text.textContent ?? '').length - 20))
+    range.setEnd(text, (text.textContent ?? '').length)
+    return range.getBoundingClientRect().bottom
+  })
+  expect(box).not.toBeNull()
+  expect(lastLine).toBeLessThanOrEqual(box!.y + box!.height)
+  expect(lastLine).toBeGreaterThan(box!.y + box!.height - 80)
 })
 
 test('with device lookup off the usage card shows local-only and never fetches', async ({
