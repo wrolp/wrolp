@@ -104,7 +104,7 @@ async function installEchoingShell(page: Page) {
     ;(window as unknown as { __GHOST_PUSH__: (s: string) => void }).__GHOST_PUSH__ = (s) =>
       pending.push(s)
     internals.invoke = async (cmd: string, args: Record<string, unknown> = {}) => {
-      if (cmd === 'send_input') {
+      if (cmd === 'send_input' || cmd === 'local_send_input') {
         const data = String(args.data ?? '')
         // What a terminal *consumes* rather than prints must not come back as text.
         // Whole escape sequences first: dropping only the control byte would leave
@@ -1315,6 +1315,36 @@ test('the usage card opens on Alt+Shift+/, lists flags and inserts only on click
   const bytes = await sentInput(page)
   expect(bytes[bytes.length - 1]).toBe('--amend ')
   expect(bytes.join('')).not.toContain('\r')
+})
+
+test('the usage card passes the local cmd shell so the backend can probe dir /?', async ({
+  page,
+}) => {
+  await installTauriMock(page, {
+    localTerminals: [{ id: 'lt1', name: 'cmd', cwd: 'C:/repo', shell: 'cmd' }],
+    pollOutputChunks: [['C:\\repo> ']],
+    commandSnippets: [],
+    commandSets: [],
+  })
+  await page.goto('/')
+  await page.locator('.conn-item.local-term-item').filter({ hasText: 'cmd' }).click()
+  await expect(page.locator('.xterm-rows')).toContainText('C:\\repo>')
+  await installEchoingShell(page)
+  await page.locator('.xterm-screen').click()
+  await page.keyboard.type('dir ', { delay: 60 })
+  await page.keyboard.press('Alt+Shift+/')
+
+  await expect
+    .poll(
+      async () => (await invokedCalls(page)).filter((c) => c.cmd === 'fetch_command_usage').length,
+    )
+    .toBeGreaterThan(0)
+  const calls = (await invokedCalls(page)).filter((c) => c.cmd === 'fetch_command_usage')
+  expect(calls[0].args.input).toMatchObject({
+    command: 'dir',
+    kind: 'local',
+    shell: 'cmd',
+  })
 })
 
 test('Enter closes the usage card (including its error state) without submitting', async ({

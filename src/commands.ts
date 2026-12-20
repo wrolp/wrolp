@@ -1021,6 +1021,8 @@ export async function fetchCommandUsage(input: {
   subcommand?: string
   kind?: string
   distro?: string
+  /** Local shell spec (cmd.exe / pwsh / bash), used for cmd `/?` help probes. */
+  shell?: string
   fingerprint?: string
   origin?: 'device' | 'local'
 }): Promise<CommandUsageDto> {
@@ -1031,6 +1033,7 @@ export async function fetchCommandUsage(input: {
       subcommand: input.subcommand ?? '',
       kind: input.kind ?? null,
       distro: input.distro ?? null,
+      shell: input.shell ?? null,
       fingerprint: input.fingerprint ?? null,
       origin: input.origin ?? null,
     },

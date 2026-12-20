@@ -131,21 +131,26 @@ fn valid_flag_token(word: &str) -> Option<String> {
     )
   });
   let base = trimmed
-    .split(|c| c == '=' || c == '<' || c == '[' || c == '(')
+    .split(|c| c == '=' || c == ':' || c == '<' || c == '[' || c == '(')
     .next()
     .unwrap_or("");
-  if base.len() < 2 || !base.starts_with('-') {
+  if base.len() < 2 || !(base.starts_with('-') || base.starts_with('/')) {
     return None;
   }
   let rest = if let Some(rest) = base.strip_prefix("--") {
     rest
+  } else if let Some(rest) = base.strip_prefix('/') {
+    rest
   } else {
     base.strip_prefix('-')?
   };
-  if rest.is_empty() || rest.starts_with('-') {
+  if rest.is_empty() || rest.starts_with('-') || rest.starts_with('/') {
     return None;
   }
-  if rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+  if rest
+    .chars()
+    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+  {
     Some(base.to_string())
   } else {
     None

@@ -203,6 +203,10 @@ pub struct FetchCommandUsageInput {
   pub kind: Option<String>,
   #[serde(default)]
   pub distro: Option<String>,
+  /// Local shell spec (e.g. `cmd.exe`, `pwsh`, `bash`) — lets the probe use
+  /// `dir /?` instead of PowerShell's `--help` for cmd built-ins.
+  #[serde(default)]
+  pub shell: Option<String>,
   #[serde(default)]
   pub fingerprint: Option<String>,
   #[serde(default)]
@@ -259,6 +263,43 @@ fn build_probe_command(
       "env LC_ALL=C LANG=C COLUMNS=80 PAGER=cat GIT_PAGER=cat MANPAGER=cat {quoted} 2>&1 | head -n {lines}"
     )
   }
+}
+
+/// cmd.exe built-ins do not understand `--version` / `--help`; they use `/?`.
+fn cmd_help_flag(command: &str) -> Option<&'static str> {
+  match command.to_ascii_lowercase().as_str() {
+    "assoc" | "attrib" | "break" | "call" | "cd" | "chdir" | "cls" | "color" | "copy" | "date"
+    | "del" | "dir" | "echo" | "erase" | "fc" | "find" | "findstr" | "for" | "goto" | "help"
+    | "if" | "md" | "mkdir" | "more" | "move" | "path" | "pause" | "popd" | "prompt" | "pushd"
+    | "rd" | "rem" | "ren" | "rename" | "rmdir" | "set" | "shift" | "start" | "time" | "title"
+    | "tree" | "type" | "ver" | "verify" | "vol" | "xcopy" => Some("/?"),
+    _ => None,
+  }
+}
+
+fn is_cmd_shell(shell: Option<&str>) -> bool {
+  shell.map_or(false, |spec| {
+    let s = spec.trim().to_ascii_lowercase();
+    s == "cmd" || s.ends_with("cmd.exe") || s.contains("\\cmd.exe") || s.contains("/cmd.exe")
+  })
+}
+
+/// Run a cmd built-in through `cmd.exe /d /c` from the PowerShell helper route.
+/// `/d` skips AutoRun, and the command/sub words were already validated.
+fn build_cmd_probe_command(
+  command: &str,
+  sub_words: &[String],
+  extra: &[&str],
+  lines: usize,
+) -> String {
+  let words: Vec<String> = std::iter::once(command.to_string())
+    .chain(sub_words.iter().cloned())
+    .chain(extra.iter().map(|s| s.to_string()))
+    .collect();
+  format!(
+    "cmd.exe /d /c {} 2>&1 | Select-Object -First {lines}",
+    words.join(" ")
+  )
 }
 
 fn local_route() -> EnumRoute {
@@ -357,19 +398,29 @@ pub async fn fetch_command_usage(
     .filter(|fp| !fp.is_empty());
   let now = now_ms() as i64;
   let windows = route_is_windows(&route);
-
-  let version_flag: Vec<&str> = if command == "kubectl" {
-    vec!["version", "--client"]
+  // cmd built-ins have no `--version` / `--help` and must be asked with `/?`.
+  let cmd_help = if windows && is_cmd_shell(input.shell.as_deref()) {
+    cmd_help_flag(&command)
   } else {
-    vec!["--version"]
+    None
   };
-  let version_raw = run_fetch_route(
-    &route,
-    &build_probe_command(&command, &[], &version_flag, 40, windows),
-    &build_probe_command(&command, &[], &version_flag, 40, true),
-  )
-  .await
-  .unwrap_or_default();
+
+  let version_raw = if cmd_help.is_some() {
+    String::new()
+  } else {
+    let version_flag: Vec<&str> = if command == "kubectl" {
+      vec!["version", "--client"]
+    } else {
+      vec!["--version"]
+    };
+    run_fetch_route(
+      &route,
+      &build_probe_command(&command, &[], &version_flag, 40, windows),
+      &build_probe_command(&command, &[], &version_flag, 40, true),
+    )
+    .await
+    .unwrap_or_default()
+  };
   let version = crate::command_usage::parse_version_line(&version_raw);
 
   // Version hit: the card needs no `--help` execution at all.
@@ -386,10 +437,14 @@ pub async fn fetch_command_usage(
     return Ok(dto);
   }
 
+  let windows_help = match cmd_help {
+    Some(flag) => build_cmd_probe_command(&command, &sub_words, &[flag], 200),
+    None => build_probe_command(&command, &sub_words, &["--help"], 200, true),
+  };
   let raw_help = run_fetch_route(
     &route,
     &build_probe_command(&command, &sub_words, &["--help"], 200, false),
-    &build_probe_command(&command, &sub_words, &["--help"], 200, true),
+    &windows_help,
   )
   .await?;
   let normalized = crate::command_usage::normalize_help(&raw_help);
@@ -448,4 +503,23 @@ pub async fn fetch_command_usage(
     serde_json::json!({ "command": command, "subcommand": subcommand }),
   );
   Ok(dto)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn cmd_builtins_use_slash_help_through_cmd_exe() {
+    assert_eq!(cmd_help_flag("DIR"), Some("/?"));
+    assert_eq!(cmd_help_flag("xcopy"), Some("/?"));
+    assert_eq!(cmd_help_flag("git"), None);
+    assert!(is_cmd_shell(Some("cmd.exe")));
+    assert!(is_cmd_shell(Some("C:\\Windows\\System32\\cmd.exe")));
+    assert!(!is_cmd_shell(Some("pwsh")));
+    assert!(!is_cmd_shell(Some("bash")));
+    let script = build_cmd_probe_command("dir", &[], &["/?"], 200);
+    assert!(script.contains("cmd.exe /d /c dir /?"));
+    assert!(script.contains("Select-Object -First 200"));
+  }
 }

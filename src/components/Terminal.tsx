@@ -5056,6 +5056,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
       subcommand: target.subcommand,
       kind,
       distro: localDistro ?? undefined,
+      shell: isLocal ? localShellType : undefined,
       fingerprint: deviceFingerprint,
     })
       .then((result) => {
