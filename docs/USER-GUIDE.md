@@ -27,6 +27,7 @@
 19. [Settings](#19-settings)
 20. [Window, Tray & Updates](#20-window-tray--updates)
 21. [Data & Security](#21-data--security)
+22. [Terminal Completion, Usage Card & Input Shortcuts](#22-terminal-completion-usage-card--input-shortcuts)
 
 ---
 
@@ -521,6 +522,81 @@ All data lives under `wrolp-terminal/` in the OS config directory:
 
 - Session recording is **off by default** — nothing is captured until you enable it. Turn on **Auto-record sessions** in Settings, use the per-pane record button, or set `WROLP_RECORDING=1` globally.
 - Recording data is stored in the local SQLite database and is never uploaded anywhere.
+
+---
+
+## 22. Terminal Completion, Usage Card & Input Shortcuts
+
+### Ghost completion & parameter completion
+
+Enabled by default for terminal prompts (`Settings → Terminal → Command completion`; the terminal right-click menu also toggles it). Serial consoles are excluded — they have no shell line editor to complete into.
+
+While you type, a **grey tail** shows the likeliest continuation. Completion only inserts text into the input line; it never executes a command. `Tab` is always left to the shell.
+
+| Key | Action |
+|---|---|
+| `→` | Apply the nearest part of the grey tail (or the whole command when **Right arrow applies** is set to whole) |
+| `End` | Apply the other half (the rest of the command, or the current part when `→` applies the whole) |
+| `Alt+/` | Open the candidate list; press again to widen to all matches (up to 200) |
+| `↑` / `↓` | Move the highlight in the open list |
+| `Enter` / click | Insert the highlighted candidate into the input line — never runs it |
+| `Esc` | Dismiss the open list |
+| `Tab` | Never intercepted — goes straight to the shell |
+
+What is offered:
+
+- **Whole-line usage templates (form A)**: common invocations such as `git rebase -i --autosquash HEAD~3`, ranked above raw history.
+- **Flag completion (form B)**: when the current token starts with `-` and the command/subcommand context resolves, the grey tail completes the flag (e.g. `git commit --am` → `end`). Flag candidates lead the grey tail while whole-line templates remain below them in the `Alt+/` list.
+- **Value candidates for flags that take a value**:
+  - `--flag=prefix` (e.g. `git commit --cleanup=st` → `rip`);
+  - `--flag prefix` as a separate token (e.g. `git commit --cleanup st`);
+  - after `--flag ` with a trailing space (lists all known values);
+  - Windows PowerShell also accepts `-Flag:value` (case-insensitive), and cmd-style `/Flag` / `/Flag:value` (e.g. `dir /` → `/s`, `/a`; `dir /a:` → `/a:d`, `/a:h`).
+- **Command/subcommand context** skips values of command-level flags (e.g. `git -C repo status` still resolves `status`).
+- **Filtering**: already-used flags are hidden unless marked repeatable; flags in the same exclusive group as an already-used flag are hidden. Quoted tokens do not trigger completion.
+- **Source badges** tell you where a row came from: `usage combo`, `built-in flag`, `history flag`, and `cached --help`.
+
+Examples:
+
+| Type | Result |
+|---|---|
+| `git s` | Grey tail `tatus -sb` |
+| `git commit --am` | Grey tail `end`; `Alt+/` shows the `--amend` flag and usage combos below it |
+| `git rebase -i ` | Grey tail `--autosquash HEAD~3` |
+| `git commit --cleanup=st` | Grey tail `rip` |
+| `dir /` (Windows cmd) | Flag candidates `/s`, `/a`, … |
+
+### Command usage card
+
+Default shortcut: **`Alt+Shift+/`** (the physical `Alt+?` combination; listed as `Alt+Shift+/` in Settings → Shortcuts and rebindable there).
+
+1. Type a command on the input line with the caret at the end, e.g. `git reb` or `git commit `.
+2. Press `Alt+Shift+/`. The command/subcommand is resolved from the line (including unfinished subcommand prefixes such as `git reb` → `git rebase`).
+3. The card shows the command and subcommand, version, origin (`from device` / `local`), synopsis, flags with descriptions, and a scrollable `--help` body.
+4. Click a flag chip to **insert** it into the input line (plus a trailing space). Nothing is executed.
+5. `Esc` closes the card; outside clicks/wheel also close it, while scrolling inside the card stays inside the card. While the card is open you can keep typing.
+
+On-demand fetch and caching:
+
+- Only this explicit action reads `--version` / `--help` from the connected device (SSH, WSL, or local shell); typing never runs remote commands.
+- If the version is already cached, the card reuses the cached body without fetching `--help`.
+- Turn off **Fetch device usage on demand** (`terminal.usageFetch`) in `Settings → Terminal` to keep the card local-only: nothing is fetched or run. Serial / Telnet / BMC terminals are also local-only.
+- The card never takes `Tab`, arrow keys, or `Enter`; it is read-only apart from the chip insertion.
+
+### Clear input line shortcut
+
+- Default **`Ctrl+U`** while a terminal is focused and the input line has typed, unsubmitted text: clears the line (same behavior as the context-menu **Clear input** item), closes candidate/directory panels, and keeps the key out of the shell.
+- With a bare/empty prompt, or inside a full-screen app (vim, less, etc.), the key is not consumed and native `Ctrl+U` reaches the shell/program unchanged.
+- Rebind or unbind it in `Settings → Shortcuts → Terminal`. The terminal context menu tooltip shows the current live combo.
+
+### Related settings and cache management
+
+- `Settings → Terminal → Command completion`: master switch for the grey tail and candidate list.
+- `Settings → Terminal → Built-in usage pack`: turn off to remove the bundled templates/flags; flags learned from your own history still work.
+- `Settings → Terminal → Fetch device usage on demand`: allow explicit card lookups; off = local-only.
+- `Settings → Terminal → Right arrow applies`: nearest part (`word`) or whole command (`all`).
+- `Settings → Terminal → Command usage cache`: shows cached body count, version-row count, deduplicated/shared rows, and disk size. **Clear usage cache** forgets cached bodies and version mappings but keeps the per-device reported-version records in the device index. The AI `search_help` tool also checks this cache before running `--help` remotely.
+- `Settings → Shortcuts → Terminal`: `Command completion list` (`Alt+/`), `Command usage card` (`Alt+Shift+/`), `Clear input line` (`Ctrl+U`).
 
 ---
 
