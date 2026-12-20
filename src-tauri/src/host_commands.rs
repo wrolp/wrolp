@@ -181,9 +181,25 @@ pub async fn run_route_command(route: &EnumRoute, script: &str) -> Result<String
   }
 }
 
+/// Decode captured child bytes. Windows consoles (and POSIX sessions with a GBK
+/// locale) often emit help text in GBK/CP936 rather than UTF-8; `from_utf8_lossy`
+/// turns every Chinese character into replacement glyphs. Prefer UTF-8, then try
+/// GBK, and only then fall back to lossy UTF-8.
+pub fn decode_bytes(bytes: &[u8]) -> String {
+  if let Ok(s) = std::str::from_utf8(bytes) {
+    return s.to_string();
+  }
+  if let Some(gbk) = encoding_rs::Encoding::for_label(b"gbk") {
+    let (decoded, _, had_errors) = gbk.decode(bytes);
+    if !had_errors {
+      return decoded.into_owned();
+    }
+  }
+  String::from_utf8_lossy(bytes).to_string()
+}
+
 /// Child-process stdout. A failed `powershell.exe` still prints to stderr, and an
-/// unknown distro fails from `wsl.exe` — neither may panic, and anything that is
-/// not valid UTF-8 comes back as whatever `lossy` gives. An empty result is then
+/// unknown distro fails from `wsl.exe` — neither may panic. An empty result is then
 /// silently ignored by the caller, which is the designed behaviour for a device we
 /// cannot enumerate (plan §4, row 1).
 fn decode_child_output(out: &std::process::Output) -> String {
@@ -191,10 +207,10 @@ fn decode_child_output(out: &std::process::Output) -> String {
     eprintln!(
       "[host_commands] enumerator exited {}: {}",
       out.status.code().unwrap_or(-1),
-      String::from_utf8_lossy(&out.stderr).trim()
+      decode_bytes(&out.stderr).trim()
     );
   }
-  String::from_utf8_lossy(&out.stdout).to_string()
+  decode_bytes(&out.stdout)
 }
 
 /// Whether a device's index is missing or old enough to be worth re-collecting
@@ -430,6 +446,15 @@ fn looks_like_command(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn decoded_child_output_accepts_utf8_and_gbk() {
+    assert_eq!(decode_bytes(b"plain ascii"), "plain ascii");
+    let (gbk, _, _) = encoding_rs::Encoding::for_label(b"gbk")
+      .unwrap()
+      .encode("中文帮助");
+    assert_eq!(decode_bytes(&gbk), "中文帮助");
+  }
 
   #[test]
   fn posix_script_guards_every_section() {

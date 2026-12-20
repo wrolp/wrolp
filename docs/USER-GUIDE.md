@@ -723,6 +723,7 @@ On-demand fetch and caching:
 
 - For the card, only this explicit action reads `--version` / `--help` from the connected device (SSH, WSL, or local shell); typing never runs remote commands. cmd.exe built-ins are asked with `/?` (e.g. `dir /?`) instead of `--help`, and have no version probe.
 - If the version is already cached, the card reuses the cached body without fetching `--help`.
+- Captured help output is decoded as UTF-8 first, with a GBK/CP936 fallback for Chinese Windows consoles, so localized help is not mojibake.
 - Turn off **Fetch device usage on demand** (`terminal.usageFetch`) in `Settings → Terminal` to keep the card local-only: it shows a notice instead of reading a body, and nothing is fetched or run. Serial / Telnet / BMC terminals are also local-only. Cached `--help` flags and history-learned flags still work in input completion.
 - The card never takes `Tab` or arrow keys; `Enter` dismisses it without submitting the input line. It is read-only apart from the chip insertion.
 
