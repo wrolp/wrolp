@@ -15,7 +15,7 @@
 7. [Local Terminal](#7-local-terminal)
 8. [SFTP File Management](#8-sftp-file-management)
 9. [Remote File Editor](#9-remote-file-editor)
-10. [Hex & Image Viewer](#10-hex--image-viewer)
+10. [Hex, Image & Document Previews](#10-hex-image--document-previews)
 11. [Split Panes & Floating Windows](#11-split-panes--floating-windows)
 12. [Session Recording](#12-session-recording)
 13. [Command Sets](#13-command-sets)
@@ -104,8 +104,25 @@ When you type `cd` in the shell, the SFTP file panel follows automatically (the 
 Right-click in the terminal to:
 
 - **Copy / Paste**.
+- **Clear input**: clear typed, unsubmitted shell input (the tooltip shows the live shortcut, default `Ctrl+U`).
+- **Select all**.
 - **Ask AI (selected text)**: send the selection to the AI assistant as context.
 - **Add to Command List**: save the selected command into the floating snippet list.
+
+Ghost/parameter completion, the command usage card (`Alt+Shift+/`) and the clear-input shortcut are covered in [Terminal Completion, Usage Card & Input Shortcuts](#22-terminal-completion-usage-card--input-shortcuts).
+
+### Status Bar & Command History
+
+Each terminal pane has a status bar at the bottom:
+
+- **Status dot** on the left (connection state).
+- **History** button on the right: opens a dropdown listing commands run in **this terminal** (session list, first section) and then commands run in **any terminal** (persisted list, second section, deduplicated against the current section). Each global row shows its source host/terminal in the tooltip.
+  - Use `↑` / `↓` to move the highlight, `Enter` / `Space` or click to insert the command on the input line — it is **inserted, not executed** (goes through the same paste pipeline as the command list, so bracketed paste / quoting rules still apply).
+  - The row's `✕` button or `Delete` / `Backspace` on the highlighted row forgets that command from the current terminal's list and the persisted table.
+  - `Esc` or clicking outside closes the dropdown. Plain `↑` / `↓` in the terminal itself remain the shell's own recall.
+  - Persisted history keeps the newest **1000** commands across sessions and tracks run `count` for frequency ranking; shortcut **`Ctrl+Shift+H`** opens this dropdown for the focused terminal.
+- **Tail room** / **Line numbers** per-pane toggles (override the global Terminal/Appearance setting for this pane).
+- **Terminal width × height** in columns/rows when known.
 
 ---
 
@@ -209,13 +226,18 @@ The **Files** panel in the sidebar provides a remote file tree and operations.
 - **Set current dir as root**: virtually root the tree at the current directory.
 - **Set current dir as SSH startup dir**: write the current path back to the connection's startup directory.
 - **Shell sync**: enable/disable `cd` sync between terminal and file panel.
+- **Sort & display**: sort by Name / Size / Modified time with ascending/descending order (persisted); toggle **Show date** and **Show permissions**.
+- **Permissions column**: shows permission bits such as `rwxr-xr-x`; right-click a file → **Edit permissions** to toggle Read/Write/Execute for Owner/Group/Others or enter a 3–4 digit octal mode (`0–7`).
+- **Dual-pane file view** (`Ctrl+Shift+F` / command palette): two file trees side by side for copying between hosts/directories.
 
 ### File Operations
 
-- New file / new folder, rename, delete.
+- New file / new folder, multi-selection rename, delete (multi-select confirmation with deleted N/M progress).
 - **Upload / Download**: single files and whole folders; **pause / resume** with progress.
 - **Drag-and-drop upload**: drop local files or folders onto the panel.
 - **Clipboard paste**: paste files from the clipboard; cross-directory copy/paste prompts on conflicts.
+- **Remote-internal copy / paste**: right-click **Copy**, then **Paste** in the target directory; if the destination name exists, a rename dialog suggests a non-conflicting name (`name copy.ext`, `name copy 2.ext`, …).
+- **Move**: drag or paste moves items; an existing destination name is rejected with a conflict message rather than overwritten.
 - **Custom create dialog**: an in-app dialog (not the native prompt) for creating files/folders.
 
 ### Transfer Management
@@ -240,18 +262,25 @@ The file panel also browses files in:
 
 ## 9. Remote File Editor
 
-- Monaco-based inline editor; opens as a split-pane or a floating window.
-- **Encoding auto-detect**: UTF-8 → GBK. Non-UTF-8 files are flagged and must be re-saved in the same charset.
-- **Unsaved-changes prompt**: closing a dirty editor asks **Save & Close** / **Discard**.
-- **Language selection**: pick syntax highlighting manually (options sorted alphabetically).
-- A max open size (MB) is configurable in Settings; oversized files cannot open in the built-in editor.
+- Monaco-based inline editor; opens as a split pane or floating window.
+- **Encoding**: auto-detected (UTF-8 → GBK); when flagged, save with the original encoding to avoid data loss.
+- **Line endings**: switch between LF and CRLF.
+- **Language**: detected from the extension (list sorted alphabetically) or chosen manually.
+- **Editing options**: word wrap, tab size, minimap, whitespace display (all / boundary / trailing), sticky scroll; save with `Ctrl+S`.
+- **Markdown / HTML preview**: `.md` and `.html` files have a read-only **Preview** toggle; unsaved edits update it live; files above ~1 MiB fall back to raw text.
+- **Unsaved prompt**: closing a dirty editor offers **Save & Close** / **Discard** / Cancel; a separate setting controls confirmation when closing a terminal that still has open files.
+- **Save failure recovery**: permission errors keep the buffer and show a banner with **Copy content**, **Retry**, and **Save as another user / Save with sudo** (prompts for sudo password).
+- **Switch SFTP user**: save under another SFTP account from the save-failure flow.
+- **Max openable file size (MB)** is configurable in Settings; larger files cannot open in the built-in editor and oversized Markdown/HTML falls back to plain text.
 
 ---
 
-## 10. Hex & Image Viewer
+## 10. Hex, Image & Document Previews
 
-- **Hex view**: binary files opened in the editor can be viewed as a hex dump.
-- **Image preview**: image files preview inline (MIME auto-detected by the backend).
+- **Image preview**: image files render inline using the backend-probed MIME type.
+- **Hex viewer (read-only)**: binary files show offset, hex bytes and ASCII; large files page the next 1 MiB with remaining byte count shown.
+- **Markdown preview**: GFM rendering (tables, task lists, etc.); relative images on remote hosts do not load, and oversized documents fall back to raw text.
+- **HTML preview**: read-only iframe with `sandbox=""` — no scripts, forms, top-level navigation or popups; relative assets do not load, absolute `http(s)` assets do, and oversized documents fall back to raw text.
 
 ---
 
@@ -285,19 +314,21 @@ Right-click a split-pane tab → **Duplicate tab** to clone it into a new split 
 - Recording is **off by default**. Turn on **Auto-record** in **Settings** to start automatically when an SSH connection opens, or use the per-pane record button to record manually.
 - The env var forces it globally: `WROLP_RECORDING=1` / `true` turns recording on, `0` / `false` turns it off.
 
-### Content
+### Storage (files + SQLite index)
 
-- Events are buffered in memory and flushed to SQLite every 5s and on disconnect.
-- Two event kinds: `input` (raw keystrokes) and `command` (full command line captured on Enter, preserving tab-completed text).
+- Each session's event stream is written to its own **NDJSON (`.jsonl`)** file:
+  `<data-root>/recordings/<workspace>/<group or __ungrouped__>/<connection>/<time>_<session>.jsonl`
+  — one compact JSON record per line (sequence, timestamp, direction, content).
+- Events are buffered in memory and appended every 5 s, on disconnect, and on app exit; SQLite keeps only the `sessions` index plus event count / file path, and new recordings no longer store events in `session_events`.
+- Empty recordings (no events) leave no session row or file.
+- Legacy SQLite `session_events` can be exported once via **Migrate legacy recordings to files** in the Recordings panel (old rows are deleted after success; irreversible).
 
 ### Replay & Management
 
 The **Recordings** panel at the bottom:
 
-- Lists all session recordings (grouped by connection, with counts).
-- **Replay**: watch in the replay area; supports **step forward / step back** and **end**.
-- **Extract commands**: pull command lines out of a recording.
-- **Delete**: single, or **Delete all sessions** (irreversible).
+- Lists all recordings; header actions include Refresh, **Migrate legacy recordings to files**, **Rescan recordings to rebuild index**, and **Delete all sessions**.
+- Per-row actions: **Replay** (Step forward / Step backward / End), **Extract commands** (prefills the command-set editor), **Export as .cast** (asciinema), **Show in folder**, Delete session, and Rename.
 
 ---
 
@@ -326,42 +357,56 @@ The **Command Sets** panel at the bottom:
 
 ## 14. Floating Command Snippet List
 
-A floatable panel for saving and quickly sending single commands to the terminal.
+A floatable panel for saving command snippets and quickly sending/executing them, with connection/group organization, parameters and options.
 
-### Add
+### Add / Edit
 
-- Select text in the terminal or AI chat → right-click **Add to Command List**.
-- Or click **Add command** inside the panel; supports an **alias** (e.g. "Check disk usage" → `df -h`).
+- Select text in a terminal or AI chat → right-click **Add to Command List**, or click **Add command** in the panel.
+- Fields include optional **Alias**, **Command**, **Description**, and **Connection** (empty = General).
+- Use `${name}` placeholders in the command, e.g. `docker logs ${container} --tail ${lines}`; parameter rows are generated below. Names must start with a letter/underscore and contain only letters, digits, underscores; each parameter can be text or dropdown (comma/newline-separated options), with default, description and **enabled by default**.
+- **Parameters & options** editor:
+  - **Exclusive group**: same-value entries are mutually exclusive; checking one unchecks the others.
+  - **Link**: enabling one item auto-checks selected entries (unchecking does not reverse).
+  - Options define a command fragment/token, optional display label, value type (**none / text / dropdown**), and **space-separated** vs `=` joining (`--x v` vs `--x=v`).
+- Unreferenced command placeholders are flagged as orphaned.
 
 ### Find & Organize
 
-- **Search**: filter by keyword.
-- **Favorite only**: show only favorites.
-- **Show hidden**: reveal hidden snippets.
-- Each snippet can be **favorite/unfavorite**, **hide/unhide**, **delete**.
+- **Search**, **Favorite only**, **Show hidden**, and **Only current connection** filter.
+- **Grouping**: by connection or custom groups; move snippets between groups (context menu or drag); create/rename/delete groups (deleting a group moves its commands to Ungrouped without deleting them).
+- **Sort mode**: Manual, Name, Recently modified, plus Reset sort.
+- Each snippet can be **favorite/unfavorite**, **hide/unhide**, or **delete**.
 
 ### Variables
 
-- Write variables in a command, e.g. `ssh {user}@{host}`.
-- Before sending, a **Fill variables** dialog prompts for the current values.
-- **Variable manager**: define global variables (name, default, description) reused across snippets. Variable names must start with a letter or underscore and contain only letters, digits, and underscores.
+- Snippets reference variables with `${name}`. Before sending, the **Fill variables** dialog collects variable/parameter/option values; required values must be filled.
+- **Variable manager** (`Variables`): define global variables (name, default value, description) shared across snippets. Names must start with a letter/underscore and contain only letters/digits/underscores.
 
 ### Send
 
-- Click a snippet to send it to the terminal (press Enter to execute).
+- Clicking a snippet inserts/executes it in the active terminal (sends a final Enter); variables/options are collected first when defined.
 - Panel opacity is adjustable.
 
 ---
 
 ## 15. Docker Containers & Logs
 
-The **Docker** panel in the sidebar / bottom (requires a connected server with Docker).
+The **Docker** panel in the sidebar / bottom (remote requires a connected server with Docker; also supports the local Docker daemon, showing a retry prompt when it is not running). Tabs at the top switch between **Containers** and **Images**.
 
 ### Container List
 
 - Shows running containers by default; check **All** to include stopped ones.
-- Per container: **Start / Stop / Restart / Delete** (delete only on stopped containers, irreversible).
+- State badges: Running / Restarting / Paused / Exited / Dead / Created / Unknown; port mappings are listed (exposed-only ports are marked separately).
+- Per container: **Start / Stop / Restart / Delete** (delete only on stopped containers, irreversible); right-click to copy container name or container ID.
 - The list auto-refreshes after an action.
+
+### Images
+
+- The Images view lists images on the local/remote daemon; right-click to copy the image `name:tag` or image ID.
+- **Export image…**: exports a tar; for SSH remotes there are two destinations:
+  - **Save to server**: write directly on the remote host (does not pass through this machine), with remote directory browsing or manual path entry;
+  - **Download to local**: stream over SSH to a local file (large images take time).
+- **Delete**: removes a tag reference or dangling image; the confirmation warns that shared images or in-use images may be refused by Docker. Never forced.
 
 ### Analyze Container
 
@@ -379,7 +424,7 @@ Right-click a running container → **Analyze container** to see:
 
 ### Enter Shell
 
-Right-click a container → **Enter Shell** to get an interactive terminal in that container.
+Right-click a container → **Enter Shell** to get an interactive terminal in that container; container files can also be browsed in the file panel (see Section 8).
 
 ---
 
@@ -398,43 +443,49 @@ Click **Analyze Host** for a read-only overview:
 ### Command Help
 
 - Look up a command's `--help` / man-page text **on that server** (`command_help`) — handy for offline hosts.
+- The AI `search_help` tool checks the local command usage cache first and reuses a cached normalized body without running `--help` remotely; a miss is fetched, normalized, cached, and returned.
+- The terminal usage card (`Alt+Shift+/`) uses the same cache and refreshes it on demand (see [Section 22](#22-terminal-completion-usage-card--input-shortcuts)).
 
 ---
 
 ## 17. AI Assistant
 
-Open via the **AI Chat** button in the titlebar or the tab. Two modes:
+Open via the **AI Chat** button in the titlebar or a terminal's AI dock button. Three modes (default configurable in `Settings → AI → AI mode`, also switchable from the chat input mode menu):
 
-- **Chat**: non-streaming Q&A.
-- **Agent**: streaming with tool-calling; can run read-only / restricted actions on connected servers.
+- **Chat**: conversation only — no commands/tools run.
+- **Run commands**: streaming agent loop with tool calls; can run commands on connected servers.
+- **Read-only**: agent loop restricted to view/read commands; mutating commands are blocked.
+
+The pane-level AI can dock left / right / top / bottom, be popped out or closed and resized. The Inspector's global AI chat is unbound (no terminal): it can chat only and cannot execute commands or make destructive changes.
 
 ### Configuration (Settings → AI)
 
-- Save multiple **endpoints** (`AiEndpointProfile`), each with: API key, base URL, model, system prompt.
-- Pick one as the **active endpoint**.
-- **Fetch models**: pull the model list from `{endpoint}/v1/models` to populate the dropdown; manual entry is always available.
-- API keys are encrypted at rest via an AES-256-GCM file vault (machine-specific `vault.key`; no OS keyring).
+- Save multiple **endpoints**, each with API key, base URL, model and system prompt; pick one as **active endpoint**.
+- **Fetch models** from `{endpoint}/v1/models` to fill the dropdown; manual model entry is always available.
+- **Tool-call format**: `nested` (standard OpenAI structure) or `flat` (name/arguments at top level).
+- **Conversation history**: **Save conversations** persists each AI chat locally; **Restore last conversation** reopens the last conversation per connection/terminal. **Rebuild index** scans `ai-sessions/` files to restore index rows.
+- API keys are encrypted at rest via an AES-256-GCM file vault (`vault.key`, no OS keyring).
 
-### Usage
+### Conversations, Templates & Usage
 
-- **Multimodal**: attach images to a message so the model can reason about screenshots/diagrams.
-- **Templates**: built-in categories (Troubleshoot / Security / Backup & cron / Performance & network), plus custom templates (with categories, hide/restore).
-- **Edit & re-send**: edit any past message and re-run it.
-- **Stop**: abort an in-flight generation; resume from where it stopped.
-- **Send to terminal**: Bash code blocks in assistant messages offer one-click **copy**, or **send to terminal** to execute.
-- **Tool cards**: tool calls are grouped under their assistant message, with status `pending → executing → done/error`; expand to view args and results.
-- **Sensitive-command confirmation**: destructive commands prompt **Allow / Deny** before executing.
+- **Sessions**: new conversation, conversation list (per scope or Global), search, pin/unpin, rename, delete, **Export conversation** (Markdown/JSON), copy conversation. Messages/tool calls are stored as NDJSON `.jsonl` files under `<data-root>/ai-sessions/<workspace>/<connection>/<time>_<id>.jsonl`; SQLite holds the index.
+- **Multimodal**: attach images to a message for screenshots/diagrams.
+- **Templates**: built-in categories (Troubleshoot / Security / Backup & cron / Performance & network) and custom templates (name, prompt, custom category); manage groups (rename/delete moves templates to uncategorized), hide/restore built-ins.
+- **Edit & re-send** any past message; **Stop** aborts an in-flight generation and can resume.
+- **Send to terminal**: Bash code blocks in assistant messages offer one-click **copy** or **send to terminal** to execute.
+- **Tool cards / Call flow**: tool calls are grouped under assistant messages (`pending → executing → done/error`, expand args/results); the **Call flow** panel shows request/response/tool-call/resume phases, round count, backend elapsed time, tool format/args and available tools. It shows call phases, not model chain-of-thought.
+- **Sensitive-command confirmation**: destructive commands prompt **Allow / Deny**; allowed/denied decisions appear in the call flow.
+- **AI appearance control**: in `Settings → Appearance → AI appearance & system configuration`, enable AI reading/editing display settings (theme & colors, terminal, output highlighting, UI/language), optionally require confirmation before changes; history supports undo/clear. Large changes and full resets always confirm; AI never accesses credentials, API keys or data directories.
 
-### Behavior Toggles
+### Behavior toggles
 
-- **Read-only mode**: when on, the AI defaults to running only view-type commands (status, logs, reads); mutating commands are blocked. Toggle "read-only / writable" at the top of the panel.
-- **Run in terminal**: when on, AI commands are typed into the current terminal like manual input (visible, recorded, shares cwd/env/sudo). When off, they run silently in the background (exit code only). Falls back to silent execution when no active terminal exists.
-- **Max rounds**: caps the number of "assistant reply + tool call" rounds in one agent loop (default 200; 0 = unlimited) to prevent loops.
+- **Run in terminal**: when on (default), AI commands are typed into the current terminal like manual input (visible, recorded, share cwd/env/sudo); off runs silently in the background (exit code only). Falls back to silent mode with no active terminal.
+- **Max rounds**: caps assistant-reply + tool-call rounds per run (default 200; 0 = unlimited).
 
-### Terminal Integration
+### Terminal integration
 
 - Select text in the terminal → right-click **Ask AI (selected text)** to send it as context.
-- Docker logs support **Ask AI (all logs)** or (selected text).
+- Docker logs support **Ask AI (all logs)** or selected text.
 
 > If no AI endpoint is configured, you'll be prompted to configure one in Settings.
 
@@ -442,28 +493,52 @@ Open via the **AI Chat** button in the titlebar or the tab. Two modes:
 
 ## 18. Network Scan
 
-Open the dialog via the **Scan Network** button above the connection list to discover open SSH/Telnet services in a subnet and add them as connections.
+The **Scan Network** button above the connection list (also reachable from the welcome page and command palette) opens the **Network** tab of the right-side inspector instead of a blocking modal — the terminal stays usable while a scan runs. Scans only run when you explicitly click Start and are never triggered automatically.
 
-### Inputs
+### Methods & Inputs
 
-- **Target**:
-  - CIDR: `192.168.1.0/24`
-  - Single IP: `10.0.0.5`
-  - End-range: `192.168.1.10-192.168.1.20`
-- **Ports**: comma-separated, e.g. `22,2222`.
-- **Group (optional)**: which group scanned connections go into (can create a new one).
-- **Advanced**: timeout (ms), concurrency.
+- **Method**:
+  - **TCP port scan**: probes ports with a plain TCP `connect`, classifies SSH / Telnet / VNC / unknown from the first bytes, and lets you add open results as connections.
+  - **UDP port scan**: sends protocol-shaped probes (DNS / mDNS / NTP / SNMP / TFTP / SSDP; a one-byte payload for other ports) and lists only ports that actually answer. **Read-only** — no add-to-connection action.
+  - **ICMP ping sweep**: finds live hosts answering ping. **Read-only** — no add-to-connection action.
+- **Target**: a multi-line textarea; one target per line or comma-separated entries on a line; blanks and duplicates are ignored. Supported specs:
+  - Single IP: e.g. `10.0.0.5` (TCP/UDP accept IPv4/IPv6; **ICMP accepts IPv4 only** and rejects IPv6 with a clear error);
+  - IPv4 CIDR: e.g. `192.168.1.0/24` (every address in the subnet is probed);
+  - IPv4 range: `192.168.1.10-192.168.1.20` or shorthand `192.168.1.10-20` (reversed ranges are normalized; start and end must share the first three octets).
+  - Total probes are capped at **65,536** (targets × ports, or addresses for ICMP); exceeding it returns an error.
+- **Ports** (TCP / UDP only; each method remembers its own list): comma-separated port numbers 1–65535, deduplicated and sorted. Defaults:
+  - TCP: `22,23,5900,5930` (the protocols a result can be saved as: SSH / Telnet / VNC / SPICE);
+  - UDP: `53,123,161,69` (DNS / NTP / SNMP / TFTP).
+- **Group (optional, TCP only)**: leave ungrouped, pick an existing group, or choose **New group** and type a name; added connections use this group.
+- **Advanced** (expanded on demand):
+  - **Timeout (ms)**: default `600`, form range 50–10000 (UDP / ICMP clamp to a 100 ms minimum in the backend);
+  - **Concurrency**: default `200`, range 1–1000 (ICMP is clamped to at most 256 in the backend).
 
-### Scanning
+### Scanning & Results
 
-- Click **Start Scan**; the progress bar shows "probed N/M".
-- The results table lists only **open** ports: open marker, IP, port, service (SSH/Telnet/unknown), banner, latency.
-- The table header is sticky; only the body scrolls.
+- Click **Start Scan**; while running the button reads **Scanning…** and cannot be clicked again. There is no cancel button. Starting a new scan clears the previous results, added flags and protocol picks.
+- A spinner, `probed N/M` (done/total) and a progress bar show progress; results stream in batches (~100 ms per batch), and you can keep using the terminal and other panels during the scan.
+- Results appear as a list (not a multi-column table), merged/deduplicated by `ip:port` (or by `ip` for ICMP), and list only open ports / answering UDP ports / live hosts. Errors appear between the form and results.
 
-### Add
+#### TCP port scan
 
-- Each row has an **Add** button to create a connection from that host (reuses the new-connection flow).
-- **Add All** imports every result at once.
+- Each row shows a status dot, `IP:port`, a service badge (SSH / Telnet / VNC / Unknown), latency in ms, and the banner on its own line when present.
+- Each row has a **Protocol to save** dropdown: SSH / Telnet / VNC / SPICE, initialized from the banner (Telnet / VNC when identified, SSH otherwise).
+- **Add**: saves a connection named `ip:port` with the row's host/port, default username `root` for SSH (empty otherwise), the selected kind and the chosen group; the row then shows ✓ **Added** and the sidebar connection list refreshes.
+- **Add All** (top button): imports every open result not yet added.
+- Identification only reads the banner the server sends first (`SSH-`, `RFB `, Telnet IAC / login prompt, etc.); it never attempts a login or collects credentials. Unrecognized banners are shown as **Unknown** with the banner text preserved.
+
+#### UDP port scan
+
+- Lists only ports that replied: `IP:port`, service (DNS / NTP / SNMP / TFTP / mDNS / SSDP / Unknown), latency, and the first line of the reply.
+- Read-only list — no Add, Group or Add All controls.
+- Note: UDP has no handshake; a silent port may still be open behind a filter or dropping packets, so "no UDP response" does not prove it is closed.
+
+#### ICMP ping sweep
+
+- Lists only live hosts: `IP` and round-trip latency (`—` when not reported); read-only, no Add button.
+- Hosts behind firewalls that drop ICMP do not answer, so the live-host list can undercount.
+- On Windows this uses the IP Helper `IcmpSendEcho` API (no admin rights / raw sockets required); on other platforms it shells out to the system `ping`.
 
 > Only scan networks you are authorized to access.
 
@@ -485,17 +560,82 @@ Click the **Settings** icon in the titlebar.
 - **Updates**: check for updates, download & install.
 - **About**: version/build info, **Open config directory**.
 
+### Appearance
+
+- Language, theme, terminal palette, accent color and window opacity.
+- **AI appearance & system configuration**: allow AI to read/modify display settings, allowed categories (theme & colors / terminal / output highlighting / UI & language), require confirmation before changes, and AI appearance modification history with undo/clear.
+
+### Terminal
+
+- **Command completion**: master switch for the grey tail and `Alt+/` candidate list (default on).
+- **Show `cd` suggestions**: directory dropdown while typing `cd <partial path>`.
+- **Built-in usage pack**: bundled whole-line templates and flag notes (default on). Turning it off keeps flags learned from history and cached device `--help` flags.
+- **Fetch device usage on demand**: allow the usage card to read `--version` / `--help` from the connected device (default on). Off (and on Serial / Telnet / BMC) the card stays local-only and shows a notice instead of reading any body; cached device flags and history-learned flags still participate in input completion.
+- **Right arrow applies**: nearest part (`word`) or the whole command (`all`).
+- **Command usage cache**: cached body/version-row counts, dedup savings, disk size, and **Clear usage cache**.
+- Other options in this pane include **Tail room**, **Line numbers**, the `cd` suggestion toggle and the **Continuation symbol**; font, cursor and theme options live in **Appearance**.
+- See [Section 22](#22-terminal-completion-usage-card--input-shortcuts) for the full completion, usage-card and input-shortcut workflow.
+
+### Shortcuts
+
+`Settings → Shortcuts` lists every bindable action by group and supports rebinding, unbinding, conflict checks and restoring defaults. Terminal-scoped bindings are answered by the terminal, not the window. `Ctrl` means Cmd on macOS. Shell/OS-reserved keys (Tab, Enter, Space, Ctrl+C/V/X/Z/D/W, Alt+Tab, etc.) are refused; readline control keys are bindable but flagged with a caution.
+
+Current default shortcuts:
+
+| Group | Action | Default |
+|---|---|---|
+| Panel | Command palette | `Ctrl+K` |
+| Panel | Show or hide the sidebar | `Ctrl+B` |
+| Panel | Move the sidebar to the other side | `Ctrl+Alt+B` |
+| Panel | Show or hide the panel | `Ctrl+J` |
+| Panel | Move the panel between bottom and right | `Ctrl+Alt+J` |
+| Panel | Show or hide the inspector | `Ctrl+Alt+I` |
+| Panel | Minimal mode | `Ctrl+Shift+Z` |
+| Panel | Split the terminal | `Ctrl+\` |
+| Command | Command snippets list | `Ctrl+Shift+P` |
+| Command | Command history | `Ctrl+Shift+H` |
+| Command | Dual-pane file view | `Ctrl+Shift+F` |
+| Terminal | Command completion list | `Alt+/` |
+| Terminal | Command usage card | `Alt+Shift+/` |
+| Terminal | Clear input line | `Ctrl+U` |
+| Terminal | Scroll back one page | `Shift+PageUp` |
+| Terminal | Scroll forward one page | `Shift+PageDown` |
+| Terminal | Jump to the oldest output | `Shift+Home` |
+| Terminal | Jump back to the prompt | `Shift+End` |
+| Editor | Save file | `Ctrl+S` |
+| Overlay | Close a pop-up | `Esc` |
+
 ### AI
 
-See [AI Assistant → Configuration](#17-ai-assistant).
+- Endpoint management, model fetch, active endpoint, tool-call format, AI mode (Chat / Run commands / Read-only), conversation persistence / restore / index rebuild.
+- See [AI Assistant](#17-ai-assistant).
+
+### Security
+
+- **Strict host-key checking**: block/warn when an SSH host key changes.
+- **Clipboard sync with VNC/SPICE consoles**, with separate **Receive console clipboard** and **Send clipboard to console** toggles.
+
+### Data
+
+- **Data directory (storage location)**: browse/reset to default; applies on next start (empty folder copies existing data; non-empty is used as-is); optional **copy `vault.key` during migration**.
+- **Database**: shows `wrolp.db` disk usage and reclaimable space, with **Shrink now** (VACUUM).
+- Recording migration/index rescan actions are available in the Recordings panel.
+
+### About
+
+- Version/build info, open config directory, check for updates and install.
 
 ---
 
 ## 20. Window, Tray & Updates
 
-- **Custom titlebar**: minimize / maximize (restore) / always-on-top / settings.
+- **Custom titlebar**: minimize / maximize (restore) / always-on-top / AI Chat / Settings; drag empty areas to move the window, double-click to maximize/restore.
+- **Workspace tabs**: workspace tabs are merged into the titlebar; switch, drag-reorder and use their context menus there. Interactive tab controls use `no-drag` so clicks do not start a window drag.
 - **Always-on-top**: toggle from the titlebar.
 - **Opacity**: adjustable in Settings and persisted.
+- **Minimal mode** (`Ctrl+Shift+Z`): hides titlebar, activity rail, sidebar, tab bar, panel and bottom status bar, leaving only the terminal; exit minimal mode to restore.
+- **Bottom status bar**: toggleable in Settings; shows connection state, terminal dimensions, recording indicator and available updates.
+- **Theme & language**: `Settings → Appearance` switches light/dark theme, language, terminal palette, accent color and terminal fonts.
 - **Tray icon**: closing the main window hides to tray by default (rather than quitting).
 - **Window state persistence**: position, size, and opacity are restored after restart.
 - **Auto-updater**: prompts to download & install when a new version is detected (a real pubkey must be configured before shipping — see `README`).
@@ -510,7 +650,9 @@ All data lives under `wrolp-terminal/` in the OS config directory:
 
 - `window.json`: window geometry, opacity, recording & keepalive settings.
 - `connections.json`: connection and workspace configs (**encrypted**).
-- `wrolp.db`: SQLite (WAL mode) for session recordings and command sets.
+- `wrolp.db`: SQLite (WAL mode) for recording session index / DB stats, command sets/snippets, command history (with run frequency), the device command index, cached command usage (`--help` bodies + version mappings) and the AI session index.
+- `recordings/`: session recording NDJSON event files (`<workspace>/<group>/<connection>/<time>_<session>.jsonl`); legacy `session_events` are written here after migration.
+- `ai-sessions/`: AI conversation NDJSON message files (`<workspace>/<connection>/<time>_<id>.jsonl`).
 - `vault.key`: machine-specific encryption key file.
 
 ### Encryption
@@ -521,7 +663,7 @@ All data lives under `wrolp-terminal/` in the OS config directory:
 ### Recording & Privacy
 
 - Session recording is **off by default** — nothing is captured until you enable it. Turn on **Auto-record sessions** in Settings, use the per-pane record button, or set `WROLP_RECORDING=1` globally.
-- Recording data is stored in the local SQLite database and is never uploaded anywhere.
+- Recording data is stored locally in `recordings/` (NDJSON event files) plus the SQLite session index, and is never uploaded anywhere.
 
 ---
 
@@ -578,9 +720,9 @@ Default shortcut: **`Alt+Shift+/`** (the physical `Alt+?` combination; listed as
 
 On-demand fetch and caching:
 
-- Only this explicit action reads `--version` / `--help` from the connected device (SSH, WSL, or local shell); typing never runs remote commands.
+- For the card, only this explicit action reads `--version` / `--help` from the connected device (SSH, WSL, or local shell); typing never runs remote commands.
 - If the version is already cached, the card reuses the cached body without fetching `--help`.
-- Turn off **Fetch device usage on demand** (`terminal.usageFetch`) in `Settings → Terminal` to keep the card local-only: nothing is fetched or run. Serial / Telnet / BMC terminals are also local-only.
+- Turn off **Fetch device usage on demand** (`terminal.usageFetch`) in `Settings → Terminal` to keep the card local-only: it shows a notice instead of reading a body, and nothing is fetched or run. Serial / Telnet / BMC terminals are also local-only. Cached `--help` flags and history-learned flags still work in input completion.
 - The card never takes `Tab`, arrow keys, or `Enter`; it is read-only apart from the chip insertion.
 
 ### Clear input line shortcut
@@ -592,8 +734,8 @@ On-demand fetch and caching:
 ### Related settings and cache management
 
 - `Settings → Terminal → Command completion`: master switch for the grey tail and candidate list.
-- `Settings → Terminal → Built-in usage pack`: turn off to remove the bundled templates/flags; flags learned from your own history still work.
-- `Settings → Terminal → Fetch device usage on demand`: allow explicit card lookups; off = local-only.
+- `Settings → Terminal → Built-in usage pack`: turn off to remove the bundled templates/flags; flags learned from your own history and cached device `--help` flags still work.
+- `Settings → Terminal → Fetch device usage on demand`: allow explicit card lookups; off = card shows local-only notice (cached/history flags still complete in the input line).
 - `Settings → Terminal → Right arrow applies`: nearest part (`word`) or whole command (`all`).
 - `Settings → Terminal → Command usage cache`: shows cached body count, version-row count, deduplicated/shared rows, and disk size. **Clear usage cache** forgets cached bodies and version mappings but keeps the per-device reported-version records in the device index. The AI `search_help` tool also checks this cache before running `--help` remotely.
 - `Settings → Shortcuts → Terminal`: `Command completion list` (`Alt+/`), `Command usage card` (`Alt+Shift+/`), `Clear input line` (`Ctrl+U`).
