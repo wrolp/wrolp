@@ -473,6 +473,28 @@ mod tests {
   }
 
   #[test]
+  fn extract_flags_reads_cmd_slash_options() {
+    let help = normalize_help(
+      "Displays files and directories.\n\n\
+       \x20 /A            Displays files with specified attributes\n\
+       \x20 /B            Uses bare format\n\
+       \x20 /O:<order>    Sort order\n",
+    );
+    let flags = extract_flags(&help);
+    assert_eq!(
+      flags.iter().map(|f| f.token.as_str()).collect::<Vec<_>>(),
+      vec!["/A", "/B", "/O"]
+    );
+    let get = |token: &str| flags.iter().find(|f| f.token == token).unwrap();
+    assert_eq!(
+      get("/A").description.as_deref(),
+      Some("Displays files with specified attributes")
+    );
+    assert!(!get("/A").takes_value);
+    assert!(get("/O").takes_value);
+  }
+
+  #[test]
   fn extract_flags_attaches_indented_continuation_lines() {
     let help = normalize_help(
       "Usage: demo\n\n\
