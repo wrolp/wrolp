@@ -284,8 +284,10 @@ fn is_cmd_shell(shell: Option<&str>) -> bool {
   })
 }
 
-/// Run a cmd built-in through `cmd.exe /d /c` from the PowerShell helper route.
-/// `/d` skips AutoRun, and the command/sub words were already validated.
+/// Run a command through `cmd.exe /d /c` from the PowerShell helper route.
+/// `/d` skips AutoRun, and the command/sub words were already validated. Used
+/// for cmd built-ins (`/?`) and external tools that must resolve through cmd's
+/// PATH (e.g. Cygwin tools answering `--help` / `--version`).
 fn build_cmd_probe_command(
   command: &str,
   sub_words: &[String],
@@ -300,6 +302,20 @@ fn build_cmd_probe_command(
     "cmd.exe /d /c {} 2>&1 | Select-Object -First {lines}",
     words.join(" ")
   )
+}
+
+fn windows_probe_command(
+  command: &str,
+  sub_words: &[String],
+  extra: &[&str],
+  lines: usize,
+  cmd_shell: bool,
+) -> String {
+  if cmd_shell {
+    build_cmd_probe_command(command, sub_words, extra, lines)
+  } else {
+    build_probe_command(command, sub_words, extra, lines, true)
+  }
 }
 
 fn local_route() -> EnumRoute {
@@ -399,7 +415,11 @@ pub async fn fetch_command_usage(
   let now = now_ms() as i64;
   let windows = route_is_windows(&route);
   // cmd built-ins have no `--version` / `--help` and must be asked with `/?`.
-  let cmd_help = if windows && is_cmd_shell(input.shell.as_deref()) {
+  // External tools in a cmd session (e.g. Cygwin's `ls`) still want `--help` /
+  // `--version`, but must be resolved through cmd.exe rather than PowerShell's
+  // aliases (`ls` there is Get-ChildItem).
+  let cmd_shell = windows && is_cmd_shell(input.shell.as_deref());
+  let cmd_help = if cmd_shell {
     cmd_help_flag(&command)
   } else {
     None
@@ -416,7 +436,7 @@ pub async fn fetch_command_usage(
     run_fetch_route(
       &route,
       &build_probe_command(&command, &[], &version_flag, 40, windows),
-      &build_probe_command(&command, &[], &version_flag, 40, true),
+      &windows_probe_command(&command, &[], &version_flag, 40, cmd_shell),
     )
     .await
     .unwrap_or_default()
@@ -437,10 +457,8 @@ pub async fn fetch_command_usage(
     return Ok(dto);
   }
 
-  let windows_help = match cmd_help {
-    Some(flag) => build_cmd_probe_command(&command, &sub_words, &[flag], 200),
-    None => build_probe_command(&command, &sub_words, &["--help"], 200, true),
-  };
+  let help_flag = cmd_help.unwrap_or("--help");
+  let windows_help = windows_probe_command(&command, &sub_words, &[help_flag], 200, cmd_shell);
   let raw_help = run_fetch_route(
     &route,
     &build_probe_command(&command, &sub_words, &["--help"], 200, false),
@@ -521,5 +539,19 @@ mod tests {
     let script = build_cmd_probe_command("dir", &[], &["/?"], 200);
     assert!(script.contains("cmd.exe /d /c dir /?"));
     assert!(script.contains("Select-Object -First 200"));
+  }
+
+  #[test]
+  fn cmd_external_tools_use_their_own_help_and_version_flags() {
+    // Cygwin and other external tools keep the POSIX flags, but must run in
+    // cmd.exe so cmd's PATH/already-resolved tool wins over a PowerShell alias.
+    let help = windows_probe_command("ls", &[], &["--help"], 200, true);
+    assert!(help.contains("cmd.exe /d /c ls --help"));
+    let version = windows_probe_command("ls", &[], &["--version"], 40, true);
+    assert!(version.contains("cmd.exe /d /c ls --version"));
+    let git_help = windows_probe_command("git", &["commit".to_string()], &["--help"], 200, true);
+    assert!(git_help.contains("cmd.exe /d /c git commit --help"));
+    let powershell = windows_probe_command("ls", &[], &["--help"], 200, false);
+    assert!(powershell.contains("& 'ls' '--help'"));
   }
 }
