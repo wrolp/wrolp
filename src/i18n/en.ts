@@ -95,6 +95,7 @@ const en = {
   // Titlebar
   titlebarSettings: 'Settings',
   titlebarAi: 'AI Chat',
+  titlebarMore: 'More actions',
   minimize: 'Minimize',
   maximize: 'Maximize',
   restore: 'Restore',

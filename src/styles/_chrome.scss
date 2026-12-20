@@ -162,6 +162,14 @@
   }
 }
 
+// The inspector ("view") toggle is the first thing to give way when the window
+// narrows; after that the titlebar's action buttons fold into the overflow menu.
+@media (max-width: 1024px) {
+  .tb-tabs-trailing {
+    display: none;
+  }
+}
+
 // A hairline between groups — v8's `.vdiv`, 1px on a 16px stem.
 .vdiv {
   width: 1px;
@@ -354,10 +362,74 @@
 .pin-btn,
 .cmd-list-btn,
 .scan-btn,
+.tb-more-btn,
 .minimal-btn {
   width: 20px;
   height: 20px;
   border-radius: var(--r-1);
+}
+
+.tb-more {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 100%;
+  flex-shrink: 0;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+.tb-more-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 180px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: var(--z-above-float);
+  background: $bg-tertiary;
+  border: 1px solid $border;
+  border-radius: var(--r-2);
+  box-shadow: 0 4px 12px var(--shadow-1);
+}
+
+.tb-more-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-1);
+  background: transparent;
+  color: $text-primary;
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+
+  &:hover {
+    background: $bg-hover;
+  }
+
+  span {
+    flex: 1;
+  }
+}
+
+.tb-more-kbd {
+  padding: 0 5px;
+  border: 1px solid $border;
+  border-radius: var(--r-1);
+  background: $bg-tertiary;
+  color: $text-muted;
+  font-family: inherit;
+  font-size: var(--fs-xs);
+  line-height: 16px;
 }
 
 // No identity hues in this band. The blue command-list, purple assistant and

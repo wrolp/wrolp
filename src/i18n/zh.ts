@@ -96,6 +96,7 @@ const zh: Partial<Record<TranslationKey, string>> = {
   // Titlebar
   titlebarSettings: '设置',
   titlebarAi: 'AI 对话',
+  titlebarMore: '更多操作',
   minimize: '最小化',
   maximize: '最大化',
   restore: '还原',

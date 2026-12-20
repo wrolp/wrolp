@@ -631,6 +631,7 @@ Current default shortcuts:
 
 - **Custom titlebar**: minimize / maximize (restore) / always-on-top / AI Chat / Settings; drag empty areas to move the window, double-click to maximize/restore.
 - **Workspace tabs**: workspace tabs are merged into the titlebar; switch, drag-reorder and use their context menus there. Interactive tab controls use `no-drag` so clicks do not start a window drag.
+- **Narrow windows**: the inspector ("view") toggle hides first; as the window shrinks further, all titlebar actions except Minimal mode and the window controls fold one by one into the **More actions** menu.
 - **Always-on-top**: toggle from the titlebar.
 - **Opacity**: adjustable in Settings and persisted.
 - **Minimal mode** (`Ctrl+Shift+Z`): hides titlebar, activity rail, sidebar, tab bar, panel and bottom status bar, leaving only the terminal; exit minimal mode to restore.
