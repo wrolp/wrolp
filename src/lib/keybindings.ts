@@ -43,6 +43,7 @@ export type ShortcutActionId =
   | 'openDualFilePanel'
   // Inside the terminal.
   | 'openCompletionList'
+  | 'showCommandUsage'
   | 'clearInput'
   | 'scrollPageUp'
   | 'scrollPageDown'
@@ -73,6 +74,8 @@ export interface ShortcutBinding {
 /** What a keydown looks like to the matcher — native or React events alike. */
 export interface KeyEventLike {
   key: string
+  /** Physical layout code, used for the `/` / `?` pair on non-US layouts. */
+  code?: string
   ctrlKey: boolean
   altKey: boolean
   shiftKey: boolean
@@ -182,6 +185,13 @@ export const SHORTCUT_DEFS: readonly ShortcutDef[] = [
     default: 'alt+/',
     titleKey: 'shortcutOpenCompletionList',
     descKey: 'shortcutOpenCompletionListDesc',
+  },
+  {
+    id: 'showCommandUsage',
+    group: 'terminal',
+    default: 'alt+shift+/',
+    titleKey: 'shortcutShowCommandUsage',
+    descKey: 'shortcutShowCommandUsageDesc',
   },
   {
     // Only consumed while there is typed input to erase; with a bare prompt or a
@@ -480,8 +490,14 @@ function matches(b: ShortcutBinding, e: KeyEventLike): boolean {
   // Shift is compared on top of the (possibly folded) character: `Ctrl+K` must
   // not also fire on `Ctrl+Shift+K`, and `Shift+PageUp` must not fire on plain
   // PageUp, which is the shell's own key.
+  //
+  // `/` and `?` are matched by physical `code` too: macOS Option+/ yields `÷`
+  // (and Option+Shift+/ yields `¿`) in `key`, so key-only matching made both
+  // `Alt+/` and `Alt+?` dead there.
+  const keyMatches =
+    normalizeKey(e.key, e.shiftKey) === b.key || (b.key === '/' && e.code === 'Slash')
   return (
-    normalizeKey(e.key, e.shiftKey) === b.key &&
+    keyMatches &&
     b.ctrl === (e.ctrlKey || e.metaKey) &&
     b.alt === e.altKey &&
     b.shift === e.shiftKey

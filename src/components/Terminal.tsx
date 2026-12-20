@@ -35,6 +35,7 @@ import {
   telnetSendInput,
   connectBmc,
   bmcSendInput,
+  fetchCommandUsage,
 } from '../commands'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
@@ -63,7 +64,7 @@ import {
 } from '../lib/lsParse'
 import type { LsEntry } from '../lib/lsParse'
 import { detectTableCommand } from '../lib/tableOutput'
-import type { AiTermMark, FileEntry, K8sExecTarget, TargetRef } from '../types'
+import type { AiTermMark, CommandUsageDto, FileEntry, K8sExecTarget, TargetRef } from '../types'
 import {
   activeTerminalByTab,
   latestTerminalByTab,
@@ -199,7 +200,8 @@ import { isDismissKey, matchShortcut } from '../lib/keybindings'
 import { CdSuggestPanel } from './terminal/CdSuggestPanel'
 import type { CdSuggestAnchor } from './terminal/CdSuggestPanel'
 import { GhostSuggestPanel } from './terminal/GhostSuggestPanel'
-import { matchArgCandidates, type UsageBook } from './terminal/commandUsage'
+import { UsageCardPanel, type UsageCardTarget } from './terminal/UsageCardPanel'
+import { matchArgCandidates, resolveUsageTarget, type UsageBook } from './terminal/commandUsage'
 import type { GhostAcceptMode, GhostCandidate } from './terminal/ghostComplete'
 import {
   ghostMatches,
@@ -269,6 +271,15 @@ interface GhostState {
   row: number
 }
 
+/** Live state of the command usage card (`Alt`+`Shift`+`/`, i.e. Alt+?). */
+interface UsageCardState {
+  target: UsageCardTarget
+  result: CommandUsageDto | null
+  loading: boolean
+  error: string | null
+  anchor: CdSuggestAnchor
+}
+
 export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   tabId,
   isActive,
@@ -289,6 +300,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   onCommandSubmitted,
   commandPool,
   commandUsage,
+  deviceFingerprint,
   onAskAi,
   onAddCommandSnippet,
   onOpenFile,
@@ -2179,6 +2191,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
       setCdSuggestGlobal(readSetting('terminal.cdSuggest')?.value === true)
       setGhostSuggestGlobal(readSetting('terminal.ghostSuggest')?.value === true)
       setGhostAcceptMode(readSetting('terminal.ghostAccept')?.value === 'all' ? 'all' : 'word')
+      setUsageFetchOn(readSetting('terminal.usageFetch')?.value !== false)
       setLnSymbol(continuationGlyph(a.continuationSymbol))
       applyTerminalFont(gutterRef.current)
       applyTerminalFont(ghostTextRef.current)
@@ -4796,6 +4809,10 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
       id: 'ghost-complete',
       handle: (ev) => ghostKeyRef.current(ev),
     })
+    const offUsage = router.register({
+      id: 'command-usage',
+      handle: (ev) => usageKeyRef.current(ev),
+    })
     // Scrollback, last in the chain: an overlay that is open gets the key first.
     // Answering it here is what makes a rebind work at all — xterm's own
     // Shift+PageUp handling is compiled in, so the only way to move it onto
@@ -4837,6 +4854,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     return () => {
       offCd()
       offGhost()
+      offUsage()
       offScroll()
     }
   }, [termCreated])
@@ -4849,19 +4867,31 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     const close = () => {
       cdCloseRef.current()
       ghostCloseRef.current()
+      usageCloseRef.current()
+    }
+    const onWheel = (e: WheelEvent) => {
+      const target = e.target as HTMLElement | null
+      // Scrolling the usage card's own `--help` body must not dismiss the card.
+      if (target?.closest('.term-usage-card')) return
+      close()
     }
     const onDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null
-      // A click on either panel's own rows is the point of the panel, not a
-      // dismissal — both stay open under it.
-      if (target?.closest('.term-cd-suggest') || target?.closest('.term-ghost-suggest')) return
+      // A click on an overlay's own controls is the point of the overlay, not a
+      // dismissal — they stay open under it.
+      if (
+        target?.closest('.term-cd-suggest') ||
+        target?.closest('.term-ghost-suggest') ||
+        target?.closest('.term-usage-card')
+      )
+        return
       close()
     }
-    el.addEventListener('wheel', close, { passive: true })
+    el.addEventListener('wheel', onWheel, { passive: true })
     document.addEventListener('mousedown', onDown, true)
     window.addEventListener('resize', close)
     return () => {
-      el.removeEventListener('wheel', close)
+      el.removeEventListener('wheel', onWheel)
       document.removeEventListener('mousedown', onDown, true)
       window.removeEventListener('resize', close)
     }
@@ -4873,6 +4903,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     cdCacheRef.current.clear()
     closeCdSuggest()
     closeGhost()
+    usageCloseRef.current()
   }, [isLocal, localShellType, dockerContainer, kubectlExec, reconnectTrigger])
 
   const handleToggleCdSuggest = useCallback(() => {
@@ -4917,6 +4948,11 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   const [ghostAcceptMode, setGhostAcceptMode] = useState<GhostAcceptMode>(() =>
     readSetting('terminal.ghostAccept')?.value === 'all' ? 'all' : 'word',
   )
+  const [usageFetchOn, setUsageFetchOn] = useState(
+    () => readSetting('terminal.usageFetch')?.value !== false,
+  )
+  const usageFetchOnRef = useRef(usageFetchOn)
+  usageFetchOnRef.current = usageFetchOn
   // Read by the once-registered key rule, which must not see the mode from the
   // render it was created in.
   const ghostAcceptModeRef = useRef<GhostAcceptMode>(ghostAcceptMode)
@@ -4957,12 +4993,97 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   const commandUsageRef = useRef<UsageBook | undefined>(commandUsage)
   commandUsageRef.current = commandUsage
 
+  // Command usage card (`Alt`+`?`) state. A ref mirrors the React state so the
+  // once-registered key rule and async fetch callback never see a stale closure.
+  const usageRef = useRef<UsageCardState | null>(null)
+  const [usageView, setUsageView] = useState<UsageCardState | null>(null)
+  const usageTokenRef = useRef(0)
+  const usageKeyRef = useRef<(ev: KeyboardEvent) => boolean>(() => false)
+  const usageCloseRef = useRef<() => void>(() => {})
+
   /** Take the tail and the list down. */
   const closeGhost = () => {
     if (ghostRef.current) {
       ghostRef.current = null
       setGhostView(null)
     }
+  }
+
+  /** Take the usage card down and invalidate any in-flight probe/fetch. */
+  const closeUsage = () => {
+    usageTokenRef.current += 1
+    if (usageRef.current) {
+      usageRef.current = null
+      setUsageView(null)
+    }
+  }
+
+  /** Explicit `Alt`+`?`: resolve the command on the line, show the card, fetch on demand. */
+  const openUsageCard = (): boolean => {
+    const term = termRef.current
+    if (!term || isApplicationScreen(term)) return false
+    const line = getInputTextBeforeCaret(term)
+    if (line === null) return false
+    const target = resolveUsageTarget(
+      line,
+      commandUsageRef.current,
+      cdShellKind() === 'windows' ? 'windows' : 'posix',
+    )
+    if (!target) return false
+    const anchor = caretAnchor()
+    if (!anchor) return false
+
+    closeCdSuggest()
+    closeGhost()
+    usageTokenRef.current += 1
+    const token = usageTokenRef.current
+    const canFetch = usageFetchOnRef.current && !isSerial && !isTelnet && !isBmc
+    const next: UsageCardState = {
+      target,
+      result: null,
+      loading: canFetch,
+      error: null,
+      anchor,
+    }
+    usageRef.current = next
+    setUsageView(next)
+    if (!canFetch) return true
+
+    const kind = isLocal ? (isWslShell(localShellType) ? 'wsl' : 'local') : 'ssh'
+    fetchCommandUsage({
+      tabId,
+      command: target.command,
+      subcommand: target.subcommand,
+      kind,
+      distro: localDistro ?? undefined,
+      fingerprint: deviceFingerprint,
+    })
+      .then((result) => {
+        if (usageTokenRef.current !== token || !usageRef.current) return
+        const updated: UsageCardState = { ...usageRef.current, loading: false, result, error: null }
+        usageRef.current = updated
+        setUsageView(updated)
+      })
+      .catch((err) => {
+        if (usageTokenRef.current !== token || !usageRef.current) return
+        const message = typeof err === 'string' ? err : String((err as Error)?.message ?? err)
+        const updated: UsageCardState = {
+          ...usageRef.current,
+          loading: false,
+          result: null,
+          error: message,
+        }
+        usageRef.current = updated
+        setUsageView(updated)
+      })
+    return true
+  }
+
+  /** Clicking a flag chip inserts text at the caret only — never runs anything. */
+  const insertUsageText = (text: string) => {
+    closeUsage()
+    injectToInputLine(text)
+    termRef.current?.focus()
   }
 
   /**
@@ -5274,6 +5395,8 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
    * plain tail is `→` / `End`), so this key only ever *shows*.
    */
   const openGhostList = (): boolean => {
+    // Opening the candidate list retires the usage card: one overlay at a time.
+    usageCloseRef.current()
     const st = ghostRef.current ?? armGhostForList()
     if (!st) return false
     if (st.open) {
@@ -5376,6 +5499,23 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     ghostWriteRef.current = refreshGhost
     ghostKeyRef.current = interceptGhostKey
     ghostCloseRef.current = closeGhost
+    usageCloseRef.current = closeUsage
+    usageKeyRef.current = (ev) => {
+      if (matchShortcut(ev, 'showCommandUsage')) {
+        if (usageRef.current) {
+          closeUsage()
+          return true
+        }
+        return openUsageCard()
+      }
+      // Escape only closes when the card is actually open: a bare Esc must stay
+      // readline's META prefix otherwise.
+      if (usageRef.current && isDismissKey(ev)) {
+        closeUsage()
+        return true
+      }
+      return false
+    }
     // A shortcut may only take the key when there is real typed input on the
     // shell line: an empty prompt or a full-screen app keeps its own Ctrl+U.
     clearInputShortcutRef.current = () => {
@@ -5626,6 +5766,18 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
             ghostRef.current = next
             setGhostView(next)
           }}
+        />
+      )}
+      {usageView && (
+        <UsageCardPanel
+          target={usageView.target}
+          result={usageView.result}
+          loading={usageView.loading}
+          error={usageView.error}
+          fetchOn={usageFetchOn}
+          anchor={usageView.anchor}
+          onInsert={insertUsageText}
+          onClose={closeUsage}
         />
       )}
       {ctxMenu && (

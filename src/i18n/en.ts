@@ -673,6 +673,9 @@ const en = {
   shortcutOpenDualFilePanelDesc: 'Two file trees side by side, for copying between hosts.',
   shortcutOpenCompletionList: 'Command completion list',
   shortcutOpenCompletionListDesc: 'Tab is left to the shell on purpose — it completes better.',
+  shortcutShowCommandUsage: 'Command usage card',
+  shortcutShowCommandUsageDesc:
+    'Shows cached/built-in usage, flags and synopsis for the command on the input line; reads `--help` from the device on demand.',
   shortcutClearInput: 'Clear input line',
   shortcutClearInputDesc:
     'Erases typed but unsubmitted input while a terminal has focus; a bare prompt or full-screen app keeps the key.',
@@ -843,6 +846,20 @@ const en = {
   termUsagePack: 'Built-in usage pack',
   termUsagePackHelp:
     'Offer the bundled command usage templates and flag notes in parameter completion. Turn off to keep only flags learned from your own history.',
+  termUsageFetch: 'Fetch device usage on demand',
+  termUsageFetchHelp:
+    'When you open the command usage card, read `--version` / `--help` from the connected device and cache the body. Never runs while typing; turn off to keep the card local only.',
+  usageCardTitle: 'Command usage',
+  usageCardLoading: 'Reading usage for {command}…',
+  usageCardError: 'Could not read usage: {err}',
+  usageCardLocalOnly: 'Device lookup is off — showing cached and local knowledge only.',
+  usageCardNoHelp: 'No usage body cached yet for {command}.',
+  usageCardSynopsis: 'Synopsis',
+  usageCardFlags: 'Flags',
+  usageCardOriginDevice: 'from device',
+  usageCardOriginLocal: 'local',
+  usageCardVersionUnknown: 'version unknown',
+  usageCardClose: 'Close',
   termGhostAccept: 'Right arrow applies',
   termGhostAcceptWord: 'the nearest part (End = whole command)',
   termGhostAcceptAll: 'the whole command (End = nearest part)',

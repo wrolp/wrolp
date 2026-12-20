@@ -648,6 +648,9 @@ const zh: Partial<Record<TranslationKey, string>> = {
   shortcutOpenDualFilePanelDesc: '两棵文件树并排，便于在不同主机之间复制。',
   shortcutOpenCompletionList: '命令补全列表',
   shortcutOpenCompletionListDesc: 'Tab 刻意留给 shell —— 它补得更好。',
+  shortcutShowCommandUsage: '命令用法卡片',
+  shortcutShowCommandUsageDesc:
+    '查看输入行上命令的缓存/内置用法、参数与 synopsis；按需读取设备上的 `--help`。',
   shortcutClearInput: '清空输入行',
   shortcutClearInputDesc:
     '终端聚焦且有已输入未提交内容时清空该行；空白提示符或全屏程序仍保留该按键。',
@@ -801,6 +804,20 @@ const zh: Partial<Record<TranslationKey, string>> = {
   termUsagePack: '内置用法包',
   termUsagePackHelp:
     '在参数补全中提供内置的常见整行模板与 flag 说明；关闭后仅保留从历史学到的参数。',
+  termUsageFetch: '按需读取设备用法',
+  termUsageFetchHelp:
+    '打开命令用法卡片时，从当前连接的设备读取 `--version` / `--help` 并缓存正文。打字时永不执行；关闭后卡片仅使用本地/缓存信息。',
+  usageCardTitle: '命令用法',
+  usageCardLoading: '正在读取 {command} 的用法…',
+  usageCardError: '读取用法失败：{err}',
+  usageCardLocalOnly: '已关闭设备读取 —— 仅显示缓存与本地信息。',
+  usageCardNoHelp: '暂未缓存 {command} 的用法正文。',
+  usageCardSynopsis: '用法',
+  usageCardFlags: '参数',
+  usageCardOriginDevice: '设备实测',
+  usageCardOriginLocal: '本地',
+  usageCardVersionUnknown: '版本未知',
+  usageCardClose: '关闭',
   termGhostAccept: '右箭头应用',
   termGhostAcceptWord: '光标所在的一段（End = 整条）',
   termGhostAcceptAll: '整条（End = 最近的一段）',

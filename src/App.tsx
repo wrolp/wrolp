@@ -7572,6 +7572,7 @@ export default function App() {
                 }
                 commandPool={commandPoolFor(tab.tabId, tab.connectionId, tab.device?.fingerprint)}
                 commandUsage={usageBookFor(tab.tabId, tab.device?.fingerprint)}
+                deviceFingerprint={tab.device?.fingerprint}
                 onAskAi={(selectedText) => {
                   handleOpenAiChat(selectedText)
                 }}
@@ -7821,6 +7822,12 @@ export default function App() {
                             settingKey="terminal.usagePack"
                             label={t('termUsagePack')}
                             help={t('termUsagePackHelp')}
+                          />
+
+                          <TerminalToggleSetting
+                            settingKey="terminal.usageFetch"
+                            label={t('termUsageFetch')}
+                            help={t('termUsageFetchHelp')}
                           />
 
                           <TerminalGhostAcceptSetting />

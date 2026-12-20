@@ -1256,6 +1256,48 @@ test('cached --help flags complete as parameter rows with their own badge', asyn
   await expect(first.locator('.term-ghost-suggest-src')).toHaveText('cached --help')
 })
 
+test('the usage card opens on Alt+Shift+/, lists flags and inserts only on click', async ({
+  page,
+}) => {
+  await openTerminal(page, { commandSnippets: [], commandSets: [] })
+  await page.keyboard.type('git ', { delay: 60 })
+  await page.keyboard.press('Alt+Shift+/')
+
+  const card = page.locator('.term-usage-card')
+  await expect(card).toBeVisible()
+  await expect(card.locator('.term-usage-title')).toHaveText('git')
+  await expect(card.locator('.term-usage-version')).toHaveText('2.39.5')
+  await expect(card.locator('.term-usage-text')).toContainText('Usage: git')
+  const calls = (await invokedCalls(page)).filter((c) => c.cmd === 'fetch_command_usage')
+  expect(calls.length).toBeGreaterThan(0)
+  expect(calls[0].args.input).toMatchObject({ command: 'git', subcommand: '' })
+
+  // Esc closes the card only; a bare Esc outside the card is never swallowed.
+  await page.keyboard.press('Escape')
+  await expect(card).toHaveCount(0)
+
+  await page.keyboard.press('Alt+Shift+/')
+  await expect(card).toBeVisible()
+  await card.locator('.term-usage-flag', { hasText: '--amend' }).click()
+  await expect(card).toHaveCount(0)
+  const bytes = await sentInput(page)
+  expect(bytes[bytes.length - 1]).toBe('--amend ')
+  expect(bytes.join('')).not.toContain('\r')
+})
+
+test('with device lookup off the usage card shows local-only and never fetches', async ({
+  page,
+}) => {
+  await page.addInitScript(() => localStorage.setItem('wrolp-terminal-usage-fetch', '0'))
+  await openTerminal(page, { commandSnippets: [], commandSets: [] })
+  await page.keyboard.type('git ', { delay: 60 })
+  await page.keyboard.press('Alt+Shift+/')
+  const card = page.locator('.term-usage-card')
+  await expect(card).toBeVisible()
+  await expect(card.locator('.term-usage-note')).toContainText('Device lookup is off')
+  expect((await invokedCalls(page)).filter((c) => c.cmd === 'fetch_command_usage')).toHaveLength(0)
+})
+
 test('turning the built-in pack off still offers history-learned flags', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('wrolp-terminal-usage-pack', 'false'))
   await openTerminal(page, {

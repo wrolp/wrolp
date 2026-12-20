@@ -183,6 +183,7 @@ export const TERMINAL_APPEARANCE_KEYS = {
   ghostSuggest: 'wrolp-terminal-ghost-suggest',
   ghostAccept: 'wrolp-terminal-ghost-accept',
   usagePack: 'wrolp-terminal-usage-pack',
+  usageFetch: 'wrolp-terminal-usage-fetch',
 } as const
 
 export type TerminalCursorStyle = 'block' | 'underline' | 'bar'
@@ -465,6 +466,18 @@ const DEFS: SettingDef[] = [
     storage: { kind: 'localStorage', key: TERMINAL_APPEARANCE_KEYS.usagePack },
     describe:
       'Use the built-in command usage pack (common whole-line templates and flag notes) in terminal completion. Flags learned from history still work when off.',
+  },
+  {
+    key: 'terminal.usageFetch',
+    kind: 'boolean',
+    group: 'terminal',
+    default: true,
+    // Explicit action only: the usage card's shortcut asks the connected device
+    // for `--version` / `--help` and caches the result. OFF keeps the card local
+    // (built-in pack + history) and never executes anything remotely.
+    storage: { kind: 'localStorage', key: TERMINAL_APPEARANCE_KEYS.usageFetch },
+    describe:
+      'Allow the command usage card to read `--version` and `--help` from the connected device on demand (explicit shortcut only). When off the card stays local and runs nothing.',
   },
   {
     key: 'terminal.ghostAccept',
