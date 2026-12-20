@@ -8,6 +8,8 @@ import type {
   GitStatus,
   GitStatusEntry,
   HostCommandDto,
+  CommandUsageDto,
+  CommandUsageVersionDto,
   ImageInfo,
   RecentConnectionEntry,
   TunnelConfig,
@@ -149,6 +151,10 @@ export interface TauriMockOptions {
   recentConnections?: RecentConnectionEntry[]
   /** Rows returned by `list_host_commands` (the device command index). */
   hostCommands?: HostCommandDto[]
+  /** Version mappings returned by `list_command_usage` (cached `--help` flags). */
+  commandUsage?: CommandUsageVersionDto[]
+  /** Body returned by `fetch_command_usage` (the usage card's explicit probe). */
+  commandUsageDetail?: CommandUsageDto
   /** What `collect_host_commands` reports back as the indexed count. */
   hostCommandCount?: number
   /** Rows returned by `list_command_sets` (a command set's commands are also ghost
@@ -473,6 +479,7 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
     let hostIndex: Array<Record<string, unknown>> = (opts.hostCommands ?? []).map((r) => ({
       ...r,
     }))
+    let commandUsageCleared = false
     // Stateful prompt-template store: the AI panel re-reads it after every save,
     // so a rename that only writes back the same rows would not be visible.
     const promptTemplates: Array<Record<string, unknown>> = (opts.aiPromptTemplates ?? []).map(
@@ -929,6 +936,35 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
           // it for good rather than replaying the seeded rows.
           case 'list_host_commands':
             return hostIndex
+          case 'list_command_usage':
+            return commandUsageCleared ? [] : (opts.commandUsage ?? [])
+          case 'clear_command_usage': {
+            const count = commandUsageCleared ? 0 : (opts.commandUsage?.length ?? 0)
+            commandUsageCleared = true
+            return count
+          }
+          case 'fetch_command_usage': {
+            const input = (args.input ?? {}) as Record<string, unknown>
+            const command = typeof input.command === 'string' ? input.command : 'git'
+            const subcommand = typeof input.subcommand === 'string' ? input.subcommand : ''
+            return (
+              opts.commandUsageDetail ?? {
+                hash: 'mock-help',
+                command,
+                subcommand,
+                version: '2.39.5',
+                synopsis: `Usage: ${command} [options]`,
+                text: `Usage: ${command} [options]\n\n  --amend   Amend the previous commit`,
+                flags: [
+                  { token: '--amend', description: 'Amend the previous commit', takesValue: false },
+                ],
+                origin: 'device',
+                bytes: 64,
+                fetchedAt: 1,
+                lastUsed: 1,
+              }
+            )
+          }
           case 'collect_host_commands':
             return opts.hostCommandCount ?? hostIndex.length
           case 'clear_host_commands': {

@@ -52,7 +52,9 @@ export function GhostSuggestPanel({
     item.source === 'param'
       ? item.origin === 'history'
         ? t('ghostSrcParamHistory')
-        : t('ghostSrcParamBuiltin')
+        : item.origin === 'help'
+          ? t('ghostSrcParamHelp')
+          : t('ghostSrcParamBuiltin')
       : sourceLabel[item.source]
 
   useLayoutEffect(() => {

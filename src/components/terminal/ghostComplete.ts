@@ -26,7 +26,7 @@ import { clearLineBytes, type CdShellKind } from './cdSuggest.ts'
 export type GhostSource = 'history' | 'snippet' | 'set' | 'index' | 'usage' | 'param'
 
 /** Which knowledge pool a parameter/template row came from. */
-export type GhostOrigin = 'builtin' | 'history'
+export type GhostOrigin = 'builtin' | 'help' | 'history'
 
 export interface GhostCandidate {
   /** The whole command line a pick leaves on the input line. */
@@ -36,7 +36,7 @@ export interface GhostCandidate {
   label: string
   /** Secondary line shown beside parameter/usage rows (flag note, value hint). */
   detail?: string
-  /** Parameter rows: built-in pack vs learned from history. */
+  /** Parameter rows: built-in pack, cached device `--help`, or history-learned. */
   origin?: GhostOrigin
 }
 

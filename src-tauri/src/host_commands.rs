@@ -120,7 +120,14 @@ pub const COLLECT_TIMEOUT_SECS: u64 = 20;
 
 /// Run a non-SSH route and return its raw stdout.
 pub async fn run_enum(route: &EnumRoute) -> Result<String, String> {
-  let script = route.script();
+  run_route_command(route, &route.script()).await
+}
+
+/// Run an arbitrary read-only shell script through a local/WSL route, using the
+/// same timeout and child-handling rules as the command-index enumerator. Used
+/// by explicit `--version` / `--help` probes; never called from a keystroke path.
+pub async fn run_route_command(route: &EnumRoute, script: &str) -> Result<String, String> {
+  let script = script.to_string();
   let work = async {
     match route {
       EnumRoute::Wsl(distro) => {

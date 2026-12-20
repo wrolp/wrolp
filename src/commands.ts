@@ -16,6 +16,9 @@ import type {
   TrayRecentEntry,
   TrayMenuLabels,
   HostCommandDto,
+  CommandUsageDto,
+  CommandUsageVersionDto,
+  SaveCommandUsageInput,
   GlobalVariable,
   AiPromptTemplate,
   FileContent,
@@ -978,6 +981,60 @@ export async function listCommandHistory(limit?: number): Promise<CommandHistory
 /** Forget one command from the persisted history. `true` when a row was removed. */
 export async function deleteCommandHistory(command: string): Promise<boolean> {
   return await invoke<boolean>('delete_command_history', { command })
+}
+
+/**
+ * Cache one command's raw `--help` output. The backend normalizes, hashes,
+ * extracts flags and maps the version; callers never normalize locally.
+ */
+export async function saveCommandUsage(input: SaveCommandUsageInput): Promise<CommandUsageDto> {
+  return await invoke<CommandUsageDto>('save_command_usage', { input })
+}
+
+/** Read one cached `(command, subcommand, version)` usage body (null = miss). */
+export async function getCommandUsage(args: {
+  command: string
+  subcommand?: string
+  version?: string
+}): Promise<CommandUsageDto | null> {
+  return await invoke<CommandUsageDto | null>('get_command_usage', {
+    command: args.command,
+    subcommand: args.subcommand ?? null,
+    version: args.version ?? null,
+  })
+}
+
+/** Every known version mapping plus parsed flags; loaded once into memory. */
+export async function listCommandUsage(): Promise<CommandUsageVersionDto[]> {
+  return await invoke<CommandUsageVersionDto[]>('list_command_usage')
+}
+
+/** Forget one command's usage (`command`) or the whole library (omitted). */
+export async function clearCommandUsage(command?: string): Promise<number> {
+  return await invoke<number>('clear_command_usage', { command: command ?? null })
+}
+
+/** Explicit probe/fetch for the usage card: hits by version reuse the cache. */
+export async function fetchCommandUsage(input: {
+  tabId: number
+  command: string
+  subcommand?: string
+  kind?: string
+  distro?: string
+  fingerprint?: string
+  origin?: 'device' | 'local'
+}): Promise<CommandUsageDto> {
+  return await invoke<CommandUsageDto>('fetch_command_usage', {
+    input: {
+      tabId: input.tabId,
+      command: input.command,
+      subcommand: input.subcommand ?? '',
+      kind: input.kind ?? null,
+      distro: input.distro ?? null,
+      fingerprint: input.fingerprint ?? null,
+      origin: input.origin ?? null,
+    },
+  })
 }
 
 /**

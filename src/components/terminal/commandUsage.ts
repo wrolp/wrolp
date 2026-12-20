@@ -12,15 +12,17 @@
 // History only adds observed flags on top of the pack; nothing here touches
 // xterm, React or IPC, and no keystroke ever runs a remote command.
 
-export type UsageOrigin = 'builtin' | 'history'
+export type UsageOrigin = 'builtin' | 'help' | 'history'
 
 /** One flag a command accepts. Same vocabulary as command snippets' options. */
 export interface UsageFlagDef {
   /** Exact flag token, e.g. `--amend`, `-a`. */
   token: string
   description?: string
-  /** The flag expects a value (`--message <text>`); v1 completes the flag only. */
+  /** The flag expects a value (`--message <text>`). */
   takesValue?: boolean
+  /** Finite value choices for a `takesValue` flag (`--color=always` / `--color always`). */
+  values?: readonly string[]
   /** Flags sharing a non-empty group are mutually exclusive. */
   exclusiveGroup?: string
   /** A flag that may appear more than once is not filtered after one use. */
@@ -46,6 +48,16 @@ export interface UsageFlagEntry extends UsageFlagDef {
   origin: UsageOrigin
 }
 
+/** One history sample for usage learning. `count` is the persisted run count. */
+export type UsageHistoryLine = string | { command: string; count?: number }
+
+/** One cached `--help` extraction row (`command_usage_versions` + flags JSON). */
+export interface UsageCachedHelp {
+  command: string
+  subcommand?: string
+  flags: readonly Pick<UsageFlagDef, 'token' | 'description' | 'takesValue' | 'values'>[]
+}
+
 export interface UsageBookCommand {
   /** Command-level flags (fallback when no subcommand matched, plus history extras). */
   flags: UsageFlagEntry[]
@@ -58,11 +70,15 @@ export interface UsageBook {
   commands: Record<string, UsageBookCommand>
 }
 
+export type ArgShellKind = 'posix' | 'windows'
+
 export interface ArgSuggestion {
   /** Complete line with the current token's missing suffix appended. */
   line: string
-  /** Canonical flag token. */
+  /** Canonical flag token (for a value candidate, the flag it belongs to). */
   flag: string
+  /** Present when completing a value rather than a flag. */
+  value?: string
   detail?: string
   origin: UsageOrigin
 }
@@ -202,6 +218,7 @@ function cloneFlag(def: UsageFlagDef, origin: UsageOrigin): UsageFlagEntry {
     token: def.token,
     description: def.description,
     takesValue: def.takesValue,
+    values: def.values,
     exclusiveGroup: def.exclusiveGroup,
     repeatable: def.repeatable,
     origin,
@@ -236,16 +253,44 @@ function bootstrapBook(pack: readonly UsageCommandDef[]): UsageBook {
   return { commands }
 }
 
+function tokensEqual(a: string, b: string, shell: ArgShellKind): boolean {
+  return shell === 'windows' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
+/** Flag token start: POSIX `-` / `--`, plus cmd-style `/Flag` in windows mode. */
+function isFlagStart(raw: string, shell: ArgShellKind): boolean {
+  if (raw.startsWith('-')) return true
+  return shell === 'windows' && raw.startsWith('/')
+}
+
+function rawFlagBase(raw: string, shell: ArgShellKind): string {
+  const eq = raw.indexOf('=')
+  const colon = shell === 'windows' ? raw.indexOf(':') : -1
+  const cut = [eq, colon].filter((n) => n > 0)
+  return cut.length ? raw.slice(0, Math.min(...cut)) : raw
+}
+
 /** Find the longest declared subcommand whose words lead the non-flag tokens. */
 function detectSubcommand(
   entry: UsageBookCommand,
   tokensAfterCommand: readonly InputToken[],
+  shell: ArgShellKind = 'posix',
 ): string | null {
   if (!entry.subcommandKeys.length) return null
   const nonFlag: string[] = []
+  let expectValue = false
   for (const token of tokensAfterCommand) {
-    if (token.operator) break
-    if (token.text.startsWith('-')) continue
+    if (token.operator || token.text === '--') break
+    if (expectValue) {
+      expectValue = false
+      continue
+    }
+    if (isFlagStart(token.text, shell)) {
+      const base = rawFlagBase(token.text, shell)
+      const flag = entry.flags.find((f) => tokensEqual(f.token, base, shell))
+      if (flag?.takesValue && base === token.text) expectValue = true
+      continue
+    }
     nonFlag.push(token.text)
   }
   if (!nonFlag.length) return null
@@ -267,8 +312,9 @@ function contextFlags(entry: UsageBookCommand, subKey: string | null): UsageFlag
 }
 
 function flagTokenFromRaw(raw: string, known: readonly UsageFlagEntry[]): string | null {
-  if (!raw.startsWith('-') || raw === '-' || raw === '--') return null
+  if (raw === '-' || raw === '--') return null
   if (known.some((f) => f.token === raw)) return raw
+  if (!raw.startsWith('-')) return null
   if (raw.startsWith('--') && raw.includes('=')) {
     const base = raw.slice(0, raw.indexOf('='))
     return base.length > 2 ? base : null
@@ -279,34 +325,90 @@ function flagTokenFromRaw(raw: string, known: readonly UsageFlagEntry[]): string
   return null
 }
 
-function usedFlagsOf(tokens: readonly InputToken[], known: readonly UsageFlagEntry[]): Set<string> {
+function usedFlagsOf(
+  tokens: readonly InputToken[],
+  known: readonly UsageFlagEntry[],
+  shell: ArgShellKind = 'posix',
+): Set<string> {
   const used = new Set<string>()
   for (const token of tokens) {
     if (token.operator) continue
     if (token.text === '--') break
-    const flag = flagTokenFromRaw(token.text, known)
+    const base = rawFlagBase(token.text, shell)
+    const canonical = known.find((f) => tokensEqual(f.token, base, shell))?.token
+    const flag = canonical ?? flagTokenFromRaw(token.text, known)
     if (flag) used.add(flag)
   }
   return used
 }
 
 /**
- * Build the runtime flag book: pack entries first (their order is the curated
- * ranking), then flags observed in this tab's / device's / global history that
- * the pack does not already define. Higher frequency comes first among extras.
+ * Merge cached device `--help` flags in front of the built-in pack: the pack is
+ * fallback knowledge, so a flag the device actually reported outranks it and
+ * replaces any duplicate token description. Cached subcommand names are learned
+ * into the book too, so commands absent from the pack still resolve context.
+ */
+function applyCachedHelp(book: UsageBook, cachedHelp: readonly UsageCachedHelp[]): void {
+  for (const row of cachedHelp) {
+    const command = row.command.trim()
+    if (!command) continue
+    const subKey = (row.subcommand ?? '').trim()
+    const entry =
+      book.commands[command] ??
+      (book.commands[command] = { flags: [], subcommands: {}, subcommandKeys: [] })
+    if (subKey) {
+      entry.subcommands[subKey] ??= []
+      entry.subcommandKeys = sortSubcommandKeys(Object.keys(entry.subcommands))
+    }
+    const bucket = subKey ? entry.subcommands[subKey] : entry.flags
+    if (!bucket) continue
+    const incoming: UsageFlagEntry[] = []
+    for (const raw of row.flags) {
+      const token = (raw.token ?? '').trim()
+      if (
+        (!token.startsWith('-') && !token.startsWith('/')) ||
+        incoming.some((f) => f.token === token)
+      )
+        continue
+      incoming.push({
+        token,
+        description: raw.description,
+        takesValue: raw.takesValue === true,
+        values: raw.values,
+        origin: 'help',
+      })
+    }
+    if (!incoming.length) continue
+    const tokens = new Set(incoming.map((f) => f.token))
+    const rest = bucket.filter((f) => !tokens.has(f.token))
+    bucket.splice(0, bucket.length, ...incoming, ...rest)
+  }
+}
+
+/**
+ * Build the runtime flag book: cached device `--help` flags first, then pack
+ * entries (fallback curated ranking, deduped against the cache), then flags
+ * observed in this tab's / device's / global history that neither defines.
+ * Higher frequency comes first among history extras.
  */
 export function buildUsageBook(
   pack: readonly UsageCommandDef[],
-  histories: readonly (readonly string[])[] = [],
+  histories: readonly (readonly UsageHistoryLine[])[] = [],
+  cachedHelp: readonly UsageCachedHelp[] = [],
 ): UsageBook {
   const book = bootstrapBook(pack)
+  applyCachedHelp(book, cachedHelp)
   const counts = new Map<
     string,
     { command: string; subKey: string | null; token: string; count: number }
   >()
 
   for (const history of histories) {
-    for (const line of history) {
+    for (const sample of history) {
+      // Bare strings carry one observation; persisted rows carry their run count
+      // so flags used many times rank ahead of a once-tried sibling.
+      const line = typeof sample === 'string' ? sample : sample.command
+      const weight = typeof sample === 'string' ? 1 : Math.max(1, Math.floor(sample.count ?? 1))
       const split = splitInputLine(line)
       if (!split || split.inQuote) continue
       const segment = lastSimpleSegment(split.tokens)
@@ -332,8 +434,8 @@ export function buildUsageBook(
         }
         const key = `${command}\u0000${subKey ?? ''}\u0000${flag}`
         const prev = counts.get(key)
-        if (prev) prev.count += 1
-        else counts.set(key, { command, subKey, token: flag, count: 1 })
+        if (prev) prev.count += weight
+        else counts.set(key, { command, subKey, token: flag, count: weight })
       }
     }
   }
@@ -363,22 +465,100 @@ export function buildUsageBook(
   return book
 }
 
+/** Command + subcommand identity resolved from the line before the caret. */
+export interface UsageTarget {
+  command: string
+  subcommand: string
+}
+
 /**
- * Match the current `-`-prefixed token against the resolved command/subcommand
- * flag table. Returns canonical flags in pack order (history extras after), with
- * used flags and used mutually-exclusive groups filtered out.
+ * Resolve the usage-card target from an input line: the command token plus the
+ * longest declared subcommand whose words match the leading non-flag tokens
+ * (the last word may still be a typed prefix, e.g. `git reb` -> `rebase`).
+ * Unknown commands still resolve to their command name with no subcommand.
  */
-export function matchArgCandidates(line: string, book: UsageBook): ArgSuggestion[] {
+export function resolveUsageTarget(
+  line: string,
+  book?: UsageBook | null,
+  shell: ArgShellKind = 'posix',
+): UsageTarget | null {
+  const split = splitInputLine(line)
+  if (!split || split.inQuote) return null
+  const segment = lastSimpleSegment(split.tokens)
+  const command = commandNameFor(segment)
+  if (!command) return null
+  const commandIndex = segment.findIndex((t) => !ASSIGNMENT_RE.test(t.text))
+  if (commandIndex < 0) return null
+  const rest = segment.slice(commandIndex + 1)
+  const entry = book?.commands[command]
+  if (!entry?.subcommandKeys.length) return { command, subcommand: '' }
+
+  const typed: string[] = []
+  let expectValue = false
+  for (const token of rest) {
+    if (token.operator || token.text === '--') break
+    if (expectValue) {
+      expectValue = false
+      continue
+    }
+    if (isFlagStart(token.text, shell)) {
+      const base = rawFlagBase(token.text, shell)
+      const flag = entry.flags.find((f) => tokensEqual(f.token, base, shell))
+      if (flag?.takesValue && base === token.text) expectValue = true
+      continue
+    }
+    typed.push(token.text)
+  }
+  let best = ''
+  for (const key of entry.subcommandKeys) {
+    const words = key.split(/\s+/)
+    if (!words.length) continue
+    let ok = true
+    for (let i = 0; i < words.length; i++) {
+      const t = typed[i]
+      if (t === undefined) {
+        ok = false
+        break
+      }
+      if (i === words.length - 1 && typed.length <= words.length) {
+        if (!words[i].startsWith(t)) {
+          ok = false
+          break
+        }
+      } else if (words[i] !== t) {
+        ok = false
+        break
+      }
+    }
+    if (ok && key.length > best.length) best = key
+  }
+  return { command, subcommand: best }
+}
+
+/**
+ * Match the current token against the resolved command/subcommand flag table:
+ *
+ *  - a `-`-prefixed token completes flags (also `--flag=<prefix>` value choices);
+ *  - a non-flag token completes values when the previous token is a `takesValue`
+ *    flag with known choices (`--color al` -> `always`), and trailing whitespace
+ *    after such a flag lists every choice;
+ *  - Windows/PowerShell matching is case-insensitive and also accepts `-Flag:value`.
+ *
+ * Values are projected to finished lines exactly like flags so the grey tail and
+ * `Alt`+`/` list use one path. Used flags and exclusive groups are filtered.
+ */
+export function matchArgCandidates(
+  line: string,
+  book: UsageBook,
+  shell: ArgShellKind = 'posix',
+): ArgSuggestion[] {
   const split = splitInputLine(line)
   if (!split || split.inQuote) return []
   const current = split.current
-  if (!current) return []
   // Quoted flags are text to the shell; only bare tokens are completed.
-  if (current.quoted || current.unclosed) return []
-  if (!current.text.startsWith('-')) return []
-  if (!line.slice(0, current.start).trim()) return []
+  if (current?.quoted || current?.unclosed) return []
 
-  const completed = split.tokens.slice(0, -1)
+  const completed = current ? split.tokens.slice(0, -1) : split.tokens
   const segment = lastSimpleSegment(completed)
   const command = commandNameFor(segment)
   if (!command) return []
@@ -393,39 +573,104 @@ export function matchArgCandidates(line: string, book: UsageBook): ArgSuggestion
   }
   if (commandIndex < 0) return []
   const rest = segment.slice(commandIndex + 1)
-  const subKey = detectSubcommand(entry, rest)
+  const subKey = detectSubcommand(entry, rest, shell)
   const flags = contextFlags(entry, subKey)
   if (!flags.length) return []
 
-  const used = usedFlagsOf(rest, flags)
-  const tokenGroups = new Map<string, string>()
-  for (const flag of flags) {
-    if (flag.exclusiveGroup) tokenGroups.set(flag.token, flag.exclusiveGroup)
-  }
-  const usedGroups = new Set<string>()
-  for (const token of used) {
-    const group = tokenGroups.get(token)
-    if (group) usedGroups.add(group)
+  const findFlag = (raw: string): UsageFlagEntry | undefined => {
+    const base = rawFlagBase(raw, shell)
+    return (
+      flags.find((f) => f.token === base) ??
+      (shell === 'windows' ? flags.find((f) => tokensEqual(f.token, base, shell)) : undefined)
+    )
   }
 
-  const prefix = line.slice(0, current.start)
-  const matches: ArgSuggestion[] = []
-  for (const flag of flags) {
-    if (!flag.token.startsWith(current.text)) continue
-    if (flag.token.length <= current.text.length) continue
-    if (used.has(flag.token) && !flag.repeatable) continue
-    if (flag.exclusiveGroup && usedGroups.has(flag.exclusiveGroup)) continue
-    const detailParts: string[] = []
-    if (flag.description) detailParts.push(flag.description)
-    if (flag.takesValue) detailParts.push('<value>')
-    matches.push({
-      line: prefix + flag.token,
-      flag: flag.token,
-      detail: detailParts.length ? detailParts.join(' · ') : undefined,
-      origin: flag.origin,
-    })
+  const valueSuggestions = (
+    flag: UsageFlagEntry,
+    valuePrefix: string,
+    beforeValue: string,
+  ): ArgSuggestion[] => {
+    if (!flag.takesValue || !flag.values?.length) return []
+    const prefixCmp = shell === 'windows' ? valuePrefix.toLowerCase() : valuePrefix
+    const out: ArgSuggestion[] = []
+    for (const value of flag.values) {
+      const cmp = shell === 'windows' ? value.toLowerCase() : value
+      if (!cmp.startsWith(prefixCmp) || cmp.length <= prefixCmp.length) continue
+      out.push({
+        line: beforeValue + value,
+        flag: flag.token,
+        value,
+        detail: flag.description,
+        origin: flag.origin,
+      })
+    }
+    return out
   }
-  return matches
+
+  if (current && isFlagStart(current.text, shell)) {
+    // Inline value form: `--flag=value` (POSIX) or `-Flag:value` (PowerShell).
+    const separators = [current.text.indexOf('=')]
+    if (shell === 'windows') separators.push(current.text.indexOf(':'))
+    const sepIdx = Math.min(...separators.filter((n) => n > 1))
+    if (Number.isFinite(sepIdx)) {
+      const flag = findFlag(current.text.slice(0, sepIdx))
+      if (flag?.takesValue && flag.values?.length) {
+        const sep = current.text[sepIdx]
+        return valueSuggestions(
+          flag,
+          current.text.slice(sepIdx + 1),
+          line.slice(0, current.start) + flag.token + sep,
+        )
+      }
+    }
+
+    if (!line.slice(0, current.start).trim()) return []
+    const typed = shell === 'windows' ? current.text.toLowerCase() : current.text
+    const used = usedFlagsOf(rest, flags, shell)
+    const tokenGroups = new Map<string, string>()
+    for (const flag of flags) {
+      if (flag.exclusiveGroup) tokenGroups.set(flag.token, flag.exclusiveGroup)
+    }
+    const usedGroups = new Set<string>()
+    for (const token of used) {
+      const group = tokenGroups.get(token)
+      if (group) usedGroups.add(group)
+    }
+
+    const prefix = line.slice(0, current.start)
+    const matches: ArgSuggestion[] = []
+    for (const flag of flags) {
+      const tokenCmp = shell === 'windows' ? flag.token.toLowerCase() : flag.token
+      if (!tokenCmp.startsWith(typed)) continue
+      if (tokenCmp.length <= typed.length) continue
+      if (used.has(flag.token) && !flag.repeatable) continue
+      if (flag.exclusiveGroup && usedGroups.has(flag.exclusiveGroup)) continue
+      const detailParts: string[] = []
+      if (flag.description) detailParts.push(flag.description)
+      if (flag.takesValue) detailParts.push('<value>')
+      matches.push({
+        line: prefix + flag.token,
+        flag: flag.token,
+        detail: detailParts.length ? detailParts.join(' · ') : undefined,
+        origin: flag.origin,
+      })
+    }
+    return matches
+  }
+
+  // Value position: either a typed non-flag token after a takesValue flag, or
+  // trailing whitespace right after such a flag (list all choices).
+  const prev = completed[completed.length - 1]
+  if (!prev || prev.operator) return []
+  const prevRaw = prev.text
+  if (prevRaw.includes('=') || (shell === 'windows' && prevRaw.includes(':'))) return []
+  const prevFlag = findFlag(prevRaw)
+  if (!prevFlag?.takesValue || !prevFlag.values?.length) return []
+  return valueSuggestions(
+    prevFlag,
+    current ? current.text : '',
+    current ? line.slice(0, current.start) : line,
+  )
 }
 
 /**

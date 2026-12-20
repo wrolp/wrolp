@@ -859,6 +859,7 @@ const en = {
   ghostSrcIndex: 'on this device',
   ghostSrcUsage: 'usage combo',
   ghostSrcParamBuiltin: 'built-in flag',
+  ghostSrcParamHelp: 'cached --help',
   ghostSrcParamHistory: 'history flag',
   // Device command index (SSH-COMMAND-INDEX-COMPLETION-PLAN §2.B)
   hostIndexLabel: 'Device command index',

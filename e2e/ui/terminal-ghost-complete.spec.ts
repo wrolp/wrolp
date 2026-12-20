@@ -1226,6 +1226,36 @@ test('the built-in usage pack switch removes built-in templates and flags', asyn
   await expect(ghost(page)).toBeHidden()
 })
 
+test('cached --help flags complete as parameter rows with their own badge', async ({ page }) => {
+  await openTerminal(page, {
+    commandSnippets: [],
+    commandSets: [],
+    commandUsage: [
+      {
+        command: 'git',
+        subcommand: 'merge',
+        version: '2.39.5',
+        hash: 'h1',
+        flags: [{ token: '--no-ff', description: 'No fast-forward', takesValue: false }],
+      },
+    ],
+  })
+  await expect
+    .poll(
+      async () => (await invokedCalls(page)).filter((c) => c.cmd === 'list_command_usage').length,
+    )
+    .toBeGreaterThan(0)
+  await page.waitForTimeout(100)
+
+  await page.keyboard.type('git merge --n', { delay: 60 })
+  await expect(ghost(page)).toHaveText('o-ff')
+  await page.keyboard.press('Alt+/')
+  const first = rows(page).first()
+  await expect(first.locator('.term-ghost-suggest-cmd')).toHaveText('git merge --no-ff')
+  await expect(first.locator('.term-ghost-suggest-detail')).toContainText('No fast-forward')
+  await expect(first.locator('.term-ghost-suggest-src')).toHaveText('cached --help')
+})
+
 test('turning the built-in pack off still offers history-learned flags', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('wrolp-terminal-usage-pack', 'false'))
   await openTerminal(page, {

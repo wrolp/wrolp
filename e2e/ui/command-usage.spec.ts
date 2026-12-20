@@ -125,6 +125,68 @@ test('compound commands complete the last simple command only', () => {
   ])
   // `git` in the previous segment must not leak its flags into `echo`.
   expect(matchArgCandidates('git commit --am && echo --a', book)).toEqual([])
+test('resolveUsageTarget picks command and prefix-matched subcommand', () => {
+  const pack: UsageCommandDef[] = [
+    {
+      command: 'git',
+      subcommands: { rebase: { flags: [] }, 'stash push': { flags: [] } },
+    },
+  ]
+  const book = buildUsageBook(pack)
+  expect(resolveUsageTarget('git ', book)).toEqual({ command: 'git', subcommand: '' })
+  expect(resolveUsageTarget('git reb', book)).toEqual({ command: 'git', subcommand: 'rebase' })
+  expect(resolveUsageTarget('git rebase -i ', book)).toEqual({
+    command: 'git',
+    subcommand: 'rebase',
+  })
+  expect(resolveUsageTarget('git stash p', book)).toEqual({
+    command: 'git',
+    subcommand: 'stash push',
+  })
+  expect(resolveUsageTarget('cd /tmp', book)).toEqual({ command: 'cd', subcommand: '' })
+  expect(resolveUsageTarget('', book)).toBeNull()
+  expect(resolveUsageTarget('"git reb', book)).toBeNull()
+})
+
+test('cached device help outranks the built-in pack and can declare subcommands', () => {
+  const pack: UsageCommandDef[] = [
+    {
+      command: 'demo',
+      flags: [
+        { token: '--alpha', description: 'pack alpha' },
+        { token: '--gamma', description: 'pack gamma' },
+      ],
+    },
+  ]
+  const book = buildUsageBook(
+    pack,
+    [],
+    [
+      {
+        command: 'demo',
+        flags: [
+          { token: '--alpha', description: 'device alpha', takesValue: false },
+          { token: '--beta', description: 'device beta', takesValue: true },
+        ],
+      },
+      {
+        command: 'tool',
+        subcommand: 'deploy',
+        flags: [{ token: '--dry-run', description: 'Dry run', takesValue: false }],
+      },
+    ],
+  )
+  const demo = matchArgCandidates('demo --', book)
+  expect(demo.map((m) => [m.flag, m.origin, m.detail])).toEqual([
+    ['--alpha', 'help', 'device alpha'],
+    ['--beta', 'help', 'device beta · <value>'],
+    ['--gamma', 'builtin', 'pack gamma'],
+  ])
+  // Cached rows carry their subcommand context even when the pack has none.
+  expect(matchArgCandidates('tool deploy --d', book).map((m) => [m.flag, m.origin])).toEqual([
+    ['--dry-run', 'help'],
+  ])
+  expect(matchArgCandidates('tool --d', book)).toEqual([])
 })
 
 test('persisted run counts weight history-learned flags', () => {

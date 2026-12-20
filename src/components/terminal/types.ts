@@ -106,6 +106,8 @@ export interface TerminalComponentProps {
   /** Command/subcommand flag tables (built-in pack + history observations) for
    *  parameter-level completion of the current `-`-prefixed token. */
   commandUsage?: UsageBook
+  /** Device fingerprint for the usage card's on-demand probe/cache mapping. */
+  deviceFingerprint?: string
   onAskAi?: (selectedText: string) => void
   /** Save the selected text as a command snippet (floating command list). */
   onAddCommandSnippet?: (text: string) => void

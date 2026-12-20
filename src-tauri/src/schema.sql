@@ -188,6 +188,51 @@ CREATE TABLE IF NOT EXISTS host_commands (
   PRIMARY KEY (fingerprint, command)
 );
 
+-- ==================== Command usage library (COMMAND-USAGE-LIBRARY-PLAN §3) ====
+--
+-- Content-addressed normalized help bodies. `hash` is sha256 of the normalized
+-- text, so two versions with identical usage share one row; `command` is stored
+-- redundantly so "forget this command's usage" is one DELETE. Bodies only come
+-- from explicit user actions (never a keystroke path).
+CREATE TABLE IF NOT EXISTS command_usage (
+  hash       TEXT PRIMARY KEY,
+  command    TEXT NOT NULL,
+  subcommand TEXT NOT NULL DEFAULT '',
+  synopsis   TEXT NOT NULL DEFAULT '',
+  text       TEXT NOT NULL,
+  flags      TEXT NOT NULL DEFAULT '',
+  origin     TEXT NOT NULL,
+  bytes      INTEGER NOT NULL,
+  fetched_at INTEGER NOT NULL,
+  last_used  INTEGER NOT NULL
+);
+
+-- (command, subcommand, version) -> usage body. A version hit reads the hash and
+-- never executes anything remotely; two versions with unchanged usage converge
+-- on one hash row. An unparseable version is stored honestly as ''.
+CREATE TABLE IF NOT EXISTS command_usage_versions (
+  command    TEXT NOT NULL,
+  subcommand TEXT NOT NULL DEFAULT '',
+  version    TEXT NOT NULL,
+  hash       TEXT NOT NULL,
+  probed_at  INTEGER NOT NULL,
+  PRIMARY KEY (command, subcommand, version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_versions_hash ON command_usage_versions(hash);
+
+-- What version each device reported, without duplicating the usage body. This
+-- table belongs to the device index side (device inspection keeps its own
+-- lifecycle; clearing usage does not wipe it).
+CREATE TABLE IF NOT EXISTS host_command_versions (
+  fingerprint TEXT NOT NULL,
+  command     TEXT NOT NULL,
+  subcommand  TEXT NOT NULL DEFAULT '',
+  version     TEXT NOT NULL,
+  probed_at   INTEGER NOT NULL,
+  PRIMARY KEY (fingerprint, command, subcommand)
+);
+
 -- AI assistant conversations: the message stream lives in an append-only
 -- NDJSON file (`session_file`, see ai_session_file.rs); this table is only the
 -- index/search layer, mirroring how `sessions` indexes recordings. Mutable

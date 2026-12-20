@@ -176,6 +176,8 @@ import {
   recordCommandHistory,
   listCommandHistory,
   deleteCommandHistory,
+  listCommandUsage,
+  clearCommandUsage,
   listHostCommands,
   collectHostCommands,
   clearHostCommands,
@@ -204,6 +206,7 @@ import type {
   GitHostRef,
   SessionSummary,
   CommandHistoryEntry,
+  CommandUsageVersionDto,
   AiSessionSave,
   AiSessionSummary,
   AiStoredMessage,
@@ -2661,6 +2664,21 @@ export default function App() {
     }
   }, [])
 
+  // Cached device `--help` flags: read once into memory, refreshed when an explicit
+  // usage-card fetch writes one. Keystroke completion never queries SQLite.
+  const [cachedUsage, setCachedUsage] = useState<CommandUsageVersionDto[]>([])
+  useEffect(() => {
+    const load = () => {
+      listCommandUsage()
+        .then(setCachedUsage)
+        .catch((err) => console.error('list_command_usage failed:', err))
+    }
+    load()
+    const unlisten = listen('command-usage-updated', load)
+    return () => {
+      unlisten.then((fn) => fn())
+    }
+  }, [])
 
   // Built-in usage pack switch (Settings → Terminal). Turning it off removes the
   // curated templates/flags but keeps flags learned from history.
@@ -2728,16 +2746,20 @@ export default function App() {
       const key = `${tabId}|${fingerprint ?? ''}`
       let book = cache.get(key)
       if (!book) {
-        book = buildUsageBook(BUILTIN_USAGE_PACK, [
-          cmdHistoryByTab[tabId] ?? [],
-          fingerprint ? (hostHistoryByDevice[fingerprint] ?? []) : [],
-          globalCmdHistory.map((entry) => entry.command),
-        ])
+        book = buildUsageBook(
+          usagePackOn ? BUILTIN_USAGE_PACK : [],
+          [
+            cmdHistoryByTab[tabId] ?? [],
+            fingerprint ? (hostHistoryByDevice[fingerprint] ?? []) : [],
+            globalCmdHistory,
+          ],
+          cachedUsage,
+        )
         cache.set(key, book)
       }
       return book
     }
-  }, [cmdHistoryByTab, hostHistoryByDevice, globalCmdHistory])
+  }, [cmdHistoryByTab, hostHistoryByDevice, globalCmdHistory, usagePackOn, cachedUsage])
 
   // ---------------------------------------------------------------------------
   // Terminal split layout (Phase 2). The tree is ephemeral (tabIds are

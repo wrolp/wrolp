@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -1647,6 +1647,334 @@ pub fn host_commands_cleared_at(conn: &Connection, fingerprint: &str) -> Result<
   )
 }
 
+// ==================== Command usage library (cached --help) ====================
+
+/// Cap on total normalized help bodies (`command_usage`) before least-recently
+/// used rows are evicted. A large `docker run --help` is a few KiB, so the
+/// default holds hundreds of commands while staying negligible next to recordings.
+pub const USAGE_MAX_BYTES: i64 = 8 * 1024 * 1024;
+
+/// A cached usage body plus its resolved version. `version` is filled by the
+/// caller when looking up one version mapping; listings leave it empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandUsageDto {
+  pub hash: String,
+  pub command: String,
+  pub subcommand: String,
+  pub version: String,
+  pub synopsis: String,
+  pub text: String,
+  pub flags: Vec<crate::command_usage::ExtractedFlag>,
+  pub origin: String,
+  pub bytes: i64,
+  pub fetched_at: i64,
+  pub last_used: i64,
+}
+
+/// Write payload for one content-addressed usage body after normalization.
+/// `hash` / `synopsis` / `flags` are computed by `crate::command_usage` before
+/// reaching storage, so this layer never re-parses help text.
+#[derive(Debug, Clone)]
+pub struct CommandUsageWrite {
+  pub hash: String,
+  pub command: String,
+  pub subcommand: String,
+  pub version: String,
+  pub synopsis: String,
+  pub text: String,
+  pub flags: Vec<crate::command_usage::ExtractedFlag>,
+  pub origin: String,
+  pub bytes: i64,
+  pub fetched_at: i64,
+  pub last_used: i64,
+}
+
+/// One version mapping joined with its body's parsed flags. The frontend reads
+/// these once into memory so parameter completion never touches SQLite per key.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandUsageVersionDto {
+  pub command: String,
+  pub subcommand: String,
+  pub version: String,
+  pub hash: String,
+  pub flags: Vec<crate::command_usage::ExtractedFlag>,
+}
+
+fn parse_usage_row(row: &rusqlite::Row, version: String) -> rusqlite::Result<CommandUsageDto> {
+  let flags_raw: Option<String> = row.get(5)?;
+  Ok(CommandUsageDto {
+    hash: row.get(0)?,
+    command: row.get(1)?,
+    subcommand: row.get(2)?,
+    version,
+    synopsis: row.get(3)?,
+    text: row.get(4)?,
+    flags: parse_json_column(flags_raw),
+    origin: row.get(6)?,
+    bytes: row.get(7)?,
+    fetched_at: row.get(8)?,
+    last_used: row.get(9)?,
+  })
+}
+
+/// Store a normalized usage body and map `(command, subcommand, version)` to its
+/// hash. Evicts least-recently-used bodies over `max_bytes` in the same
+/// transaction, then removes version rows left pointing at evicted bodies.
+pub fn save_command_usage(
+  conn: &mut Connection,
+  write: &CommandUsageWrite,
+  max_bytes: i64,
+) -> Result<(), String> {
+  let flags_json = serde_json::to_string(&write.flags).map_err(|e| e.to_string())?;
+  let tx = conn.transaction().map_err(|e| e.to_string())?;
+  tx.execute(
+    "INSERT INTO command_usage \
+       (hash, command, subcommand, synopsis, text, flags, origin, bytes, fetched_at, last_used) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+     ON CONFLICT(hash) DO UPDATE SET \
+       synopsis = excluded.synopsis, \
+       flags = excluded.flags, \
+       origin = excluded.origin, \
+       bytes = excluded.bytes, \
+       fetched_at = excluded.fetched_at, \
+       last_used = MAX(command_usage.last_used, excluded.last_used)",
+    params![
+      write.hash,
+      write.command,
+      write.subcommand,
+      write.synopsis,
+      write.text,
+      flags_json,
+      write.origin,
+      write.bytes,
+      write.fetched_at,
+      write.last_used
+    ],
+  )
+  .map_err(|e| e.to_string())?;
+  tx.execute(
+    "INSERT INTO command_usage_versions (command, subcommand, version, hash, probed_at) \
+     VALUES (?1, ?2, ?3, ?4, ?5) \
+     ON CONFLICT(command, subcommand, version) DO UPDATE SET \
+       hash = excluded.hash, probed_at = excluded.probed_at",
+    params![
+      write.command,
+      write.subcommand,
+      write.version,
+      write.hash,
+      write.fetched_at
+    ],
+  )
+  .map_err(|e| e.to_string())?;
+
+  // Enforce the byte cap by evicting least-recently-used bodies, never the row
+  // just written. Missing version rows are cleaned in the same transaction so
+  // no mapping can point at an evicted body.
+  let total: i64 = tx
+    .query_row(
+      "SELECT COALESCE(SUM(bytes), 0) FROM command_usage",
+      [],
+      |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())?;
+  if total > max_bytes {
+    let victims: Vec<(String, i64)> = {
+      let mut stmt = tx
+        .prepare(
+          "SELECT hash, bytes FROM command_usage WHERE hash != ?1 \
+           ORDER BY last_used ASC, fetched_at ASC, hash ASC",
+        )
+        .map_err(|e| e.to_string())?;
+      let rows = stmt
+        .query_map(params![write.hash], |row| {
+          Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+      rows
+    };
+    let mut remaining = total;
+    for (hash, bytes) in victims {
+      if remaining <= max_bytes {
+        break;
+      }
+      tx.execute("DELETE FROM command_usage WHERE hash = ?1", params![hash])
+        .map_err(|e| e.to_string())?;
+      remaining -= bytes;
+    }
+  }
+  tx.execute(
+    "DELETE FROM command_usage_versions \
+     WHERE NOT EXISTS (SELECT 1 FROM command_usage u WHERE u.hash = command_usage_versions.hash)",
+    [],
+  )
+  .map_err(|e| e.to_string())?;
+  tx.commit().map_err(|e| e.to_string())
+}
+
+/// Look up one `(command, subcommand, version)` mapping and its body. Touches
+/// `last_used` so eviction keeps what the user actually opens.
+pub fn get_command_usage(
+  conn: &Connection,
+  command: &str,
+  subcommand: &str,
+  version: &str,
+  now_ms: i64,
+) -> Result<Option<CommandUsageDto>, String> {
+  let found = conn
+    .query_row(
+      "SELECT u.hash, u.command, u.subcommand, u.synopsis, u.text, u.flags, \
+              u.origin, u.bytes, u.fetched_at, u.last_used \
+       FROM command_usage_versions v \
+       JOIN command_usage u ON u.hash = v.hash \
+       WHERE v.command = ?1 AND v.subcommand = ?2 AND v.version = ?3",
+      params![command, subcommand, version],
+      |row| parse_usage_row(row, version.to_string()),
+    )
+    .optional()
+    .map_err(|e| e.to_string())?;
+  if let Some(mut dto) = found {
+    if now_ms > dto.last_used {
+      conn
+        .execute(
+          "UPDATE command_usage SET last_used = ?1 WHERE hash = ?2",
+          params![now_ms, dto.hash],
+        )
+        .map_err(|e| e.to_string())?;
+      dto.last_used = now_ms;
+    }
+    Ok(Some(dto))
+  } else {
+    Ok(None)
+  }
+}
+
+/// All known version mappings with their body's parsed flags, ordered for a
+/// deterministic startup snapshot of the completion cache.
+pub fn list_command_usage_versions(
+  conn: &Connection,
+) -> Result<Vec<CommandUsageVersionDto>, String> {
+  let mut stmt = conn
+    .prepare(
+      "SELECT v.command, v.subcommand, v.version, v.hash, u.flags \
+       FROM command_usage_versions v \
+       JOIN command_usage u ON u.hash = v.hash \
+       ORDER BY v.command ASC, v.subcommand ASC, v.version ASC",
+    )
+    .map_err(|e| e.to_string())?;
+  let rows = stmt
+    .query_map([], |row| {
+      let flags_raw: Option<String> = row.get(4)?;
+      Ok(CommandUsageVersionDto {
+        command: row.get(0)?,
+        subcommand: row.get(1)?,
+        version: row.get(2)?,
+        hash: row.get(3)?,
+        flags: parse_json_column(flags_raw),
+      })
+    })
+    .map_err(|e| e.to_string())?
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|e| e.to_string())?;
+  Ok(rows)
+}
+
+/// Forget one command's usage or the whole usage library. Returns the number of
+/// content rows removed. `host_command_versions` is deliberately untouched: what
+/// a device reported about itself belongs to the device index lifecycle.
+pub fn clear_command_usage(conn: &Connection, command: Option<&str>) -> Result<usize, String> {
+  match command {
+    Some(cmd) => {
+      let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+      tx.execute(
+        "DELETE FROM command_usage_versions WHERE command = ?1",
+        params![cmd],
+      )
+      .map_err(|e| e.to_string())?;
+      let removed = tx
+        .execute(
+          "DELETE FROM command_usage WHERE command = ?1 \
+           AND NOT EXISTS (SELECT 1 FROM command_usage_versions v WHERE v.hash = command_usage.hash)",
+          params![cmd],
+        )
+        .map_err(|e| e.to_string())?;
+      tx.commit().map_err(|e| e.to_string())?;
+      Ok(removed)
+    }
+    None => {
+      let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+      tx.execute("DELETE FROM command_usage_versions", [])
+        .map_err(|e| e.to_string())?;
+      let removed = tx
+        .execute("DELETE FROM command_usage", [])
+        .map_err(|e| e.to_string())?;
+      tx.commit().map_err(|e| e.to_string())?;
+      Ok(removed)
+    }
+  }
+}
+
+/// Cached normalized help body for a command (any known version), used by the
+/// AI `search_help` tool to answer without another remote `--help` execution.
+pub fn latest_command_usage_text(
+  conn: &Connection,
+  command: &str,
+) -> Result<Option<String>, String> {
+  let found = conn
+    .query_row(
+      "SELECT text FROM command_usage \
+       WHERE command = ?1 AND subcommand = '' \
+       ORDER BY fetched_at DESC, last_used DESC LIMIT 1",
+      params![command],
+      |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())?;
+  Ok(found.filter(|text| !text.trim().is_empty()))
+}
+
+/// Record the version reported by one device for a command/subcommand.
+pub fn record_host_command_version(
+  conn: &Connection,
+  fingerprint: &str,
+  command: &str,
+  subcommand: &str,
+  version: &str,
+  probed_at: i64,
+) -> Result<(), String> {
+  conn
+    .execute(
+      "INSERT INTO host_command_versions (fingerprint, command, subcommand, version, probed_at) \
+       VALUES (?1, ?2, ?3, ?4, ?5) \
+       ON CONFLICT(fingerprint, command, subcommand) DO UPDATE SET \
+         version = excluded.version, probed_at = excluded.probed_at",
+      params![fingerprint, command, subcommand, version, probed_at],
+    )
+    .map_err(|e| e.to_string())?;
+  Ok(())
+}
+
+/// The version this device last reported for `(command, subcommand)`, if probed.
+pub fn get_host_command_version(
+  conn: &Connection,
+  fingerprint: &str,
+  command: &str,
+  subcommand: &str,
+) -> Result<Option<String>, String> {
+  conn
+    .query_row(
+      "SELECT version FROM host_command_versions \
+       WHERE fingerprint = ?1 AND command = ?2 AND subcommand = ?3",
+      params![fingerprint, command, subcommand],
+      |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
 // ==================== AI conversations (session storage) ====================
 
 /// Index row for one AI conversation (no messages — those live in the NDJSON
@@ -2468,5 +2796,183 @@ mod ai_sessions_tests {
     )
     .unwrap();
     assert_eq!(count_ai_sessions(&conn).unwrap(), 2);
+  }
+}
+
+#[cfg(test)]
+mod command_usage_tests {
+  use super::*;
+  use crate::command_usage::{extract_flags, help_hash, normalize_help, synopsis_from_help};
+
+  fn conn_with_schema() -> Connection {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    conn
+      .execute_batch(include_str!("schema.sql"))
+      .expect("create schema");
+    conn
+  }
+
+  fn usage(
+    command: &str,
+    subcommand: &str,
+    version: &str,
+    raw: &str,
+    at: i64,
+  ) -> CommandUsageWrite {
+    let text = normalize_help(raw);
+    let hash = help_hash(&text);
+    let synopsis = synopsis_from_help(&text);
+    let flags = extract_flags(&text);
+    let bytes = text.len() as i64;
+    CommandUsageWrite {
+      hash,
+      command: command.to_string(),
+      subcommand: subcommand.to_string(),
+      version: version.to_string(),
+      synopsis,
+      text,
+      flags,
+      origin: "device".to_string(),
+      bytes,
+      fetched_at: at,
+      last_used: at,
+    }
+  }
+
+  #[test]
+  fn identical_usage_across_versions_shares_one_body_and_resolves_both() {
+    let mut conn = conn_with_schema();
+    let raw = "Usage: git rebase [options]\n\n  --continue   Continue\n  --abort      Abort\n";
+    let first = usage("git", "rebase", "2.39.5", raw, 100);
+    let second = usage("git", "rebase", "2.45.0", raw, 200);
+    save_command_usage(&mut conn, &first, USAGE_MAX_BYTES).unwrap();
+    save_command_usage(&mut conn, &second, USAGE_MAX_BYTES).unwrap();
+
+    let bodies: i64 = conn
+      .query_row("SELECT COUNT(*) FROM command_usage", [], |r| r.get(0))
+      .unwrap();
+    let versions: i64 = conn
+      .query_row("SELECT COUNT(*) FROM command_usage_versions", [], |r| {
+        r.get(0)
+      })
+      .unwrap();
+    assert_eq!(bodies, 1, "unchanged usage must share one content row");
+    assert_eq!(versions, 2, "both versions still map to it");
+
+    let a = get_command_usage(&conn, "git", "rebase", "2.39.5", 500)
+      .unwrap()
+      .expect("v1 hit");
+    let b = get_command_usage(&conn, "git", "rebase", "2.45.0", 500)
+      .unwrap()
+      .expect("v2 hit");
+    assert_eq!(a.hash, b.hash);
+    assert_eq!(a.synopsis, "Usage: git rebase [options]");
+    assert_eq!(
+      a.flags.iter().map(|f| f.token.as_str()).collect::<Vec<_>>(),
+      vec!["--continue", "--abort"]
+    );
+    let listed = list_command_usage_versions(&conn).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].hash, first.hash);
+    assert_eq!(listed[1].hash, second.hash);
+  }
+
+  #[test]
+  fn eviction_removes_orphaned_version_rows_in_the_same_write() {
+    let mut conn = conn_with_schema();
+    let new = usage("new", "", "", "new", 200);
+    // Limit fits exactly one body; the older one is evicted on the next write
+    // and its version row must disappear with it, or the card would point at a
+    // missing body.
+    let limit = new.bytes;
+    save_command_usage(&mut conn, &usage("old", "", "", "old body", 100), limit).unwrap();
+    save_command_usage(&mut conn, &new, limit).unwrap();
+
+    assert_eq!(get_command_usage(&conn, "old", "", "", 300).unwrap(), None);
+    assert!(get_command_usage(&conn, "new", "", "", 300)
+      .unwrap()
+      .is_some());
+    let dangling: i64 = conn
+      .query_row(
+        "SELECT COUNT(*) FROM command_usage_versions v \
+         WHERE NOT EXISTS (SELECT 1 FROM command_usage u WHERE u.hash = v.hash)",
+        [],
+        |r| r.get(0),
+      )
+      .unwrap();
+    assert_eq!(dangling, 0);
+    assert_version_count(&conn, 1);
+  }
+
+  fn assert_version_count(conn: &Connection, expected: i64) {
+    let rows: i64 = conn
+      .query_row("SELECT COUNT(*) FROM command_usage_versions", [], |r| {
+        r.get(0)
+      })
+      .unwrap();
+    assert_eq!(rows, expected);
+  }
+
+  #[test]
+  fn get_touches_last_used_for_lru_eviction() {
+    let mut conn = conn_with_schema();
+    save_command_usage(
+      &mut conn,
+      &usage("demo", "", "", "body", 100),
+      USAGE_MAX_BYTES,
+    )
+    .unwrap();
+    let hit = get_command_usage(&conn, "demo", "", "", 500)
+      .unwrap()
+      .unwrap();
+    assert_eq!(hit.last_used, 500);
+    // An older read timestamp never moves it backwards.
+    let again = get_command_usage(&conn, "demo", "", "", 400)
+      .unwrap()
+      .unwrap();
+    assert_eq!(again.last_used, 500);
+  }
+
+  #[test]
+  fn clearing_usage_keeps_mappings_for_other_commands_and_device_versions() {
+    let mut conn = conn_with_schema();
+    save_command_usage(
+      &mut conn,
+      &usage("git", "rebase", "2.39.5", "Usage: git rebase\n", 100),
+      USAGE_MAX_BYTES,
+    )
+    .unwrap();
+    save_command_usage(
+      &mut conn,
+      &usage("docker", "run", "24.0.7", "Usage: docker run\n", 100),
+      USAGE_MAX_BYTES,
+    )
+    .unwrap();
+    record_host_command_version(&conn, "SHA256:aaa", "git", "rebase", "2.39.5", 100).unwrap();
+    assert_eq!(
+      get_host_command_version(&conn, "SHA256:aaa", "git", "rebase").unwrap(),
+      Some("2.39.5".to_string())
+    );
+
+    assert_eq!(clear_command_usage(&conn, Some("git")).unwrap(), 1);
+    assert_eq!(
+      get_command_usage(&conn, "git", "rebase", "2.39.5", 200).unwrap(),
+      None
+    );
+    assert!(get_command_usage(&conn, "docker", "run", "24.0.7", 200)
+      .unwrap()
+      .is_some());
+    // Device version memory belongs to the device index, not the usage clear.
+    assert_eq!(
+      get_host_command_version(&conn, "SHA256:aaa", "git", "rebase").unwrap(),
+      Some("2.39.5".to_string())
+    );
+
+    assert_eq!(clear_command_usage(&conn, None).unwrap(), 1);
+    assert!(list_command_usage_versions(&conn).unwrap().is_empty());
+    assert_eq!(
+      get_host_command_version(&conn, "SHA256:aaa", "git", "rebase").unwrap(),
+      Some("2.39.5".to_string())
+    );
   }
 }

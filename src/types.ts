@@ -524,6 +524,48 @@ export interface HostCommandDto {
   sources: string
 }
 
+/** One option extracted from a cached `--help` body (matches `ExtractedFlag`). */
+export interface CommandUsageFlag {
+  token: string
+  description?: string
+  takesValue: boolean
+  values?: string[]
+}
+
+/** A normalized cached `--help` body plus its metadata (`CommandUsageDto`). */
+export interface CommandUsageDto {
+  hash: string
+  command: string
+  subcommand: string
+  version: string
+  synopsis: string
+  text: string
+  flags: CommandUsageFlag[]
+  origin: string
+  bytes: number
+  fetchedAt: number
+  lastUsed: number
+}
+
+/** One `(command, subcommand, version)` mapping with its body's parsed flags. */
+export interface CommandUsageVersionDto {
+  command: string
+  subcommand: string
+  version: string
+  hash: string
+  flags: CommandUsageFlag[]
+}
+
+/** Payload for `save_command_usage`; the backend normalizes/hashes `rawHelp`. */
+export interface SaveCommandUsageInput {
+  command: string
+  subcommand?: string
+  version?: string
+  rawHelp: string
+  origin?: 'device' | 'local'
+  fingerprint?: string
+}
+
 export interface TabInfo {
   tabId: number
   connectionId?: string
