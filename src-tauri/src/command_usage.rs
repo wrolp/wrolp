@@ -259,16 +259,37 @@ fn extract_value_choices(text: &str) -> Vec<String> {
 }
 
 /// Extract option definitions from a normalized help body. Handles the common
-/// `-x, --long <value>   Description` layout, marks value-taking flags, parses
-/// choice lists (`<a|b|c>`, `{a,b}`), and ignores indented prose/continuation
-/// lines that merely start with `-`.
+/// `-x, --long <value>   Description` layout and cmd's `/A   Description`,
+/// marks value-taking flags, parses choice lists (`<a|b|c>`, `{a,b}`), and
+/// ignores indented prose/continuation lines that merely start with a dash.
 pub fn extract_flags(normalized: &str) -> Vec<ExtractedFlag> {
   let mut out: Vec<ExtractedFlag> = Vec::new();
   let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+  // Tokens emitted by the most recent option line. Indented lines that follow
+  // it (and are not themselves options) are continuation text, not new flags:
+  // cmd's `dir /?` and many GNU tools wrap descriptions over several lines.
+  let mut last_group: Vec<String> = Vec::new();
 
   for raw_line in normalized.lines() {
     let line = raw_line.trim_start();
-    if !line.starts_with('-') {
+    if line.is_empty() {
+      last_group.clear();
+      continue;
+    }
+    if !(line.starts_with('-') || line.starts_with('/')) {
+      if !last_group.is_empty() && (raw_line.starts_with(' ') || raw_line.starts_with('\t')) {
+        let extra = line.trim();
+        for flag in out.iter_mut().filter(|f| last_group.contains(&f.token)) {
+          let desc = flag.description.get_or_insert_with(String::new);
+          if !desc.is_empty() {
+            desc.push(' ');
+          }
+          desc.push_str(extra);
+          if desc.chars().count() > 500 {
+            *desc = desc.chars().take(500).collect();
+          }
+        }
+      }
       continue;
     }
 
@@ -327,6 +348,7 @@ pub fn extract_flags(normalized: &str) -> Vec<ExtractedFlag> {
       takes_value = true;
     }
 
+    last_group = tokens.clone();
     for token in tokens {
       if !seen.insert(token.clone()) {
         continue;
@@ -448,5 +470,29 @@ mod tests {
     assert!(get("-n").takes_value);
     assert_eq!(get("--bare").description, None);
     assert!(!get("--bare").takes_value);
+  }
+
+  #[test]
+  fn extract_flags_attaches_indented_continuation_lines() {
+    let help = normalize_help(
+      "Usage: demo\n\n\
+       \x20 /A            Displays files with specified attributes\n\
+       \x20               属性  D 目录  R 只读文件\n\
+       \x20 --long <arg>  First line of description\n\
+       \x20                Second line of description\n\
+       \x20 /B            Bare format\n",
+    );
+    let flags = extract_flags(&help);
+    let get = |token: &str| flags.iter().find(|f| f.token == token).unwrap();
+    assert_eq!(
+      get("/A").description.as_deref(),
+      Some("Displays files with specified attributes 属性  D 目录  R 只读文件")
+    );
+    assert_eq!(
+      get("--long").description.as_deref(),
+      Some("First line of description Second line of description")
+    );
+    assert!(get("--long").takes_value);
+    assert_eq!(get("/B").description.as_deref(), Some("Bare format"));
   }
 }
