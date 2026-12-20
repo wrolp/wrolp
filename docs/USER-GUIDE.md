@@ -290,6 +290,8 @@ The file panel also browses files in:
 
 The terminal area is a split-tree: tabs can be split **horizontally / vertically**, and each leaf shows a terminal, a Docker log, or an open file editor.
 
+- **Hide pane header**: click the eye button on the right of a pane header to hide the whole row (name, Dock AI, Terminal, float, close) and reclaim its 26px for the terminal. Hover the top edge of the pane to peek the header back as an overlay; click its eye button to keep it visible again.
+
 ### Floating Windows
 
 - Any pane can be **popped out** into an independent floating window.

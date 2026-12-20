@@ -2509,6 +2509,11 @@ export default function App() {
   // Which pane's history dropdown is open — one at a time, and only its own button
   // closes it (see `PaneCommandHistory`).
   const [historyOpenLeaf, setHistoryOpenLeaf] = useState<string | null>(null)
+  // Panes whose header row is collapsed to reclaim its 26px. The header stays
+  // mounted (hidden in CSS) so portaled console controls survive and can be
+  // peeked by hovering the pane's top edge.
+  const [hiddenPaneHeaders, setHiddenPaneHeaders] = useState<Record<string, boolean>>({})
+  const [peekPaneHeader, setPeekPaneHeader] = useState<string | null>(null)
   // The persisted, cross-tab history (SQLite `command_history`), loaded once at
   // boot and then updated optimistically as commands are recorded. The ref is what
   // `rememberCommand` reads — it runs inside the terminal's callback and must not
@@ -9169,6 +9174,17 @@ export default function App() {
     const tab = leaf.tabId != null ? tabs.find((t) => t.tabId === leaf.tabId) : undefined
     const isFocused = leaf.id === focusedLeafIdForRoot
     const isDragSource = paneDrag.source === leaf.id
+    const headerHidden = !!hiddenPaneHeaders[leaf.id]
+    const headerPeeking = headerHidden && peekPaneHeader === leaf.id
+    const togglePaneHeader = () => {
+      setHiddenPaneHeaders((prev) => {
+        if (!headerHidden) return { ...prev, [leaf.id]: true }
+        const next = { ...prev }
+        delete next[leaf.id]
+        return next
+      })
+      setPeekPaneHeader(null)
+    }
     // Per-session view state: which overlay (if any) this session's pane shows.
     // Files no longer live here — an open file is a tab bar entry with its own
     // surface (see the editor overlay in `terminalContent`) — so `sv` only ever
@@ -9236,7 +9252,34 @@ export default function App() {
           minHeight: 0,
         }}
       >
-        <div className="term-pane-header">
+        {headerHidden && (
+          <button
+            type="button"
+            className="term-pane-header-hotzone"
+            title={t('paneHeaderPeekHint')}
+            aria-label={t('showPaneHeader')}
+            onMouseDown={(e) => e.stopPropagation()}
+            onMouseEnter={() => setPeekPaneHeader(leaf.id)}
+            onFocus={() => setPeekPaneHeader(leaf.id)}
+            onClick={(e) => {
+              e.stopPropagation()
+              togglePaneHeader()
+            }}
+          />
+        )}
+        <div
+          className={`term-pane-header${headerHidden ? (headerPeeking ? ' is-peek' : ' is-hidden') : ''}`}
+          onMouseLeave={() => {
+            if (headerHidden) {
+              setPeekPaneHeader((cur) => (cur === leaf.id ? null : cur))
+            }
+          }}
+          onBlur={(e) => {
+            if (headerHidden && !e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setPeekPaneHeader((cur) => (cur === leaf.id ? null : cur))
+            }
+          }}
+        >
           <span
             className="term-pane-grip"
             title="Drag to reorder this pane"
@@ -9356,6 +9399,22 @@ export default function App() {
             >
               ⤢
             </span>
+            <button
+              type="button"
+              className="term-pane-header-toggle"
+              onMouseDown={(e) => {
+                e.stopPropagation()
+                e.preventDefault()
+              }}
+              onClick={(e) => {
+                e.stopPropagation()
+                togglePaneHeader()
+              }}
+              data-tooltip={headerHidden ? t('showPaneHeader') : t('hidePaneHeader')}
+              aria-label={headerHidden ? t('showPaneHeader') : t('hidePaneHeader')}
+            >
+              <Icon name={headerHidden ? 'eye' : 'eyeOff'} size={13} />
+            </button>
             <span
               className="term-pane-close"
               onMouseDown={(e) => e.stopPropagation()}

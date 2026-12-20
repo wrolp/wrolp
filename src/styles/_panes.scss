@@ -1366,6 +1366,62 @@
     border-bottom: 1px solid $border;
     user-select: none;
     cursor: default;
+
+    // Hidden from layout but kept mounted: a zero-height header still contains
+    // VNC's portaled console controls, and `.is-peek` shows the same bar as a
+    // temporary overlay over the terminal when the user hovers the top edge.
+    &.is-hidden {
+      display: none;
+    }
+
+    &.is-peek {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 20;
+      box-shadow: 0 4px 12px var(--shadow-1);
+    }
+  }
+
+  // Thin hit area along a hidden pane's top edge (no layout height). A subtle
+  // grip line makes the reveal affordance discoverable without occupying space.
+  .term-pane-header-hotzone {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 8px;
+    z-index: 19;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+
+    &::after {
+      content: '';
+      position: absolute;
+      top: 2px;
+      left: 50%;
+      width: 30px;
+      height: 2px;
+      transform: translateX(-50%);
+      border-radius: var(--r-pill);
+      background: rgba($text-primary, 0.18);
+      opacity: 0.55;
+      transition: opacity var(--d-1) var(--e-out);
+    }
+
+    &:hover::after,
+    &:focus-visible::after {
+      opacity: 1;
+    }
+
+    &:focus-visible {
+      outline: 1px solid $accent;
+      outline-offset: -1px;
+    }
   }
 
   .term-pane-title {
@@ -1421,6 +1477,32 @@
     cursor: pointer;
     color: $text-dim;
     font-size: 13px;
+    line-height: 1;
+
+    &:hover {
+      color: $text-primary;
+      background: rgba($text-primary, 0.12);
+    }
+
+    &:active {
+      background: rgba($text-primary, 0.2);
+    }
+  }
+
+  .term-pane-header-toggle {
+    flex-shrink: 0;
+    width: 18px;
+    height: 18px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    border-radius: var(--r-1);
+    cursor: pointer;
+    color: $text-dim;
     line-height: 1;
 
     &:hover {
