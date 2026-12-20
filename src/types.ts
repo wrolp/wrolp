@@ -1012,6 +1012,17 @@ export interface DbStats {
   /** On-disk bytes of that table, measured through SQLite's `dbstat`; 0 when the
    *  build lacks the virtual table, which is why the row is hidden at 0. */
   hostCommandBytes: number
+  /** Cached normalized `--help` bodies (`command_usage`). */
+  commandUsage: number
+  /** Version mappings in `command_usage_versions`. */
+  commandUsageVersions: number
+  /** Version mappings sharing an already-cached body. */
+  commandUsageDedupSaved: number
+  commandUsageBytes: number
+  commandUsageVersionsBytes: number
+  /** Device-reported versions (`host_command_versions`). */
+  hostCommandVersions: number
+  hostCommandVersionsBytes: number
   sessions: number
   /** Rows still in the legacy `session_events` table. */
   legacyEvents: number

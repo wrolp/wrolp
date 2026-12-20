@@ -894,6 +894,14 @@ const en = {
   hostIndexCleared:
     'Removed {count} indexed commands. Reconnects will not re-collect it until you refresh.',
   dbHostIndexValue: 'Device command index: {count} commands over {devices} devices ({size})',
+  usageLibraryLabel: 'Command usage cache',
+  usageLibraryValue: '{bodies} usage bodies · {versions} version rows · {saved} shared · {size}',
+  usageLibraryLoading: 'Reading usage cache stats…',
+  usageLibraryHelp:
+    'Normalized `--help` bodies cached only when you open the usage card (or ask AI). Clearing forgets cached bodies and version mappings; which version each device reported stays in its device index.',
+  usageLibraryClear: 'Clear usage cache',
+  usageLibraryClearing: 'Clearing…',
+  usageLibraryCleared: 'Removed {count} cached usage bodies.',
   maxFileOpenSize: 'Max File Open Size (MB)',
   maxFileOpenSizeDesc: 'Files larger than this cannot be opened in the editor.',
   updates: 'Updates',

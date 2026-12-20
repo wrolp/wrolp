@@ -1345,10 +1345,40 @@ pub(crate) async fn execute_one_tool(
         .get("command")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'command'")?
+        .trim()
         .to_string();
+      // Cached normalized help first: no remote execution when the body is
+      // already in the usage library.
+      if let Ok(conn) = state.db.lock() {
+        if let Some(text) = db::latest_command_usage_text(&conn, &command)? {
+          return Ok(text);
+        }
+      }
       let handle = crate::remote_fs::get_jump_handle(state, tab_id)?;
-      let help = crate::host_analysis::command_help(&*handle, &command).await?;
-      Ok(help)
+      let raw = crate::host_analysis::command_help(&*handle, &command).await?;
+      let normalized = crate::command_usage::normalize_help(&raw);
+      if normalized.trim().is_empty() {
+        return Ok(raw);
+      }
+      let now = crate::commands::now_ms() as i64;
+      let bytes = normalized.len() as i64;
+      let write = db::CommandUsageWrite {
+        hash: crate::command_usage::help_hash(&normalized),
+        command,
+        subcommand: String::new(),
+        version: String::new(),
+        synopsis: crate::command_usage::synopsis_from_help(&normalized),
+        text: normalized.clone(),
+        flags: crate::command_usage::extract_flags(&normalized),
+        origin: "device".to_string(),
+        bytes,
+        fetched_at: now,
+        last_used: now,
+      };
+      if let Ok(mut conn) = state.db.lock() {
+        let _ = db::save_command_usage(&mut conn, &write, db::USAGE_MAX_BYTES);
+      }
+      Ok(normalized)
     }
     "get_current_server" => {
       // Returns info about the server this conversation is bound to, without

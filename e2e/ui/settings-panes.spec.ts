@@ -6,10 +6,10 @@ import { installTauriMock } from './helpers/tauriMock'
 // pin the two things the split is for: a control lives in exactly ONE pane, and the
 // pane header says the same name the sidebar button does.
 
-async function openSettings(page: Page) {
+async function openSettings(page: Page, opts: Parameters<typeof installTauriMock>[1] = {}) {
   await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
   await page.setViewportSize({ width: 1100, height: 760 })
-  await installTauriMock(page, {})
+  await installTauriMock(page, opts)
   await page.goto('/')
   await page.locator('.titlebar-btn.settings-btn').click()
   await expect(page.locator('.settings-content')).toBeVisible()
@@ -101,6 +101,19 @@ test('the built-in usage pack can be switched off in the Terminal pane', async (
   await fetchBox.click()
   await expect(fetchBox).not.toBeChecked()
   expect(await page.evaluate(() => localStorage.getItem('wrolp-terminal-usage-fetch'))).toBe('0')
+})
+
+test('the command usage cache reports stats and clears', async ({ page }) => {
+  await openSettings(page, {
+    commandUsage: [
+      { command: 'git', subcommand: 'rebase', version: '2.39.5', hash: 'h1', flags: [] },
+    ],
+  })
+  await nav(page).filter({ hasText: 'Terminal' }).click()
+  const card = page.locator('.settings-card', { hasText: 'Command usage cache' })
+  await expect(card.locator('.settings-inline-value')).toContainText('1 usage bodies')
+  await card.locator('button', { hasText: 'Clear usage cache' }).click()
+  await expect(card.locator('.settings-inline-value')).toContainText('0 usage bodies')
 })
 
 test('the assistant’s own look moved out of General', async ({ page }) => {

@@ -1051,6 +1051,17 @@ pub struct DbStats {
   /// Bytes those rows occupy on disk, table plus its auto-index, measured through
   /// the `dbstat` virtual table. 0 when the build lacks it (see `table_bytes`).
   pub host_command_bytes: u64,
+  /// Cached normalized `--help` bodies (`command_usage` rows).
+  pub command_usage: i64,
+  /// `(command, subcommand, version)` mappings (`command_usage_versions`).
+  pub command_usage_versions: i64,
+  /// Version mappings saved from sharing an existing normalized body.
+  pub command_usage_dedup_saved: i64,
+  pub command_usage_bytes: u64,
+  pub command_usage_versions_bytes: u64,
+  /// Device-reported command versions (`host_command_versions`).
+  pub host_command_versions: i64,
+  pub host_command_versions_bytes: u64,
 }
 
 /// On-disk bytes of one table, indexes included, via `dbstat`.
@@ -1145,6 +1156,21 @@ pub fn db_stats(conn: &Connection, db_path: &Path) -> Result<DbStats, String> {
       |row| row.get::<_, i64>(0),
     )
     .map_err(|e| e.to_string())?;
+  let command_usage = conn
+    .query_row("SELECT COUNT(*) FROM command_usage", [], |row| {
+      row.get::<_, i64>(0)
+    })
+    .map_err(|e| e.to_string())?;
+  let command_usage_versions = conn
+    .query_row("SELECT COUNT(*) FROM command_usage_versions", [], |row| {
+      row.get::<_, i64>(0)
+    })
+    .map_err(|e| e.to_string())?;
+  let host_command_versions = conn
+    .query_row("SELECT COUNT(*) FROM host_command_versions", [], |row| {
+      row.get::<_, i64>(0)
+    })
+    .map_err(|e| e.to_string())?;
   Ok(DbStats {
     path: db_path.to_string_lossy().to_string(),
     db_bytes: file_len(db_path),
@@ -1159,6 +1185,13 @@ pub fn db_stats(conn: &Connection, db_path: &Path) -> Result<DbStats, String> {
     host_commands,
     host_command_devices,
     host_command_bytes: table_bytes(conn, "host_commands"),
+    command_usage,
+    command_usage_versions,
+    command_usage_dedup_saved: command_usage_versions.saturating_sub(command_usage),
+    command_usage_bytes: table_bytes(conn, "command_usage"),
+    command_usage_versions_bytes: table_bytes(conn, "command_usage_versions"),
+    host_command_versions,
+    host_command_versions_bytes: table_bytes(conn, "host_command_versions"),
   })
 }
 

@@ -3964,6 +3964,26 @@ export default function App() {
     [loadHostIndex, setToast, t],
   )
 
+  // Forget the cached command usage library (derived data; one explicit
+  // shortcut can refill a command). Device version memory is left untouched.
+  const [usageClearing, setUsageClearing] = useState(false)
+  const clearUsageLibrary = useCallback(async () => {
+    setUsageClearing(true)
+    try {
+      const removed = await clearCommandUsage()
+      setToast({ kind: 'success', text: t('usageLibraryCleared', { count: String(removed) }) })
+      getDbStats()
+        .then(setDbStats)
+        .catch(() => {})
+    } catch (err) {
+      const message = typeof err === 'string' ? err : ((err as Error)?.message ?? String(err))
+      setToast({ kind: 'error', text: message })
+      console.error('clear_command_usage failed:', err)
+    } finally {
+      setUsageClearing(false)
+    }
+  }, [setToast, t])
+
   // AI appearance/settings bridge — answers `ai-ui-tool-request` events even
   // while the AI chat panel is closed. MUST stay at this top level (installing
   // it inside AiChatPanel would leave requests unanswered once the panel
@@ -7867,6 +7887,40 @@ export default function App() {
                               </button>
                             )}
                             <span className="settings-help">{t('hostIndexHelp')}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Cached --help library stats + clear (explicit action only). */}
+                      <div className="settings-card">
+                        <div className="settings-fields">
+                          <div className="settings-field">
+                            <span className="settings-label">{t('usageLibraryLabel')}</span>
+                            <span className="settings-inline-value">
+                              {dbStats
+                                ? t('usageLibraryValue', {
+                                    bodies: String(dbStats.commandUsage),
+                                    versions: String(dbStats.commandUsageVersions),
+                                    saved: String(dbStats.commandUsageDedupSaved),
+                                    size: formatBytes(
+                                      dbStats.commandUsageBytes +
+                                        dbStats.commandUsageVersionsBytes +
+                                        dbStats.hostCommandVersionsBytes,
+                                    ),
+                                  })
+                                : t('usageLibraryLoading')}
+                            </span>
+                            {(dbStats?.commandUsage ?? 0) > 0 && (
+                              <button
+                                type="button"
+                                className="settings-inline-btn danger"
+                                disabled={usageClearing}
+                                onClick={clearUsageLibrary}
+                              >
+                                {usageClearing ? t('usageLibraryClearing') : t('usageLibraryClear')}
+                              </button>
+                            )}
+                            <span className="settings-help">{t('usageLibraryHelp')}</span>
                           </div>
                         </div>
                       </div>

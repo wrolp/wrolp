@@ -1310,6 +1310,15 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
               hostCommands: hostIndex.length,
               hostCommandDevices: hostIndex.length > 0 ? 1 : 0,
               hostCommandBytes: hostIndex.length * 128,
+              commandUsage: commandUsageCleared ? 0 : (opts.commandUsage?.length ?? 0),
+              commandUsageVersions: commandUsageCleared ? 0 : (opts.commandUsage?.length ?? 0),
+              commandUsageDedupSaved: 0,
+              commandUsageBytes: commandUsageCleared ? 0 : (opts.commandUsage?.length ?? 0) * 256,
+              commandUsageVersionsBytes: commandUsageCleared
+                ? 0
+                : (opts.commandUsage?.length ?? 0) * 64,
+              hostCommandVersions: commandUsageCleared ? 0 : (opts.commandUsage?.length ?? 0),
+              hostCommandVersionsBytes: 0,
             }
           case 'vacuum_database':
             return { beforeBytes: 65536, afterBytes: 65536, freedBytes: 0 }
