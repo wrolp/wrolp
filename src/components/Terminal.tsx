@@ -5253,9 +5253,15 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
       closeGhost()
       return true
     }
-    if (ev.ctrlKey || ev.metaKey || ev.altKey) return false
     const st = ghostRef.current
     if (!st) return false
+    // Once the list is open, its selection keys belong to the list even while
+    // `Alt` is still reported — either held through the opening combo or stuck
+    // from it. Without this, Enter with `altKey` set fell through to the shell
+    // as Alt+Enter and the highlighted row was never inserted.
+    const listSelection =
+      st.open && (ev.key === 'Enter' || ev.key === 'ArrowUp' || ev.key === 'ArrowDown')
+    if (ev.ctrlKey || ev.metaKey || (ev.altKey && !listSelection)) return false
     // No `Tab` in this list at all — not even with a tail standing or the panel
     // open. It is the shell's completion key (readline's "Display all N
     // possibilities" and its filename matching), and a reflexive key must not have

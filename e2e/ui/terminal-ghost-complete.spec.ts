@@ -307,6 +307,52 @@ test('a list pick always puts the whole command on the line', async ({ page }) =
   await expect(page.locator('.xterm-rows')).toContainText(`${PROMPT}git status -sb`)
 })
 
+test('Enter alone picks the highlighted first row', async ({ page }) => {
+  await openTerminal(page)
+  await page.keyboard.type('git s', { delay: 60 })
+  await page.keyboard.press('Alt+/')
+  await expect(rows(page).first()).toHaveClass(/is-active/)
+  await page.keyboard.press('Enter')
+  const bytes = await sentInput(page)
+  expect(bytes[bytes.length - 1]).toBe('tatus -sb')
+  await expect(page.locator('.xterm-rows')).toContainText(`${PROMPT}git status -sb`)
+})
+
+test('holding Alt across the opening combo still lets Enter pick from the list', async ({
+  page,
+}) => {
+  await openTerminal(page)
+  await page.keyboard.type('git s', { delay: 60 })
+  await page.keyboard.down('Alt')
+  await page.keyboard.press('/')
+  await expect(rows(page).first()).toBeVisible()
+  await page.keyboard.press('Enter')
+  await page.keyboard.up('Alt')
+  const bytes = await sentInput(page)
+  expect(bytes[bytes.length - 1]).toBe('tatus -sb')
+  await expect(rows(page)).toHaveCount(0)
+})
+
+test('Enter after hovering a row picks the hovered row', async ({ page }) => {
+  await openTerminal(page)
+  await page.keyboard.type('git s', { delay: 60 })
+  await page.keyboard.press('Alt+/')
+  await rows(page).nth(1).hover()
+  await expect(rows(page).nth(1)).toHaveClass(/is-active/)
+  await page.keyboard.press('Enter')
+  const bytes = await sentInput(page)
+  expect(bytes[bytes.length - 1]).toBe('tash push -m wip')
+})
+
+test('Enter on an empty-prompt list inserts the whole command', async ({ page }) => {
+  await openTerminal(page, { commandHistory: MANY_HISTORY })
+  await page.keyboard.press('Alt+/')
+  await expect(rows(page).first()).toBeVisible()
+  await page.keyboard.press('Enter')
+  const bytes = await sentInput(page)
+  expect(bytes[bytes.length - 1]).toBe('git status -sb')
+})
+
 test('Alt+/ opens the list, ↓ picks, Enter inserts without running', async ({ page }) => {
   await openTerminal(page)
   await page.keyboard.type('git s', { delay: 60 })
