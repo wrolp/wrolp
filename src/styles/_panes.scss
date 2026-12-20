@@ -1969,23 +1969,45 @@ body.resizing-v .term-scrollbar-thumb {
   }
 }
 
-// The grey tail the ghost command completion paints after the caret.
+// The grey tail the ghost command completion paints after the caret, plus the
+// `Alt+/` chip right after it (the list is the only other way to see candidates).
 //
 // It has to be our own DOM rather than bytes in the buffer: a local shell repaints
 // the whole input line on the next keystroke (ConPTY re-serializes the screen), so
 // anything written there is wiped, and on SSH it would be sent to the remote as
 // text. No background on purpose — it reads as terminal text you have not typed.
-.term-ghost {
+.term-ghost-row {
   position: fixed;
   // Above the grid, below both candidate panels (2100) and the floating panes.
   z-index: 2050;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+  user-select: none;
+}
+
+.term-ghost {
+  flex: 0 1 auto;
+  min-width: 0;
   // The same colour the hint rows use: legible on either terminal background, and
   // still clearly quieter than what the shell echoed.
   color: $text-muted;
   white-space: pre;
   overflow: hidden;
-  pointer-events: none;
-  user-select: none;
+}
+
+.term-ghost-hint {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border: 1px solid rgba($border, 0.8);
+  border-radius: var(--r-1);
+  background: rgba($bg-secondary, 0.85);
+  color: $text-muted;
+  font-family: var(--font-ui);
+  font-size: var(--fs-xs);
+  line-height: 16px;
+  white-space: nowrap;
 }
 
 // The candidate list `Alt`+`/` opens (`Tab` is left to the shell). Same shape as

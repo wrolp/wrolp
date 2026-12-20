@@ -154,6 +154,25 @@ test('typing a prefix paints the likeliest command’s tail in grey', async ({ p
   await expect(ghost(page)).toBeVisible()
 })
 
+test('the grey tail carries an Alt+/ chip to its right until the list opens', async ({ page }) => {
+  await openTerminal(page)
+  await page.keyboard.type('git s', { delay: 60 })
+  const hint = page.locator('.term-ghost-hint')
+  await expect(hint).toBeVisible()
+  await expect(hint).toHaveText('Alt+/')
+
+  const tailBox = await ghost(page).boundingBox()
+  const hintBox = await hint.boundingBox()
+  expect(tailBox).not.toBeNull()
+  expect(hintBox).not.toBeNull()
+  expect(hintBox!.x).toBeGreaterThan(tailBox!.x + tailBox!.width - 1)
+
+  // Opening the list moves the affordance into its footer; the chip goes away.
+  await page.keyboard.press('Alt+/')
+  await expect(rows(page).first()).toBeVisible()
+  await expect(hint).toHaveCount(0)
+})
+
 test('the cd dropdown retires the grey tail instead of leaving it under the pick', async ({
   page,
 }) => {

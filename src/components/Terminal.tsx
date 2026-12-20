@@ -38,6 +38,7 @@ import {
 } from '../commands'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
+import { useShortcutLabel } from '../hooks/useShortcuts'
 import { stripAnsi, highlightTableText, outputHasColor } from '../lib/termHighlight'
 import { highlightStore } from '../lib/highlightStore'
 import type { HighlightConfig } from '../lib/highlightRules'
@@ -302,6 +303,9 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   onNotify,
 }) => {
   const { t } = useI18n()
+  // The grey-tail hint quotes the combo from the shortcut table, so a rebind
+  // (Settings → Shortcuts) moves the hint with it.
+  const ghostListKeys = useShortcutLabel('openCompletionList')
   const containerRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
@@ -5381,6 +5385,11 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     document.addEventListener('mouseup', onUp)
   }, [])
 
+  const visibleGhostTail = ghostView && !cdView ? ghostTail(ghostView) : ''
+  // The hint only belongs to a grey tail standing on its own; once the list is
+  // open the panel footer already names the key.
+  const showGhostListHint = visibleGhostTail !== '' && !ghostView?.open
+
   return (
     <div
       className="term-scrollbar-wrapper"
@@ -5497,17 +5506,16 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
           }}
         />
       )}
-      {/* The grey tail after the caret. Mounted whether or not there is a
-          suggestion, so its font is applied once (see `applyTerminalFont`) instead
-          of on the keystroke that first shows one. */}
+      {/* The grey tail after the caret, with an `Alt+/` chip right after it so the
+          list is discoverable without opening anything. Mounted whether or not
+          there is a suggestion, so its font is applied once (see
+          `applyTerminalFont`) instead of on the keystroke that first shows one. */}
       <div
-        className="term-ghost"
-        ref={ghostTextRef}
+        className="term-ghost-row"
         aria-hidden="true"
         style={{
           left: ghostView?.anchor.x ?? 0,
           top: ghostView?.anchor.y ?? 0,
-          maxWidth: ghostView?.anchor.maxW ?? 0,
           lineHeight: `${ghostView?.anchor.cellH ?? 0}px`,
           // Never alongside the `cd` panel: the two hang off the same caret, and the
           // panel's pick types exactly the characters a tail would be offering — the
@@ -5518,7 +5526,14 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
           visibility: ghostView && !cdView ? 'visible' : 'hidden',
         }}
       >
-        {ghostView && !cdView ? ghostTail(ghostView) : ''}
+        <div
+          className="term-ghost"
+          ref={ghostTextRef}
+          style={{ maxWidth: ghostView?.anchor.maxW ?? 0 }}
+        >
+          {visibleGhostTail}
+        </div>
+        {showGhostListHint && <span className="term-ghost-hint">{ghostListKeys}</span>}
       </div>
       {ghostView?.open && (
         <GhostSuggestPanel
