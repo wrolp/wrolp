@@ -1218,6 +1218,7 @@ test('a mutually exclusive reset mode is not offered after another is used', asy
   await page.keyboard.type('git reset --soft --m', { delay: 60 })
   await expect(ghost(page)).toBeHidden()
 })
+
 test('the built-in usage pack switch removes built-in templates and flags', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('wrolp-terminal-usage-pack', 'false'))
   await openTerminal(page, { commandSnippets: [], commandSets: [] })
@@ -1254,6 +1255,31 @@ test('cached --help flags complete as parameter rows with their own badge', asyn
   await expect(first.locator('.term-ghost-suggest-cmd')).toHaveText('git merge --no-ff')
   await expect(first.locator('.term-ghost-suggest-detail')).toContainText('No fast-forward')
   await expect(first.locator('.term-ghost-suggest-src')).toHaveText('cached --help')
+})
+
+test('a takesValue flag completes known values inline and after a separate space', async ({
+  page,
+}) => {
+  await openTerminal(page, { commandSnippets: [], commandSets: [] })
+  await page.keyboard.type('git commit --cleanup=st', { delay: 60 })
+  await expect(ghost(page)).toHaveText('rip')
+  await page.keyboard.press('Alt+/')
+  const first = rows(page).first()
+  await expect(first.locator('.term-ghost-suggest-cmd')).toHaveText('git commit --cleanup=strip')
+  await expect(first.locator('.term-ghost-suggest-src')).toHaveText('built-in flag')
+  await page.keyboard.press('Enter')
+  const bytes = await sentInput(page)
+  expect(bytes[bytes.length - 1]).toBe('rip')
+})
+
+test('value candidates also appear after a space-separated flag value prefix', async ({ page }) => {
+  await openTerminal(page, { commandSnippets: [], commandSets: [] })
+  await page.keyboard.type('git commit --cleanup st', { delay: 60 })
+  await expect(ghost(page)).toHaveText('rip')
+  await page.keyboard.press('Enter')
+  const bytes = await sentInput(page)
+  // Enter without opening the list submits the typed line, never the value tail.
+  expect(bytes.join('')).not.toContain('strip')
 })
 
 test('the usage card opens on Alt+Shift+/, lists flags and inserts only on click', async ({

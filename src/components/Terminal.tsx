@@ -5116,16 +5116,17 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   ): { items: GhostCandidate[]; hidden: number } => {
     const pool = commandPoolRef.current ?? []
     const book = commandUsageRef.current
-    const paramItems: GhostCandidate[] =
-      book && cdShellKind() === 'posix'
-        ? matchArgCandidates(line, book).map((s) => ({
+    const paramItems: GhostCandidate[] = book
+      ? matchArgCandidates(line, book, cdShellKind() === 'windows' ? 'windows' : 'posix').map(
+          (s) => ({
             command: s.line,
             source: 'param' as const,
             label: '',
             detail: s.detail,
             origin: s.origin,
-          }))
-        : []
+          }),
+        )
+      : []
     if (!paramItems.length) return ghostMatches(pool, line, limit)
 
     // Pull the full ordinary match set (bounded by the widened cap) so the

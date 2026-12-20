@@ -3,6 +3,7 @@ import {
   buildUsageBook,
   collectUsageTemplates,
   matchArgCandidates,
+  resolveUsageTarget,
   splitInputLine,
   type UsageCommandDef,
 } from '../../src/components/terminal/commandUsage'
@@ -125,6 +126,90 @@ test('compound commands complete the last simple command only', () => {
   ])
   // `git` in the previous segment must not leak its flags into `echo`.
   expect(matchArgCandidates('git commit --am && echo --a', book)).toEqual([])
+})
+
+test('cmd slash flags complete only in windows mode with /flag:value choices', () => {
+  const book = buildUsageBook([
+    {
+      command: 'dir',
+      flags: [
+        { token: '/s', description: 'Recurse' },
+        { token: '/a', description: 'Attributes', takesValue: true, values: ['d', 'h'] },
+      ],
+    },
+  ])
+  expect(matchArgCandidates('dir /', book, 'posix')).toEqual([])
+  expect(matchArgCandidates('dir /', book, 'windows').map((m) => m.flag)).toEqual(['/s', '/a'])
+  expect(matchArgCandidates('dir /a:', book, 'windows').map((m) => [m.line, m.value])).toEqual([
+    ['dir /a:d', 'd'],
+    ['dir /a:h', 'h'],
+  ])
+})
+
+test('takesValue flags complete known values inline, after a space and on trailing blank', () => {
+  const pack: UsageCommandDef[] = [
+    {
+      command: 'demo',
+      flags: [
+        { token: '--color', takesValue: true, values: ['always', 'never', 'auto'] },
+        { token: '--format', takesValue: true, values: ['json', 'yaml'] },
+      ],
+    },
+  ]
+  const book = buildUsageBook(pack)
+  expect(matchArgCandidates('demo --color=al', book).map((m) => [m.line, m.value])).toEqual([
+    ['demo --color=always', 'always'],
+  ])
+  expect(matchArgCandidates('demo --color al', book).map((m) => m.line)).toEqual([
+    'demo --color always',
+  ])
+  expect(matchArgCandidates('demo --color a', book).map((m) => m.value)).toEqual(['always', 'auto'])
+  expect(matchArgCandidates('demo --color ', book).map((m) => m.line)).toEqual([
+    'demo --color always',
+    'demo --color never',
+    'demo --color auto',
+  ])
+})
+
+test('cached help values complete and Windows matching is case-insensitive with colon', () => {
+  const book = buildUsageBook(
+    [],
+    [],
+    [
+      {
+        command: 'tool',
+        flags: [{ token: '--Format', takesValue: true, values: ['json', 'yaml'] }],
+      },
+    ],
+  )
+  expect(matchArgCandidates('tool --format=j', book)).toEqual([])
+  expect(matchArgCandidates('tool --format=j', book, 'windows').map((m) => m.line)).toEqual([
+    'tool --Format=json',
+  ])
+  expect(matchArgCandidates('tool --Format:y', book, 'windows').map((m) => m.line)).toEqual([
+    'tool --Format:yaml',
+  ])
+  expect(matchArgCandidates('tool --fo', book, 'windows').map((m) => m.flag)).toEqual(['--Format'])
+})
+
+test('subcommand detection skips values of command-level flags', () => {
+  const book = buildUsageBook([
+    {
+      command: 'demo',
+      flags: [{ token: '-C', takesValue: true }],
+      subcommands: { status: { flags: [{ token: '--short' }] } },
+    },
+  ])
+  expect(matchArgCandidates('demo -C repo status --sh', book).map((m) => m.flag)).toEqual([
+    '--short',
+  ])
+  expect(matchArgCandidates('demo -C repo --sh', book)).toEqual([])
+  expect(resolveUsageTarget('demo -C repo st', book)).toEqual({
+    command: 'demo',
+    subcommand: 'status',
+  })
+})
+
 test('resolveUsageTarget picks command and prefix-matched subcommand', () => {
   const pack: UsageCommandDef[] = [
     {
