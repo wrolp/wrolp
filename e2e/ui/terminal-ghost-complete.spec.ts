@@ -358,12 +358,11 @@ test('Alt+/ opens the list, ↓ picks, Enter inserts without running', async ({ 
   await page.keyboard.type('git s', { delay: 60 })
 
   await page.keyboard.press('Alt+/')
-  // Each row carries where its command came from, so a pick is not a guess.
-  await expect(rows(page)).toHaveText([
-    'git status -sbcommand list · short status',
-    'git stash push -m wipcommand list',
-    'git switch maincommand set · daily',
-  ])
+  // Each row carries where its command came from, so a pick is not a guess. The
+  // user library still leads; built-in usage templates follow below.
+  await expect(rows(page).nth(0)).toHaveText('git status -sbcommand list · short status')
+  await expect(rows(page).nth(1)).toHaveText('git stash push -m wipcommand list')
+  await expect(rows(page).nth(2)).toHaveText('git switch maincommand set · daily')
   // The part already on the line is marked out from the part a pick would add.
   await expect(rows(page).first().locator('.term-ghost-suggest-typed')).toHaveText('git s')
 
@@ -382,14 +381,15 @@ test('Tab is the shell’s even with the list open and a row highlighted', async
   await openTerminal(page)
   await page.keyboard.type('git s', { delay: 60 })
   await page.keyboard.press('Alt+/')
-  await expect(rows(page)).toHaveCount(3)
+  const openRows = await rows(page).count()
+  expect(openRows).toBeGreaterThan(0)
 
   // The strongest form of the rule: the panel is up, the highlight is on a row, and
   // Tab still goes straight through — its meaning cannot depend on what our overlay
   // happens to be showing at the moment the key is pressed reflexively.
   await page.keyboard.press('Tab')
   expect(await sentInput(page)).toContain('\t')
-  await expect(rows(page)).toHaveCount(3)
+  await expect(rows(page)).toHaveCount(openRows)
   // And it is still a completion, not a submission: nothing was run.
   expect((await sentInput(page)).filter((s) => s.includes('\r'))).toEqual([])
 
@@ -440,15 +440,17 @@ test('a second Alt+/ lifts the cap and says how many are still hidden', async ({
     usedAtMs: 1000,
   }))
   await openTerminal(page, { commandHistory: many })
+  // Narrow to the 210 history rows so built-in usage templates do not mix in.
+  await page.keyboard.type('unit', { delay: 60 })
   await page.keyboard.press('Alt+/')
   await expect(rows(page)).toHaveCount(8)
 
   await page.keyboard.press('Alt+/')
-  // 200 of 213: "all" is what fits to scroll through, and the remainder is named
+  // 200 of 210: "all" is what fits to scroll through, and the remainder is named
   // rather than left for the user to discover by accident.
   await expect(rows(page)).toHaveCount(200)
-  await expect(page.locator('.term-ghost-suggest-hint')).toContainText('13 more not shown')
-  expect(await renderedLine(page)).toBe(PROMPT.trimEnd())
+  await expect(page.locator('.term-ghost-suggest-hint')).toContainText('10 more not shown')
+  expect(await renderedLine(page)).toBe(`${PROMPT}unit`)
 
   // A third press has nothing left to reveal, so it does not swallow the key either.
   await page.keyboard.press('Alt+/')
@@ -931,12 +933,12 @@ test('a candidate that only differs in case paints no tail, so → stays the she
   page,
 }) => {
   await openTerminal(page, {
-    commandSnippets: [{ id: 's9', command: 'GIT LOG', hidden: false, connectionId: null }],
+    commandSnippets: [{ id: 's9', command: 'DEMO TOOL', hidden: false, connectionId: null }],
     commandSets: [],
   })
-  await page.keyboard.type('git l', { delay: 60 })
-  // `git l` + `OG` would leave `git OG` on the line, which is not the command the
-  // library holds — so nothing is greyed out.
+  await page.keyboard.type('demo t', { delay: 60 })
+  // `demo t` + `OOL` would leave `demo tOOL` on the line, which is not the command
+  // the library holds — so nothing is greyed out.
   await expect(ghost(page)).toHaveText('')
   await page.keyboard.press('ArrowRight')
   expect(await sentInput(page)).toContain('\x1b[C')
@@ -946,19 +948,19 @@ test('the list still offers a case-different command, and picking rewrites the l
   page,
 }) => {
   await openTerminal(page, {
-    commandSnippets: [{ id: 's9', command: 'GIT LOG', hidden: false, connectionId: null }],
+    commandSnippets: [{ id: 's9', command: 'DEMO TOOL', hidden: false, connectionId: null }],
     commandSets: [],
   })
-  await page.keyboard.type('git l', { delay: 60 })
+  await page.keyboard.type('demo t', { delay: 60 })
   // `Alt`+/ rather than `Tab`: a case-different candidate draws no tail, and with
   // nothing on screen `Tab` belongs to the shell. The candidate is still worth
   // listing — it just cannot be reached by the reflexive key.
   await page.keyboard.press('Alt+/')
-  await expect(rows(page)).toHaveText(['GIT LOGcommand list'])
+  await expect(rows(page)).toHaveText(['DEMO TOOLcommand list'])
   await page.keyboard.press('Enter')
   // Ctrl-A Ctrl-K clears the line in a POSIX shell first, then the library's own
   // text goes down it — the user's casing cannot be kept.
-  expect(await sentInput(page)).toContain('\x01\x0bGIT LOG')
+  expect(await sentInput(page)).toContain('\x01\x0bDEMO TOOL')
 })
 
 test('the switch in Settings takes the whole feature away', async ({ page }) => {
@@ -1040,14 +1042,14 @@ test('a command from the device’s own shell history is offered', async ({ page
     .toBeGreaterThanOrEqual(1)
   await emitTauriEvent(page, 'host-history-updated', {
     fingerprint,
-    commands: ['kubectl get pods -n kube-system', 'journalctl -u nginx --since today'],
+    commands: ['kustomize build overlays/prod', 'journalctl -u nginx --since today'],
   })
 
-  await page.keyboard.type('kubectl g', { delay: 60 })
-  await expect(ghost(page)).toHaveText('et pods -n kube-system')
+  await page.keyboard.type('kustomize b', { delay: 60 })
+  await expect(ghost(page)).toHaveText('uild overlays/prod')
   // And the list names its source, the same as every other pool.
   await page.keyboard.press('Alt+/')
-  await expect(rows(page).first()).toHaveText('kubectl get pods -n kube-systemhistory')
+  await expect(rows(page).first()).toHaveText('kustomize build overlays/prodhistory')
 })
 
 /** Write to the row the way the shell would, with no keystroke involved. */
@@ -1119,4 +1121,86 @@ test('a paste retires the tail instead of leaving it under the pasted text', asy
   // Typing on after the paste re-arms the tail from the real line.
   await page.keyboard.type('y', { delay: 60 })
   await expect(ghost(page)).toHaveText('lin-jre8.tar')
+})
+
+// ---- Parameter completion (form B) + usage templates (form A) ----
+
+test('a built-in usage template completes a whole line when no flag token is active', async ({
+  page,
+}) => {
+  await openTerminal(page, { commandSnippets: [], commandSets: [] })
+  await page.keyboard.type('git rebase -i ', { delay: 60 })
+  await expect(ghost(page)).toHaveText('--autosquash HEAD~3')
+})
+
+test('a flag token leads the tail while usage combos stay in the list below it', async ({
+  page,
+}) => {
+  await openTerminal(page, { commandSnippets: [], commandSets: [] })
+  await page.keyboard.type('git commit --am', { delay: 60 })
+  // B wins the grey tail: just the missing flag suffix.
+  await expect(ghost(page)).toHaveText('end')
+
+  await page.keyboard.press('Alt+/')
+  const first = rows(page).first()
+  await expect(first.locator('.term-ghost-suggest-cmd')).toHaveText('git commit --amend')
+  await expect(first.locator('.term-ghost-suggest-detail')).toContainText(
+    'Amend the previous commit',
+  )
+  await expect(first.locator('.term-ghost-suggest-src')).toHaveText('built-in flag')
+
+  // The whole-line usage combo is still listed, marked as such.
+  const combo = rows(page).filter({
+    has: page.locator('.term-ghost-suggest-src', { hasText: 'usage combo' }),
+  })
+  await expect(combo).toHaveCount(1)
+  await expect(combo.locator('.term-ghost-suggest-cmd')).toHaveText('git commit --amend --no-edit')
+
+  // Enter applies the top flag only — minimal completion, not the extra combo.
+  await page.keyboard.press('Enter')
+  const bytes = await sentInput(page)
+  expect(bytes[bytes.length - 1]).toBe('end')
+  await expect(page.locator('.xterm-rows')).toContainText(`${PROMPT}git commit --amend`)
+})
+
+test('a usage combo row below the flag can be picked for the whole line', async ({ page }) => {
+  await openTerminal(page, { commandSnippets: [], commandSets: [] })
+  await page.keyboard.type('git commit --am', { delay: 60 })
+  await page.keyboard.press('Alt+/')
+  const combo = rows(page).filter({
+    has: page.locator('.term-ghost-suggest-src', { hasText: 'usage combo' }),
+  })
+  await combo.click()
+  const bytes = await sentInput(page)
+  expect(bytes[bytes.length - 1]).toBe('end --no-edit')
+  await expect(page.locator('.xterm-rows')).toContainText(`${PROMPT}git commit --amend --no-edit`)
+})
+
+test('a flag seen in history is offered as a parameter candidate', async ({ page }) => {
+  await openTerminal(page, {
+    commandSnippets: [],
+    commandSets: [],
+    commandHistory: [
+      { command: 'customtool --dry-run', tabType: 'terminal', host: 'demo.local', usedAtMs: 10 },
+    ],
+  })
+  await expect
+    .poll(
+      async () => (await invokedCalls(page)).filter((c) => c.cmd === 'list_command_history').length,
+    )
+    .toBeGreaterThan(0)
+  await page.waitForTimeout(100)
+
+  await page.keyboard.type('customtool --d', { delay: 60 })
+  await expect(ghost(page)).toHaveText('ry-run')
+  await page.keyboard.press('Alt+/')
+  const first = rows(page).first()
+  await expect(first.locator('.term-ghost-suggest-cmd')).toHaveText('customtool --dry-run')
+  await expect(first.locator('.term-ghost-suggest-src')).toHaveText('history flag')
+})
+
+test('a mutually exclusive reset mode is not offered after another is used', async ({ page }) => {
+  await openTerminal(page, { commandSnippets: [], commandSets: [] })
+  await page.keyboard.type('git reset --soft --m', { delay: 60 })
+  await expect(ghost(page)).toBeHidden()
 })

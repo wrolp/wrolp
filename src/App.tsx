@@ -29,7 +29,17 @@ import {
   putFloatScrollback,
   takeFloatScrollback,
 } from './lib/floatWindow'
-import { buildGhostPool, type GhostCandidate } from './components/terminal/ghostComplete'
+import {
+  buildGhostPool,
+  type GhostCandidate,
+  type GhostUsageRow,
+} from './components/terminal/ghostComplete'
+import {
+  buildUsageBook,
+  collectUsageTemplates,
+  type UsageBook,
+} from './components/terminal/commandUsage'
+import { BUILTIN_USAGE_PACK } from './components/terminal/usagePack'
 import { BottomPanel } from './components/BottomPanel'
 import { SessionListPanel } from './components/SessionListPanel'
 import { WelcomePage } from './components/WelcomePage'
@@ -2278,6 +2288,12 @@ function errorText(err: unknown): string {
   return typeof err === 'string' ? err : ((err as Error)?.message ?? String(err))
 }
 
+// The built-in usage pack is static, so its whole-line templates are projected
+// once instead of rebuilt per command-pool cache miss.
+const BUILTIN_USAGE_TEMPLATES: readonly GhostUsageRow[] = collectUsageTemplates(
+  BUILTIN_USAGE_PACK,
+).map((command) => ({ command }))
+
 export default function App() {
   const { t, lang, langPref, setLang } = useI18n()
   // The tooltips that quote a combo (the inspector button) have to follow it
@@ -2664,6 +2680,7 @@ export default function App() {
           globalHistory: globalCmdHistory,
           connectionId,
           hostIndex: fingerprint ? (hostIndexByDevice[fingerprint] ?? []) : [],
+          usage: BUILTIN_USAGE_TEMPLATES,
         })
         cache.set(key, pool)
       }
@@ -2673,6 +2690,26 @@ export default function App() {
     // cache is cheap to rebuild and keyed per tab, so dropping it wholesale on any
     // change is simpler than tracking which entries held which device.
   }, [cmdHistoryByTab, cmdLibrary, globalCmdHistory, hostIndexByDevice, hostHistoryByDevice])
+
+  // Flag book for parameter-level completion: the same built-in pack plus flags
+  // observed in this tab's / device's / global history. Keyed like the pool so
+  // each pane reads it without rebuilding on every render.
+  const usageBookFor = useMemo(() => {
+    const cache = new Map<string, UsageBook>()
+    return (tabId: number, fingerprint?: string): UsageBook => {
+      const key = `${tabId}|${fingerprint ?? ''}`
+      let book = cache.get(key)
+      if (!book) {
+        book = buildUsageBook(BUILTIN_USAGE_PACK, [
+          cmdHistoryByTab[tabId] ?? [],
+          fingerprint ? (hostHistoryByDevice[fingerprint] ?? []) : [],
+          globalCmdHistory.map((entry) => entry.command),
+        ])
+        cache.set(key, book)
+      }
+      return book
+    }
+  }, [cmdHistoryByTab, hostHistoryByDevice, globalCmdHistory])
 
   // ---------------------------------------------------------------------------
   // Terminal split layout (Phase 2). The tree is ephemeral (tabIds are
@@ -7484,6 +7521,7 @@ export default function App() {
                   rememberCommand(tab.tabId, command, tab.tabType ?? '', tab.host ?? '')
                 }
                 commandPool={commandPoolFor(tab.tabId, tab.connectionId, tab.device?.fingerprint)}
+                commandUsage={usageBookFor(tab.tabId, tab.device?.fingerprint)}
                 onAskAi={(selectedText) => {
                   handleOpenAiChat(selectedText)
                 }}

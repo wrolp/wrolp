@@ -1,5 +1,6 @@
 import type { K8sExecTarget, TargetRef } from '../../types'
 import type { GhostCandidate } from './ghostComplete'
+import type { UsageBook } from './commandUsage'
 
 /** Props for the terminal component, isolated so other modules can reference
  *  the type without importing the whole terminal component. */
@@ -102,6 +103,9 @@ export interface TerminalComponentProps {
    *  preference order (see `ghostComplete.ts`). Owned by the app because the
    *  snippet/set libraries are app-level state a pane must not re-fetch. */
   commandPool?: GhostCandidate[]
+  /** Command/subcommand flag tables (built-in pack + history observations) for
+   *  parameter-level completion of the current `-`-prefixed token. */
+  commandUsage?: UsageBook
   onAskAi?: (selectedText: string) => void
   /** Save the selected text as a command snippet (floating command list). */
   onAddCommandSnippet?: (text: string) => void

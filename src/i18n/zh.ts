@@ -807,6 +807,9 @@ const zh: Partial<Record<TranslationKey, string>> = {
   ghostSrcSnippet: '命令列表',
   ghostSrcSet: '命令集',
   ghostSrcIndex: '本机命令',
+  ghostSrcUsage: '用法组合',
+  ghostSrcParamBuiltin: '内置参数',
+  ghostSrcParamHistory: '历史参数',
   // 设备命令索引（SSH-COMMAND-INDEX-COMPLETION-PLAN §2.B）
   hostIndexLabel: '设备命令索引',
   hostIndexHelp:

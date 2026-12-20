@@ -45,7 +45,15 @@ export function GhostSuggestPanel({
     snippet: t('ghostSrcSnippet'),
     set: t('ghostSrcSet'),
     index: t('ghostSrcIndex'),
+    usage: t('ghostSrcUsage'),
+    param: t('ghostSrcParamBuiltin'),
   }
+  const labelFor = (item: GhostCandidate) =>
+    item.source === 'param'
+      ? item.origin === 'history'
+        ? t('ghostSrcParamHistory')
+        : t('ghostSrcParamBuiltin')
+      : sourceLabel[item.source]
 
   useLayoutEffect(() => {
     const el = rootRef.current
@@ -95,10 +103,13 @@ export function GhostSuggestPanel({
               </span>
               {item.command.slice(typed.length)}
             </span>
+            {item.detail && (
+              <span className="term-ghost-suggest-detail" title={item.detail}>
+                {item.detail}
+              </span>
+            )}
             <span className="term-ghost-suggest-src" title={item.label || undefined}>
-              {item.label
-                ? `${sourceLabel[item.source]} · ${item.label}`
-                : sourceLabel[item.source]}
+              {item.label ? `${labelFor(item)} · ${item.label}` : labelFor(item)}
             </span>
           </div>
         ))}

@@ -323,3 +323,36 @@ test('a command in both the history and the index keeps its history rank', () =>
     'docker-compose:index',
   ])
 })
+
+test('usage templates join below the library and above raw history', () => {
+  const pool = buildGhostPool({
+    snippets: [snippet('git status -sb', { alias: 'short status' })],
+    sets: [set('daily', ['git switch main'])],
+    usage: [
+      // Already in the snippet/set pools: the curated entry keeps its badge.
+      { command: 'git status -sb' },
+      { command: 'git switch main' },
+      { command: 'git log --oneline --graph --decorate --all' },
+      { command: 'git rebase -i --autosquash HEAD~3' },
+    ],
+    tabHistory: ['git log --oneline --graph --decorate --all', 'ls -la'],
+    globalHistory: [],
+  })
+  expect(pool.map((c) => `${c.command}:${c.source}`)).toEqual([
+    'git status -sb:snippet',
+    'git switch main:set',
+    'git log --oneline --graph --decorate --all:usage',
+    'git rebase -i --autosquash HEAD~3:usage',
+    'ls -la:history',
+  ])
+  // Weight order: curated snippet (3) > usage/set (2) > history (1).
+  expect(matchGhost(pool, 'git ').map((c) => c.source)).toEqual([
+    'snippet',
+    'set',
+    'usage',
+    'usage',
+  ])
+  expect(matchGhost(pool, 'git log ').map((c) => c.command)).toEqual([
+    'git log --oneline --graph --decorate --all',
+  ])
+})

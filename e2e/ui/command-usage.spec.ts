@@ -1,0 +1,167 @@
+import { test, expect } from '@playwright/test'
+import {
+  buildUsageBook,
+  collectUsageTemplates,
+  matchArgCandidates,
+  splitInputLine,
+  type UsageCommandDef,
+} from '../../src/components/terminal/commandUsage'
+import { BUILTIN_USAGE_PACK } from '../../src/components/terminal/usagePack'
+
+// Pure tests for the command-usage half of ghost completion: both shapes (A:
+// whole-line templates; B: flag token) share the pack and the runtime book.
+
+test('the tokenizer keeps quote information, operators and the active token', () => {
+  const line = splitInputLine('git commit --amend')
+  expect(line.tokens.map((t) => t.text)).toEqual(['git', 'commit', '--amend'])
+  expect(line.current?.text).toBe('--amend')
+  expect(line.current?.start).toBe('git commit '.length)
+  expect(line.inQuote).toBe(false)
+
+  // Trailing whitespace means the next token has not started yet.
+  expect(splitInputLine('git commit ').current).toBeNull()
+
+  // Control operators split simple commands but stay inspectable.
+  const compound = splitInputLine('echo "a b" && git log --on')
+  expect(compound.tokens.map((t) => t.text)).toEqual(['echo', 'a b', '&&', 'git', 'log', '--on'])
+  expect(compound.current?.text).toBe('--on')
+  expect(compound.tokens[2].operator).toBe(true)
+
+  const unclosed = splitInputLine('git commit "--a')
+  expect(unclosed.inQuote).toBe(true)
+  expect(unclosed.current?.unclosed).toBe(true)
+
+  const quoted = splitInputLine('git commit "--a"')
+  expect(quoted.inQuote).toBe(false)
+  expect(quoted.current?.quoted).toBe(true)
+})
+
+test('a flag completes the current token and carries its built-in note', () => {
+  const book = buildUsageBook(BUILTIN_USAGE_PACK)
+  const matches = matchArgCandidates('git commit --am', book)
+  expect(matches[0]).toEqual({
+    line: 'git commit --amend',
+    flag: '--amend',
+    detail: 'Amend the previous commit',
+    origin: 'builtin',
+  })
+
+  // Value-taking flags still complete only the token, with a visible value hint.
+  const valueFlag = matchArgCandidates('git commit --mess', book)[0]
+  expect(valueFlag.flag).toBe('--message')
+  expect(valueFlag.detail).toContain('<value>')
+})
+
+test('subcommand context picks the right flag table, including multi-word keys', () => {
+  const book = buildUsageBook(BUILTIN_USAGE_PACK)
+  expect(matchArgCandidates('docker compose up --d', book).map((m) => m.flag)).toEqual(['--detach'])
+  expect(matchArgCandidates('docker compose ps --q', book).map((m) => m.flag)).toEqual(['--quiet'])
+
+  const stashPush = matchArgCandidates('git stash push --m', book)
+  expect(stashPush[0]).toMatchObject({
+    line: 'git stash push --message',
+    flag: '--message',
+    origin: 'builtin',
+  })
+
+  // A plain `git stash` line still resolves the shorter subcommand / command context.
+  expect(matchArgCandidates('git stash --i', book).map((m) => m.flag)).toContain(
+    '--include-untracked',
+  )
+})
+
+test('already-used flags and used exclusive groups are filtered out', () => {
+  const book = buildUsageBook(BUILTIN_USAGE_PACK)
+  // `--all` is already on the line, so it is not offered again.
+  const commit = matchArgCandidates('git commit --all --a', book).map((m) => m.flag)
+  expect(commit).not.toContain('--all')
+  expect(commit).toContain('--amend')
+
+  // `--soft` selected the reset-mode group: every other member is excluded.
+  expect(matchArgCandidates('git reset --m', book).map((m) => m.flag)).toEqual([
+    '--mixed',
+    '--merge',
+  ])
+  expect(matchArgCandidates('git reset --soft --m', book)).toEqual([])
+})
+
+test('repeatable flags stay offerable and repeatable ordering follows the pack', () => {
+  const pack: UsageCommandDef[] = [
+    {
+      command: 'demo',
+      flags: [
+        { token: '-v', repeatable: true },
+        { token: '--verbose', repeatable: true },
+        { token: '-a', exclusiveGroup: 'mode' },
+        { token: '-b', exclusiveGroup: 'mode' },
+      ],
+    },
+  ]
+  const book = buildUsageBook(pack)
+  // `-a` was used and `-b` shares its exclusive group, so only the repeatable
+  // flags survive; `-v` stays offered even after it has already been typed.
+  expect(matchArgCandidates('demo -a -', book).map((m) => m.flag)).toEqual(['-v', '--verbose'])
+  expect(matchArgCandidates('demo -v -', book).map((m) => m.flag)).toEqual([
+    '-v',
+    '--verbose',
+    '-a',
+    '-b',
+  ])
+  expect(matchArgCandidates('demo -b -', book).map((m) => m.flag)).toEqual(['-v', '--verbose'])
+})
+
+test('quoted, non-flag and command-less tokens never trigger parameter completion', () => {
+  const book = buildUsageBook(BUILTIN_USAGE_PACK)
+  expect(matchArgCandidates('git commit "--a', book)).toEqual([])
+  expect(matchArgCandidates('git commit "--a"', book)).toEqual([])
+  expect(matchArgCandidates('git commit message', book)).toEqual([])
+  expect(matchArgCandidates('--a', book)).toEqual([])
+})
+
+test('compound commands complete the last simple command only', () => {
+  const book = buildUsageBook(BUILTIN_USAGE_PACK)
+  expect(matchArgCandidates('echo hi && git commit --am', book).map((m) => m.flag)).toEqual([
+    '--amend',
+  ])
+  // `git` in the previous segment must not leak its flags into `echo`.
+  expect(matchArgCandidates('git commit --am && echo --a', book)).toEqual([])
+})
+
+test('history adds flags for known commands and learns unknown commands', () => {
+  const pack: UsageCommandDef[] = [{ command: 'demo', flags: [{ token: '--alpha' }] }]
+  const book = buildUsageBook(pack, [
+    ['demo --alpha --beta', 'demo --alpha --zeta'],
+    ['demo --beta'],
+    ['mytool --dry-run --verbose', 'mytool --dry-run'],
+  ])
+  const demo = matchArgCandidates('demo --', book)
+  expect(demo.map((m) => [m.flag, m.origin])).toEqual([
+    ['--alpha', 'builtin'],
+    ['--beta', 'history'],
+    ['--zeta', 'history'],
+  ])
+  // Frequency orders extras: --beta (2) precedes --zeta (1).
+  const mytool = matchArgCandidates('mytool --', book)
+  expect(mytool.map((m) => [m.flag, m.origin])).toEqual([
+    ['--dry-run', 'history'],
+    ['--verbose', 'history'],
+  ])
+})
+
+test('templates that combine exclusive flags are dropped before entering the pool', () => {
+  const pack: UsageCommandDef[] = [
+    {
+      command: 'demo',
+      flags: [
+        { token: '-a', exclusiveGroup: 'mode' },
+        { token: '-b', exclusiveGroup: 'mode' },
+      ],
+      templates: ['demo -a -b', 'demo -a', 'demo -a', 'demo --x'],
+    },
+  ]
+  expect(collectUsageTemplates(pack)).toEqual(['demo -a', 'demo --x'])
+  // The built-in pack is curated but this guards it as it grows.
+  const builtin = collectUsageTemplates(BUILTIN_USAGE_PACK)
+  expect(builtin.length).toBeGreaterThan(40)
+  expect(builtin).toContain('git rebase -i --autosquash HEAD~3')
+})

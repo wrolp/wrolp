@@ -23,7 +23,10 @@ import type { CommandHistoryEntry, CommandSetDto, CommandSnippetDto } from '../.
 import { clearLineBytes, type CdShellKind } from './cdSuggest.ts'
 
 /** Where a candidate came from. Decides its rank and the badge on its row. */
-export type GhostSource = 'history' | 'snippet' | 'set' | 'index'
+export type GhostSource = 'history' | 'snippet' | 'set' | 'index' | 'usage' | 'param'
+
+/** Which knowledge pool a parameter/template row came from. */
+export type GhostOrigin = 'builtin' | 'history'
 
 export interface GhostCandidate {
   /** The whole command line a pick leaves on the input line. */
@@ -31,6 +34,17 @@ export interface GhostCandidate {
   source: GhostSource
   /** What the user calls it (snippet alias, set name); empty for history. */
   label: string
+  /** Secondary line shown beside parameter/usage rows (flag note, value hint). */
+  detail?: string
+  /** Parameter rows: built-in pack vs learned from history. */
+  origin?: GhostOrigin
+}
+
+/** One whole-line usage template offered by the built-in pack. */
+export interface GhostUsageRow {
+  command: string
+  /** Higher first; kept for future history-derived templates. */
+  count?: number
 }
 
 /** The highest number of candidates the list renders at once. */
@@ -55,7 +69,17 @@ export const GHOST_LIST_ALL_ROWS = 200
  * but a machine has thousands of those, so it must never win a contest it did not
  * enter.
  */
-const SOURCE_WEIGHT: Record<GhostSource, number> = { snippet: 3, set: 2, history: 1, index: 0 }
+// Parameter rows are merged in front of the pool by Terminal.tsx when the current
+// token is a flag, so their weight is only a safety net; `usage` sits where the
+// usage-library plan puts it (below curated snippets, above raw history).
+const SOURCE_WEIGHT: Record<GhostSource, number> = {
+  snippet: 3,
+  param: 4,
+  usage: 2,
+  set: 2,
+  history: 1,
+  index: 0,
+}
 
 /**
  * A candidate must land on the input line as one line. A snippet may hold several
@@ -89,6 +113,12 @@ export interface GhostPoolInput {
    * place a name means anything; `git stat` will never be offered `gitk`.
    */
   hostIndex?: readonly string[]
+  /**
+   * Whole-line usage templates from the built-in pack (and, later, cached help):
+   * common invocations such as `git rebase -i --autosquash`, ranked above raw
+   * history because they describe how the command is usually written.
+   */
+  usage?: readonly GhostUsageRow[]
 }
 
 /**
@@ -118,6 +148,8 @@ export function buildGhostPool(input: GhostPoolInput): GhostCandidate[] {
     if (!inScope(set.connectionId)) continue
     for (const command of set.commands) push(command, 'set', set.name)
   }
+  // Curated usage templates sit between the user's own library and raw history.
+  for (const row of input.usage ?? []) push(row.command, 'usage', '')
   for (const command of input.tabHistory) push(command, 'history', '')
   // The device's own shell history (read on connect), so a fresh session starts
   // from what this machine is actually used for rather than from nothing.

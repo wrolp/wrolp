@@ -2066,6 +2066,15 @@ body.resizing-v .term-scrollbar-thumb {
     color: $text-secondary;
   }
 
+  .term-ghost-suggest-detail {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: $text-muted;
+  }
+
   .term-ghost-suggest-src {
     margin-left: auto;
     color: $text-muted;

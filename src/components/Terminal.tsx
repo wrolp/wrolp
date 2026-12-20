@@ -199,6 +199,7 @@ import { isDismissKey, matchShortcut } from '../lib/keybindings'
 import { CdSuggestPanel } from './terminal/CdSuggestPanel'
 import type { CdSuggestAnchor } from './terminal/CdSuggestPanel'
 import { GhostSuggestPanel } from './terminal/GhostSuggestPanel'
+import { matchArgCandidates, type UsageBook } from './terminal/commandUsage'
 import type { GhostAcceptMode, GhostCandidate } from './terminal/ghostComplete'
 import {
   ghostMatches,
@@ -287,6 +288,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   onSizeChange,
   onCommandSubmitted,
   commandPool,
+  commandUsage,
   onAskAi,
   onAddCommandSnippet,
   onOpenFile,
@@ -4944,6 +4946,9 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   // read through a ref because `onData` and the key rule are registered once.
   const commandPoolRef = useRef(commandPool)
   commandPoolRef.current = commandPool
+  // Built-in pack + history-observed flags, for parameter-level completion (B).
+  const commandUsageRef = useRef<UsageBook | undefined>(commandUsage)
+  commandUsageRef.current = commandUsage
 
   /** Take the tail and the list down. */
   const closeGhost = () => {
@@ -4965,6 +4970,54 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     st.line ? (ghostRemainder(st.line, st.items[st.active]?.command ?? '') ?? '') : ''
 
   /**
+   * One ranked result list for both completion shapes:
+   *
+   *  - Form A: whole-line candidates from the pool (curated snippets, sets,
+   *    built-in usage templates, histories, device index).
+   *  - Form B: when the current token is `-`-prefixed and the command/subcommand
+   *    context resolves on a POSIX shell, flag candidates projected to complete
+   *    lines. They sit in front of A so the grey tail is the minimal single-flag
+   *    completion while whole-line templates stay in the list below.
+   *
+   * Both are deduplicated by the finished line, so a template and flag that
+   * complete to the same text never appear twice.
+   */
+  const matchGhostCandidates = (
+    line: string,
+    limit: number,
+  ): { items: GhostCandidate[]; hidden: number } => {
+    const pool = commandPoolRef.current ?? []
+    const book = commandUsageRef.current
+    const paramItems: GhostCandidate[] =
+      book && cdShellKind() === 'posix'
+        ? matchArgCandidates(line, book).map((s) => ({
+            command: s.line,
+            source: 'param' as const,
+            label: '',
+            detail: s.detail,
+            origin: s.origin,
+          }))
+        : []
+    if (!paramItems.length) return ghostMatches(pool, line, limit)
+
+    // Pull the full ordinary match set (bounded by the widened cap) so the
+    // merged hidden count stays honest.
+    const normal = ghostMatches(pool, line, GHOST_LIST_ALL_ROWS)
+    const merged: GhostCandidate[] = []
+    const seen = new Set<string>()
+    for (const item of [...paramItems, ...normal.items]) {
+      if (seen.has(item.command)) continue
+      seen.add(item.command)
+      merged.push(item)
+    }
+    const items = merged.slice(0, limit)
+    return {
+      items,
+      hidden: normal.hidden + Math.max(0, merged.length - items.length),
+    }
+  }
+
+  /**
    * Re-match the projected input line. Called on every keystroke, so a stale
    * answer can never outlive one key: the list narrows as the user types and
    * disappears the moment nothing matches.
@@ -4979,7 +5032,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
       return
     }
     const limit = ghostRef.current?.limit ?? GHOST_MAX_ROWS
-    const found = ghostMatches(commandPoolRef.current ?? [], line, limit)
+    const found = matchGhostCandidates(line, limit)
     if (!found.items.length) {
       closeGhost()
       return
@@ -5218,7 +5271,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     if (!st) return false
     if (st.open) {
       if (st.limit >= GHOST_LIST_ALL_ROWS) return false
-      const found = ghostMatches(commandPoolRef.current ?? [], st.line, GHOST_LIST_ALL_ROWS)
+      const found = matchGhostCandidates(st.line, GHOST_LIST_ALL_ROWS)
       if (!found.items.length) return false
       const widened = {
         ...st,
