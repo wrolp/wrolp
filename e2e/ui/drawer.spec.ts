@@ -65,7 +65,7 @@ test('dragging the drawer divider is not smoothed away from the pointer', async 
 
 test('the collapsed drawer is one band tall, on whichever side it is docked', async ({ page }) => {
   await boot(page, JSON.stringify({ bottomPanel: { visible: false, pos: 'bottom', size: 200 } }))
-  const band = await styleOf(page, '.tab-bar', 'height')
+  const band = await styleOf(page, '.bottom-panel-tabs', 'height')
   expect(await styleOf(page, '.bottom-panel', 'height')).toBe(band)
 
   // Re-dock to the right while collapsed: the strip must turn into a narrow
@@ -76,10 +76,12 @@ test('the collapsed drawer is one band tall, on whichever side it is docked', as
   expect(collapsed!.height).toBeGreaterThan(300)
 })
 
-test('the tab strip is a compact band above the panes', async ({ page }) => {
+test('the workspace tabs live in the titlebar, not a separate band', async ({ page }) => {
   await boot(page)
-  const tabBar = (await page.locator('.tab-bar').boundingBox())!
-  expect(tabBar.height).toBeCloseTo(34, 0)
+  await expect(page.locator('.titlebar .tb-tabs')).toBeVisible()
+  await expect(page.locator('.tab-bar')).toHaveCount(0)
+  const titlebar = (await page.locator('.titlebar').boundingBox())!
+  expect(titlebar.height).toBeCloseTo(42, 0)
 })
 
 test('the disclosure control is a button that reports its state', async ({ page }) => {

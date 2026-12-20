@@ -85,7 +85,6 @@ export const WorkspaceSelector: React.FC<Props> = ({
         <span className="workspace-icon">
           <Icon name="folder" size={12} />
         </span>
-        <span className="workspace-label">{t('workspace')}</span>
         <span className="workspace-name" title={activeName}>
           {activeName}
         </span>

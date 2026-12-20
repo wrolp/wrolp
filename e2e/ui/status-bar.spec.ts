@@ -110,12 +110,12 @@ test('the panel shortcut opens a hidden drawer expanded', async ({ page }) => {
 test('density moves every chrome band together', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('wrolp-density', 'comfy'))
   await bootWithSession(page)
-  const [statusbar, tabbar, titlebar] = await page.evaluate(() => {
+  const [statusbar, drawerBand, titlebar] = await page.evaluate(() => {
     const h = (sel: string) => document.querySelector(sel)!.getBoundingClientRect().height
-    return [h('.status-bar'), h('.tab-bar'), h('.titlebar')]
+    return [h('.status-bar'), h('.bottom-panel-tabs'), h('.titlebar')]
   })
-  // Compact is 22 / 28 / 28; comfy is 26 / 32 / 34.
-  expect(statusbar).toBeGreaterThanOrEqual(26)
-  expect(tabbar).toBeGreaterThanOrEqual(32)
-  expect(titlebar).toBeGreaterThanOrEqual(34)
+  // Compact is 26 / 34 / 42; comfy is 32 / 40 / 48.
+  expect(statusbar).toBeGreaterThanOrEqual(32)
+  expect(drawerBand).toBeGreaterThanOrEqual(40)
+  expect(titlebar).toBeGreaterThanOrEqual(48)
 })

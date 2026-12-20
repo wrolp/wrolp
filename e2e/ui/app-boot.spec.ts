@@ -8,9 +8,9 @@ test.beforeEach(async ({ page }) => {
   await installTauriMock(page, {})
 })
 
-test('renders the titlebar with the app name', async ({ page }) => {
+test('renders the titlebar with the workspace selector', async ({ page }) => {
   await page.goto('/')
-  await expect(page.locator('.titlebar-title')).toContainText('Wrolp Terminal')
+  await expect(page.locator('.titlebar .workspace-selector')).toBeVisible()
 })
 
 test('shows the connections empty state when the backend has no connections', async ({ page }) => {

@@ -256,6 +256,7 @@ export function CommandPalette({
             onClick={onClose}
             title={t('close')}
             aria-label={t('close')}
+            data-tooltip-anchor=""
           >
             <Icon name="x" size={16} />
           </button>

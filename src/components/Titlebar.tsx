@@ -22,6 +22,10 @@ interface TitlebarProps {
    * The caller renders the element so this file stays free of app state.
    */
   workspace?: React.ReactNode
+  /** The scrollable tab strip; App renders it so state and handlers stay there. */
+  tabs?: React.ReactNode
+  /** Fixed trailing controls for the tab region (the inspector toggle). */
+  tabsTrailing?: React.ReactNode
 }
 
 export const Titlebar: React.FC<TitlebarProps> = ({
@@ -32,6 +36,8 @@ export const Titlebar: React.FC<TitlebarProps> = ({
   onNetworkScan,
   onMinimalMode,
   workspace,
+  tabs,
+  tabsTrailing,
 }) => {
   const { t } = useI18n()
   // The trigger quotes the palette's combo, so it has to follow a rebind.
@@ -42,6 +48,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
   const [alwaysOnTop, setAlwaysOnTop] = useState(false)
   const titlebarRef = useRef<HTMLDivElement>(null)
   const controlsRef = useRef<HTMLDivElement>(null)
+  const tabsRef = useRef<HTMLDivElement>(null)
   const appWindow = getCurrentWindow()
 
   const toggleAlwaysOnTop = async () => {
@@ -77,6 +84,9 @@ export const Titlebar: React.FC<TitlebarProps> = ({
     const handleMouseDown = (e: MouseEvent) => {
       if (e.button !== 0) return
       if (controlsRef.current?.contains(e.target as Node)) return
+      // A double click on a tab (or its close button) is a tab action, not a
+      // window maximize.
+      if (tabsRef.current?.contains(e.target as Node)) return
 
       const now = Date.now()
       if (now - lastClickTime < DOUBLE_CLICK_MS) {
@@ -96,32 +106,32 @@ export const Titlebar: React.FC<TitlebarProps> = ({
   return (
     <div className="titlebar" ref={titlebarRef} data-tauri-drag-region>
       <div className="tb-left">
-        <span className="titlebar-title">
-          <img src="/icon.png" alt="" className="titlebar-icon" />
-          <span className="brand-name">Wrolp Terminal</span>
-        </span>
-        <span className="vdiv" />
         {workspace}
+        <span className="vdiv" />
       </div>
 
-      <div className="tb-center">
+      {tabs && (
+        <div className="tb-tabs" ref={tabsRef}>
+          {tabs}
+          {tabsTrailing && <div className="tb-tabs-trailing">{tabsTrailing}</div>}
+        </div>
+      )}
+
+      <div className="tb-right" ref={controlsRef}>
         {onCommandPalette && (
           <button
             type="button"
             className="cmd-trigger"
             onClick={onCommandPalette}
             title={`${t('commandPalette')} (${paletteKeys})`}
+            aria-label={t('commandPalette')}
           >
             <Icon name="search" size={14} />
-            <span className="cmd-ph">{t('commandPalettePlaceholder')}</span>
             {/* The chip spaces its chips — `Ctrl K`, not `Ctrl+K` — because it is a
                 picture of the keys, while the tooltip above spells the combo out. */}
             <kbd>{paletteKeys.replace(/\+/g, ' ')}</kbd>
           </button>
         )}
-      </div>
-
-      <div className="tb-right" ref={controlsRef}>
         {onAiChat && (
           <button
             className="titlebar-btn ai-chat-btn"

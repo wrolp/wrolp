@@ -23,29 +23,6 @@
   -webkit-app-region: drag;
   app-region: drag;
 
-  &-title {
-    font-weight: 600;
-    font-size: var(--fs-md);
-    letter-spacing: 0.02em;
-    color: var(--text-primary);
-    margin-right: auto;
-    padding-left: 4px;
-    pointer-events: none;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    // The titlebar gained an occupant, so a narrow window now has something to
-    // collide with. Branding never wraps onto a second line; the workspace name
-    // inside the pill is the thing that gives.
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-
-  &-icon {
-    width: 16px;
-    height: 16px;
-  }
-
   &-actions {
     display: flex;
     align-items: center;
@@ -122,36 +99,67 @@
 }
 
 .tb-left {
-  padding-left: 4px;
-  flex-shrink: 1;
-
-  .titlebar-title {
-    // `margin-right: auto` above was for the old two-column row; here the centre
-    // column owns the free space instead.
-    margin-right: 0;
-    gap: 8px;
-  }
-}
-
-.tb-center {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 0;
+  padding-left: 0;
+  // The workspace pill must not give way to the tab strip: `.tb-tabs` is the
+  // flexible region (`flex: 1 1 auto; min-width: 0`), so extra tabs shrink and
+  // scroll there instead of truncating the workspace name. On very narrow
+  // windows the name caps at 110px (see the media query below).
+  flex-shrink: 0;
 }
 
 .tb-right {
   gap: 6px;
   padding-right: 0;
+  // With no brand and no tabs (a float window's bar), this group still has to
+  // hug the right edge instead of sitting next to the left slot.
+  margin-left: auto;
 }
 
-.brand-name {
-  font-size: var(--fs-md);
-  font-weight: 700;
-  letter-spacing: -0.2px;
-  color: $text-primary;
-  white-space: nowrap;
+// ===== Titlebar tabs =====
+//
+// The workspace tabs live in the titlebar between the workspace pill and the
+// action buttons. The strip keeps the bar's drag region (gaps between tabs still
+// drag the window); each `.tab-item` opts out below so clicks, the context menu
+// and HTML5 reorder drags reach it. The trailing inspector button is a fixed
+// sibling of the scroll area, so it never scrolls out of view.
+.tb-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding-left: 2px;
+}
+
+.tb-tab-scroll {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+.tb-tabs-trailing {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  flex-shrink: 0;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+
+  .icon-btn {
+    flex-shrink: 0;
+  }
 }
 
 // A hairline between groups — v8's `.vdiv`, 1px on a 16px stem.
@@ -171,7 +179,10 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  width: min(420px, 100%);
+  // Just the search glyph and the combo chip — the placeholder used to sit
+  // between them and truncate to "Search conne…". Narrow windows fold it down
+  // to the glyph alone.
+  flex-shrink: 0;
   height: 26px;
   padding: 0 8px;
   border: 1px solid $border;
@@ -189,15 +200,6 @@
     color: $text-secondary;
   }
 
-  .cmd-ph {
-    flex: 1;
-    min-width: 0;
-    text-align: left;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
   kbd {
     flex-shrink: 0;
     height: 18px;
@@ -209,6 +211,138 @@
     font-family: inherit;
     font-size: var(--fs-xs);
     line-height: 16px;
+  }
+}
+
+// ===== Titlebar tab item =====
+// Moved from the old `.tab-bar` row; the resting background is transparent (so
+// the titlebar gradient isn't cut by a second band), the tab sizes to its label
+// (never truncated — the strip scrolls instead), and it opts out of the drag
+// region.
+.tab-item {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 6px 0 11px;
+  background: transparent;
+  // A full 1px border instead of the old `border-right` divider: the tabs are
+  // rounded cards, and the active one is the only one whose border is visible.
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  // The mock rests them at `--fg-mute`; that is 3.2:1 on the titlebar, so the
+  // label stays at `--text-secondary` and only the *active* tab goes to primary.
+  color: $text-secondary;
+  white-space: nowrap;
+  transition:
+    background var(--d-1) var(--e-out),
+    border-color var(--d-1) var(--e-out),
+    color var(--d-1) var(--e-out);
+  gap: 7px;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+
+  // The icon says what *kind* of thing the tab is, so it stays quieter than the
+  // label: reading names is the job, recognising kinds is the glance.
+  .tab-icon {
+    color: $text-muted;
+    flex-shrink: 0;
+  }
+
+  // Unsaved edits in a file tab. A shape rather than the `●` character it
+  // replaces, so it can't stretch the 28px tab bar.
+  .tab-dirty {
+    width: 6px;
+    height: 6px;
+    flex-shrink: 0;
+    border-radius: var(--r-circle);
+    background: $accent;
+  }
+
+  &:hover {
+    background: $bg-hover;
+    color: $text-primary;
+  }
+
+  &.active {
+    background: $bg-active;
+    color: $text-primary;
+    border-color: var(--border-l12);
+
+    .tab-icon {
+      color: inherit;
+    }
+  }
+
+  &.drag-over {
+    background: rgba($accent, 0.15);
+    border-color: $accent;
+  }
+
+  // A button, not the `×` character it replaces: the glyph is 11px but the target
+  // is 18px, which is the part of "统一 18px 命中区" the character could never do.
+  .tab-close {
+    display: grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-1);
+    background: transparent;
+    color: $text-dim;
+    cursor: pointer;
+    transition:
+      background var(--d-1) var(--e-out),
+      color var(--d-1) var(--e-out);
+
+    // Closing is destructive, so the hover says so in the danger colour instead of
+    // the generic `bg-active` lift it used to get. `--danger-soft-40` because the
+    // glyph now sits on its own 20% wash (the plain hue is 3.56:1 there).
+    &:hover {
+      background: rgba($danger, 0.2);
+      color: var(--danger-soft-40);
+    }
+  }
+}
+
+// Responsive steps for the merged bar. Order of sacrifice as the window narrows:
+// the workspace pill shrinks and the gaps tighten, then the palette trigger folds
+// down to its glyph alone. Tabs shrink to their 88px floor before the strip
+// scrolls; action buttons and window controls never shrink.
+@media (max-width: 900px) {
+  .tb-right .cmd-trigger {
+    width: 28px;
+    padding: 0;
+    justify-content: center;
+    border-color: transparent;
+    background: transparent;
+
+    kbd {
+      display: none;
+    }
+
+    &:hover {
+      border-color: transparent;
+      background: $bg-hover;
+    }
+  }
+}
+
+@media (max-width: 960px) {
+  .workspace-name {
+    max-width: 110px;
+  }
+
+  .tb-left {
+    gap: 4px;
+  }
+
+  .tb-right {
+    gap: 2px;
   }
 }
 
@@ -328,18 +462,10 @@ html[data-theme='dark'] .titlebar-btn {
   color: $text-dim;
 }
 
-// The word "Workspace" is the label; the name after it is the value. Only the
-// value gets the accent-adjacent treatment, so the pill stays readable when a
-// workspace is called "prod" or "build-agent-07-eu-west".
-.workspace-label {
-  flex-shrink: 0;
-  color: $text-muted;
-}
-
 .workspace-name {
   // The reverse of the section-header rule: there the title must never lose to
   // its metadata, and here the workspace name is the one thing in the pill that
-  // is allowed to give — the label, the icon and the chevron are `flex-shrink: 0`.
+  // is allowed to give — the icon and the chevron are `flex-shrink: 0`.
   min-width: 0;
   max-width: 160px;
   overflow: hidden;
@@ -361,14 +487,14 @@ html[data-theme='dark'] .titlebar-btn {
   }
 }
 
-// Anchored to the pill's right edge: the pill sits near the right of a wide
-// titlebar, so a left-anchored menu would hang off the window. `left: 0` and
+// Anchored to the pill's left edge: the pill is the leftmost control in the
+// titlebar, so a right-anchored menu would hang off the window. `left: 0` and
 // `right: 0` were sized to the sidebar column that used to hold this control.
 .workspace-dropdown {
   position: absolute;
   top: calc(100% + 4px);
-  left: auto;
-  right: 0;
+  left: 0;
+  right: auto;
   min-width: 240px;
   // A titlebar menu has to clear floating windows, which live above the dock
   // and are dragged underneath this bar on purpose.

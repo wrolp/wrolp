@@ -2367,6 +2367,14 @@ export default function App() {
   const tabContextMenuRef = useRef<HTMLDivElement | null>(null)
   const [tabDragIndex, setTabDragIndex] = useState<number | null>(null)
   const tabDragRef = useRef<number | null>(null)
+  const tabScrollRef = useRef<HTMLDivElement | null>(null)
+  // The tab strip lives in the titlebar, so switching to a tab that sits outside
+  // the visible slice has to scroll it back in. `minimalMode` is in the deps
+  // because toggling it unmounts/remounts the titlebar (and resets scrollLeft).
+  useEffect(() => {
+    const active = tabScrollRef.current?.querySelector('.tab-item.active')
+    active?.scrollIntoView({ inline: 'nearest', block: 'nearest' })
+  }, [activeTabId, minimalMode])
   // Customizable workspace layout (sidebar side/visibility, panel position,
   // section visibility/collapse, sizes). Persisted to layout.json via loadLayout/saveLayout.
   const [layout, setLayout] = useState<WorkspaceLayout>(defaultLayout)
@@ -6628,6 +6636,15 @@ export default function App() {
     })
   }, [])
 
+  // Vertical wheel over the tab strip scrolls it horizontally — the strip is the
+  // only horizontal scroller in the titlebar.
+  const handleTabWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+    const el = e.currentTarget
+    if (el.scrollWidth <= el.clientWidth) return
+    const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY
+    if (delta !== 0) el.scrollLeft += delta
+  }, [])
+
   // Drag a split divider to resize two adjacent panes.
   const handleSplitDividerMouseDown = useCallback(
     (e: React.MouseEvent, branch: SplitBranch, index: number) => {
@@ -10369,6 +10386,100 @@ export default function App() {
     </div>
   ) : null
 
+  // ---- Titlebar tab strip ----
+  // The workspace tabs used to own a `.tab-bar` row above the panes; they now ride
+  // in the titlebar itself. App keeps the state and handlers, Titlebar owns the
+  // slot and layout.
+  const titlebarTabs = (
+    <div className="tb-tab-scroll" ref={tabScrollRef} onWheel={handleTabWheel}>
+      {tabs
+        .filter((tab) => !tab.embedded)
+        .map((tab, idx) => {
+          // A file tab's unsaved marker comes from the buffer it points
+          // at; the TabInfo itself never knows about edits.
+          const file =
+            tab.tabType === 'fileEditor'
+              ? editorTabs.find((e) => e.key === tab.editorKey)
+              : undefined
+          // A file's tooltip says where it came from as well as what it is:
+          // the same path can be open from two different boxes, and the tab
+          // label alone cannot tell them apart.
+          const origin = file ? describeFileOrigin(file.sshTabId, file.targetRef) : null
+          return (
+            <div
+              key={tab.tabId}
+              className={`tab-item ${tab.tabType === 'home' ? 'tab-home' : ''}${tab.tabId === activeTabId ? ' active' : ''}${tabDragIndex === idx ? ' drag-over' : ''}`}
+              draggable={tab.tabType !== 'home'}
+              title={
+                file
+                  ? origin
+                    ? `${file.path}\n${t('openedFrom', { name: origin })}`
+                    : file.path
+                  : undefined
+              }
+              onClick={() => handleTabClick(tab.tabId)}
+              onDragStart={(e) => handleTabDragStart(e, idx)}
+              onDragOver={(e) => handleTabDragOver(e, idx)}
+              onDrop={(e) => handleTabDrop(e, idx)}
+              onDragEnd={handleTabDragEnd}
+              onContextMenu={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                setTabContextMenu({ x: e.clientX, y: e.clientY, tab })
+              }}
+            >
+              <Icon className="tab-icon" name={getTabIcon(tab)} size={13} />
+              <span className="tab-label">{getTabLabel(tab)}</span>
+              {file?.isDirty && <span className="tab-dirty" title={t('unsavedChanges')} />}
+              <button
+                type="button"
+                className="tab-close"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  // An editor tab closes the file (with the unsaved-changes
+                  // prompt), not the session it came from.
+                  if (tab.tabType === 'fileEditor' && tab.editorKey)
+                    requestCloseEditorTab(tab.editorKey)
+                  else closeTab(tab.tabId)
+                }}
+                aria-label={tab.tabType === 'home' ? t('unpinHome') : t('closeTab')}
+                title={tab.tabType === 'home' ? t('unpinHome') : undefined}
+              >
+                <Icon name="x" size={11} />
+              </button>
+            </div>
+          )
+        })}
+    </div>
+  )
+
+  const titlebarTabsTrailing = (
+    <>
+      <span className="vdiv" />
+      <button
+        type="button"
+        className="icon-btn"
+        onClick={() => {
+          // `hideInspector` rather than a bare visibility flip, so the
+          // tab-bar control and the column's own ✕ leave the same state.
+          if (inspectorOpen) {
+            hideInspector()
+            return
+          }
+          updateLayout((l) => ({
+            ...l,
+            inspector: { ...l.inspector, visible: true },
+          }))
+        }}
+        aria-label={inspectorOpen ? t('closeInspector') : t('openInspector')}
+        title={`${inspectorOpen ? t('closeInspector') : t('openInspector')} (${shortcutLabel('toggleInspector')})`}
+        data-on={inspectorOpen ? 'true' : undefined}
+      >
+        <Icon name="inspector" size={14} />
+      </button>
+    </>
+  )
+
   return (
     // Light theme always renders opaque (the matching slider is disabled in Settings).
     <div
@@ -10400,6 +10511,8 @@ export default function App() {
               onRename={handleWorkspaceRename}
             />
           }
+          tabs={titlebarTabs}
+          tabsTrailing={titlebarTabsTrailing}
         />
       )}
 
@@ -10441,94 +10554,6 @@ export default function App() {
             className={`terminal-area ${layout.bottomPanel.pos === 'right' ? 'panel-right' : ''}`}
           >
             <div className="terminal-main">
-              {/* Tab bar — hidden in minimal mode, since the mode exists to give
-                  the terminal the whole window. Ctrl+Shift+Z brings it back. */}
-              {!minimalMode && (
-                <div className="tab-bar">
-                  {tabs
-                    .filter((tab) => !tab.embedded)
-                    .map((tab, idx) => {
-                      // A file tab's unsaved marker comes from the buffer it points
-                      // at; the TabInfo itself never knows about edits.
-                      const file =
-                        tab.tabType === 'fileEditor'
-                          ? editorTabs.find((e) => e.key === tab.editorKey)
-                          : undefined
-                      // A file's tooltip says where it came from as well as what it is:
-                      // the same path can be open from two different boxes, and the tab
-                      // label alone cannot tell them apart.
-                      const origin = file ? describeFileOrigin(file.sshTabId, file.targetRef) : null
-                      return (
-                        <div
-                          key={tab.tabId}
-                          className={`tab-item ${tab.tabType === 'home' ? 'tab-home' : ''}${tab.tabId === activeTabId ? ' active' : ''}${tabDragIndex === idx ? ' drag-over' : ''}`}
-                          draggable={tab.tabType !== 'home'}
-                          title={
-                            file
-                              ? origin
-                                ? `${file.path}\n${t('openedFrom', { name: origin })}`
-                                : file.path
-                              : undefined
-                          }
-                          onClick={() => handleTabClick(tab.tabId)}
-                          onDragStart={(e) => handleTabDragStart(e, idx)}
-                          onDragOver={(e) => handleTabDragOver(e, idx)}
-                          onDrop={(e) => handleTabDrop(e, idx)}
-                          onDragEnd={handleTabDragEnd}
-                          onContextMenu={(e) => {
-                            e.preventDefault()
-                            e.stopPropagation()
-                            setTabContextMenu({ x: e.clientX, y: e.clientY, tab })
-                          }}
-                        >
-                          <Icon className="tab-icon" name={getTabIcon(tab)} size={13} />
-                          <span className="tab-label">{getTabLabel(tab)}</span>
-                          {file?.isDirty && (
-                            <span className="tab-dirty" title={t('unsavedChanges')} />
-                          )}
-                          <button
-                            type="button"
-                            className="tab-close"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              // An editor tab closes the file (with the unsaved-changes
-                              // prompt), not the session it came from.
-                              if (tab.tabType === 'fileEditor' && tab.editorKey)
-                                requestCloseEditorTab(tab.editorKey)
-                              else closeTab(tab.tabId)
-                            }}
-                            aria-label={tab.tabType === 'home' ? t('unpinHome') : t('closeTab')}
-                            title={tab.tabType === 'home' ? t('unpinHome') : undefined}
-                          >
-                            <Icon name="x" size={11} />
-                          </button>
-                        </div>
-                      )
-                    })}
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    onClick={() => {
-                      // `hideInspector` rather than a bare visibility flip, so the
-                      // tab-bar control and the column's own ✕ leave the same state.
-                      if (inspectorOpen) {
-                        hideInspector()
-                        return
-                      }
-                      updateLayout((l) => ({
-                        ...l,
-                        inspector: { ...l.inspector, visible: true },
-                      }))
-                    }}
-                    aria-label={inspectorOpen ? t('closeInspector') : t('openInspector')}
-                    title={`${inspectorOpen ? t('closeInspector') : t('openInspector')} (${shortcutLabel('toggleInspector')})`}
-                    data-on={inspectorOpen ? 'true' : undefined}
-                  >
-                    <Icon name="inspector" size={14} />
-                  </button>
-                </div>
-              )}
-
               {/* Tab right-click context menu (SSH terminals + local shell tabs) */}
               {tabContextMenu &&
                 ((tabContextMenu.tab.tabType === 'terminal' && tabContextMenu.tab.connectionId) ||

@@ -7,6 +7,8 @@ const SHOW_DELAY = 300
 const OFFSET = 12
 /** Minimum clearance from the viewport edges after clamping. */
 const EDGE_PAD = 4
+/** Gap between an anchored tooltip and the element that owns it. */
+const ANCHOR_GAP = 6
 
 /**
  * Right-click menus own the screen while they are open.
@@ -61,6 +63,8 @@ export function TooltipProvider() {
   const cursorRef = useRef({ x: 0, y: 0 })
   const sizeRef = useRef({ w: 0, h: 0 })
   const timerRef = useRef<number | null>(null)
+  /** Element whose tooltip is pinned to it (`data-tooltip-anchor`) instead of the cursor. */
+  const anchorRef = useRef<Element | null>(null)
 
   const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {
@@ -77,8 +81,23 @@ export function TooltipProvider() {
   const place = useCallback(() => {
     const el = tooltipRef.current
     if (!el) return
-    const { x, y } = cursorRef.current
     const { w, h } = sizeRef.current
+    const anchor = anchorRef.current
+    if (anchor && anchor.isConnected) {
+      // Anchored tooltips belong to their control instead of chasing the pointer:
+      // centred under it, flipping above when the viewport's bottom edge is close.
+      const r = anchor.getBoundingClientRect()
+      let left = r.left + r.width / 2 - w / 2
+      let top = r.bottom + ANCHOR_GAP
+      if (top + h > window.innerHeight - EDGE_PAD) top = r.top - ANCHOR_GAP - h
+      if (left + w > window.innerWidth - EDGE_PAD) left = window.innerWidth - EDGE_PAD - w
+      if (left < EDGE_PAD) left = EDGE_PAD
+      if (top < EDGE_PAD) top = EDGE_PAD
+      el.style.left = `${left}px`
+      el.style.top = `${top}px`
+      return
+    }
+    const { x, y } = cursorRef.current
     let left = x + OFFSET
     let top = y + OFFSET
     if (left + w > window.innerWidth - EDGE_PAD) left = x - OFFSET - w
@@ -93,6 +112,7 @@ export function TooltipProvider() {
     clearTimer()
     for (const item of chainRef.current) restore(item)
     chainRef.current = []
+    anchorRef.current = null
     visibleRef.current = false
     setVisible(false)
   }, [clearTimer, restore])
@@ -119,6 +139,7 @@ export function TooltipProvider() {
     setVisible(false)
     heldRef.current.push(...chainRef.current)
     chainRef.current = []
+    anchorRef.current = null
   }, [clearTimer])
 
   /**
@@ -200,6 +221,7 @@ export function TooltipProvider() {
         chainRef.current = keep
       }
 
+      anchorRef.current = el.hasAttribute('data-tooltip-anchor') ? el : null
       cursorRef.current = { x: e.clientX, y: e.clientY }
       if (visibleRef.current) {
         // Already showing: swap the text in place instead of blinking out for
@@ -265,6 +287,19 @@ export function TooltipProvider() {
       clearTimer()
     }
   }, [onMouseOver, onMouseOut, onMouseMove, hide, yieldToMenu, clearTimer])
+
+  // A hovered element can vanish under the pointer (the palette closes, a row is
+  // deleted). The browser fires no mouseout for a detached element, so the bubble
+  // used to linger until the next pointer move. Watch only while a tooltip is on
+  // screen, and drop it as soon as anything in the hover chain leaves the DOM.
+  useEffect(() => {
+    if (!visible) return
+    const observer = new MutationObserver(() => {
+      if (chainRef.current.some((item) => !item.el.isConnected)) hide()
+    })
+    observer.observe(document.body, { childList: true, subtree: true })
+    return () => observer.disconnect()
+  }, [visible, hide])
 
   // Measure once it has text, then place it — before paint, so it never flashes at (0,0).
   useLayoutEffect(() => {
