@@ -308,6 +308,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   // The grey-tail hint quotes the combo from the shortcut table, so a rebind
   // (Settings → Shortcuts) moves the hint with it.
   const ghostListKeys = useShortcutLabel('openCompletionList')
+  const clearInputKeys = useShortcutLabel('clearInput')
   const containerRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
@@ -4399,6 +4400,9 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   const cdKeyRef = useRef<(ev: KeyboardEvent) => boolean>(() => false)
   const cdEvalRef = useRef<(data: string) => void>(() => {})
   const cdCloseRef = useRef<() => void>(() => {})
+  // Filled in after the ghost closures exist; the key rule below is registered
+  // once and asks this ref per keypress.
+  const clearInputShortcutRef = useRef<() => boolean>(() => false)
 
   /** Take the panel down and stop every pending request. */
   const closeCdSuggest = () => {
@@ -4803,6 +4807,9 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
         // room snaps straight back to the bottom and the rebind looks broken.
         const mark = () => {
           tailRoomUserScrollAtRef.current = performance.now()
+        }
+        if (matchShortcut(ev, 'clearInput') && clearInputShortcutRef.current()) {
+          return true
         }
         if (matchShortcut(ev, 'scrollPageUp')) {
           mark()
@@ -5369,6 +5376,16 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     ghostWriteRef.current = refreshGhost
     ghostKeyRef.current = interceptGhostKey
     ghostCloseRef.current = closeGhost
+    // A shortcut may only take the key when there is real typed input on the
+    // shell line: an empty prompt or a full-screen app keeps its own Ctrl+U.
+    clearInputShortcutRef.current = () => {
+      const term = termRef.current
+      if (!term || !getPendingInputText(term)) return false
+      closeCdSuggest()
+      closeGhost()
+      handleClearInput()
+      return true
+    }
   })
 
   // The tail element is always mounted (hidden when there is nothing to show) so
@@ -5627,7 +5644,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
           <div
             className={'context-menu-item' + (ctxMenu.pending ? '' : ' disabled')}
             onClick={ctxMenu.pending ? handleClearInput : undefined}
-            title={t('clearInputLine')}
+            title={`${t('clearInputLine')} (${clearInputKeys})`}
           >
             <Icon name="backspace" /> {t('clearInputLine')}
           </div>

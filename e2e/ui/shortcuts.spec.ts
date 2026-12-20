@@ -37,6 +37,7 @@ test('the pane lists every bound action with its built-in combo', async ({ page 
   // exact modifier matching is what lets both coexist.
   await expect(chip(page, 'Move the sidebar to the other side')).toHaveText('Ctrl+Alt+B')
   await expect(chip(page, 'Command completion list')).toHaveText('Alt+/')
+  await expect(chip(page, 'Clear input line')).toHaveText('Ctrl+U')
   await expect(chip(page, 'Close a pop-up')).toHaveText('Esc')
   await expect(page.locator('.shortcut-group-header h4')).toHaveText([
     'Interface panels',

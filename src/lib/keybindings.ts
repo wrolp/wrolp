@@ -43,6 +43,7 @@ export type ShortcutActionId =
   | 'openDualFilePanel'
   // Inside the terminal.
   | 'openCompletionList'
+  | 'clearInput'
   | 'scrollPageUp'
   | 'scrollPageDown'
   | 'scrollToTop'
@@ -181,6 +182,15 @@ export const SHORTCUT_DEFS: readonly ShortcutDef[] = [
     default: 'alt+/',
     titleKey: 'shortcutOpenCompletionList',
     descKey: 'shortcutOpenCompletionListDesc',
+  },
+  {
+    // Only consumed while there is typed input to erase; with a bare prompt or a
+    // full-screen app the key still reaches the shell/program untouched.
+    id: 'clearInput',
+    group: 'terminal',
+    default: 'ctrl+u',
+    titleKey: 'shortcutClearInput',
+    descKey: 'shortcutClearInputDesc',
   },
   {
     id: 'scrollPageUp',

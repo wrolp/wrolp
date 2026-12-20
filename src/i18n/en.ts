@@ -673,6 +673,9 @@ const en = {
   shortcutOpenDualFilePanelDesc: 'Two file trees side by side, for copying between hosts.',
   shortcutOpenCompletionList: 'Command completion list',
   shortcutOpenCompletionListDesc: 'Tab is left to the shell on purpose — it completes better.',
+  shortcutClearInput: 'Clear input line',
+  shortcutClearInputDesc:
+    'Erases typed but unsubmitted input while a terminal has focus; a bare prompt or full-screen app keeps the key.',
   shortcutScrollPageUp: 'Scroll back one page',
   shortcutScrollPageUpDesc: 'Only while a terminal has focus.',
   shortcutScrollPageDown: 'Scroll forward one page',

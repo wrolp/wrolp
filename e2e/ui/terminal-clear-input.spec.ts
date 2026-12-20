@@ -36,8 +36,40 @@ test('clear input erases a typed command line', async ({ page }) => {
   const item = clearItem(page)
   await expect(item).toBeVisible()
   await expect(item).not.toHaveClass(/disabled/)
+  await expect(item).toHaveAttribute('title', 'Clear input (Ctrl+U)')
 
   await item.click()
+  await expect.poll(() => sentInput(page)).toContain(CLEAR_SEQ)
+})
+
+test('Ctrl+U clears the typed input line', async ({ page }) => {
+  await connect(page, 'root@demo:~$ apt-get install foo')
+  await page.locator('.xterm-screen').click()
+  await page.keyboard.press('Control+u')
+  await expect.poll(() => sentInput(page)).toContain(CLEAR_SEQ)
+})
+
+test('Ctrl+U stays with the shell when the prompt has no typed input', async ({ page }) => {
+  await connect(page, 'root@demo:~$ ')
+  await page.locator('.xterm-screen').click()
+  await page.keyboard.press('Control+u')
+  // The bare prompt is not ours to clear: the shell receives the native Ctrl+U.
+  await expect.poll(() => sentInput(page)).toContain('\u0015')
+  expect(await sentInput(page)).not.toContain(CLEAR_SEQ)
+})
+
+test('a rebound clear-input combo is what the terminal obeys', async ({ page }) => {
+  await page.addInitScript(() =>
+    localStorage.setItem('wrolp-shortcuts', JSON.stringify({ clearInput: 'ctrl+alt+u' })),
+  )
+  await connect(page, 'root@demo:~$ apt-get install foo')
+  await page.locator('.xterm-screen').click()
+
+  await page.keyboard.press('Control+u')
+  await expect.poll(() => sentInput(page)).toContain('\u0015')
+  expect(await sentInput(page)).not.toContain(CLEAR_SEQ)
+
+  await page.keyboard.press('Control+Alt+u')
   await expect.poll(() => sentInput(page)).toContain(CLEAR_SEQ)
 })
 

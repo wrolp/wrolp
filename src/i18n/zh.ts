@@ -648,6 +648,9 @@ const zh: Partial<Record<TranslationKey, string>> = {
   shortcutOpenDualFilePanelDesc: '两棵文件树并排，便于在不同主机之间复制。',
   shortcutOpenCompletionList: '命令补全列表',
   shortcutOpenCompletionListDesc: 'Tab 刻意留给 shell —— 它补得更好。',
+  shortcutClearInput: '清空输入行',
+  shortcutClearInputDesc:
+    '终端聚焦且有已输入未提交内容时清空该行；空白提示符或全屏程序仍保留该按键。',
   shortcutScrollPageUp: '向上翻一页',
   shortcutScrollPageUpDesc: '仅在终端聚焦时生效。',
   shortcutScrollPageDown: '向下翻一页',
