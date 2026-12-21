@@ -17,6 +17,8 @@ export interface CdSuggestPanelProps {
   /** Matches dropped by the 200-item cap. */
   omitted: number
   loading: boolean
+  /** The listing was abandoned because the network was too slow. */
+  canceled: boolean
   anchor: CdSuggestAnchor
   maxHeight: number
   onPick: (index: number) => void
@@ -37,6 +39,7 @@ export function CdSuggestPanel({
   activeIndex,
   omitted,
   loading,
+  canceled,
   anchor,
   maxHeight,
   onPick,
@@ -72,7 +75,7 @@ export function CdSuggestPanel({
     el.style.top = `${flip ? Math.max(8, anchor.y - height) : belowTop}px`
     const left = Math.min(Math.max(8, anchor.x), Math.max(8, vw - el.offsetWidth - 8))
     el.style.left = `${left}px`
-  }, [anchor, maxHeight, items.length, loading, omitted])
+  }, [anchor, maxHeight, items.length, loading, canceled, omitted])
 
   // Keep the highlighted row visible when ↑/↓ walks off the scroll box. `block:
   // 'nearest'` scrolls the minimum amount and does nothing when it already fits.
@@ -87,11 +90,13 @@ export function CdSuggestPanel({
   const hint =
     omitted > 0
       ? t('cdSuggestMore', { n: String(omitted) })
-      : items.length === 0 && loading
-        ? t('cdSuggestLoading')
-        : activeIndex < 0
-          ? t('cdSuggestHintIdle')
-          : t('cdSuggestHint')
+      : canceled
+        ? t('cdSuggestCanceled')
+        : items.length === 0 && loading
+          ? t('cdSuggestLoading')
+          : activeIndex < 0
+            ? t('cdSuggestHintIdle')
+            : t('cdSuggestHint')
 
   return (
     <div

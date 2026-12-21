@@ -52,6 +52,80 @@ export const CD_MAX_CANDIDATES = 200
  */
 export const CD_DEBOUNCE_MS = 120
 
+/**
+ * How long any completion-side remote value fetch (SFTP directory listing,
+ * device usage probe) may stay pending before the UI gives up on it. On a slow
+ * link the round trip can outlast the user's attention: canceling keeps the
+ * panel from spinning forever and lets a late answer be ignored instead of
+ * painted over newer input.
+ */
+export const COMPLETION_FETCH_TIMEOUT_MS = 3000
+
+/** Rejection reason from `withFetchTimeout`: the request was canceled as too slow. */
+export class FetchTimeoutError extends Error {
+  constructor() {
+    super('completion fetch timed out')
+    this.name = 'FetchTimeoutError'
+  }
+}
+
+/** True when `err` came from `withFetchTimeout` giving up on a slow request. */
+export function isFetchTimeout(err: unknown): boolean {
+  return err instanceof FetchTimeoutError
+}
+
+/**
+ * Race a remote fetch against a timeout. Tauri `invoke` has no cancellation
+ * token, so this stops the UI waiting for the answer rather than aborting the
+ * backend call — callers still guard late answers with their own request token
+ * (and the usage probe has its own backend timeout).
+ */
+export function withFetchTimeout<T>(
+  promise: Promise<T>,
+  ms: number = COMPLETION_FETCH_TIMEOUT_MS,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new FetchTimeoutError()), ms)
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (err) => {
+        clearTimeout(timer)
+        reject(err)
+      },
+    )
+  })
+}
+
+/**
+ * Once a completion fetch has timed out the link is known to be slow: skip new
+ * remote completion lookups for this long so typing does not pile up hanging
+ * SFTP connections and usage probes.
+ */
+export const COMPLETION_FETCH_COOLDOWN_MS = 30_000
+
+/** The shared "slow link" window that gates every completion-side remote fetch. */
+export class CompletionFetchCooldown {
+  private until = 0
+  private readonly cooldownMs: number
+
+  // NOTE: no parameter properties — Node's type-stripping loader rejects them.
+  constructor(cooldownMs = COMPLETION_FETCH_COOLDOWN_MS) {
+    this.cooldownMs = cooldownMs
+  }
+
+  isActive(now = Date.now()): boolean {
+    return now < this.until
+  }
+
+  /** Start (or restart) the cooldown window after a fetch timed out. */
+  arm(now = Date.now()): void {
+    this.until = now + this.cooldownMs
+  }
+}
+
 const CD_COMMANDS = new Set(['cd', 'chdir', 'set-location', 'sl'])
 const SEP = /[\\/]/
 

@@ -183,17 +183,20 @@ import type { CdCandidate, CdShellKind } from './terminal/cdSuggest'
 import {
   CD_DEBOUNCE_MS,
   CdListCache,
+  CompletionFetchCooldown,
   applyKeystroke,
   buildCdCandidates,
   cdCacheKey,
   cdCommandFor,
   clearLineBytes,
+  isFetchTimeout,
   isHistoryRecall,
   parseCdInput,
   planCdAccept,
   projectInputLine,
   splitCdArg,
   unechoedTail,
+  withFetchTimeout,
 } from './terminal/cdSuggest'
 import { KeyInterceptRouter } from './terminal/keyIntercept'
 import { isDismissKey, matchShortcut } from '../lib/keybindings'
@@ -247,6 +250,8 @@ interface CdSuggestState {
   active: number
   omitted: number
   loading: boolean
+  /** The listing was abandoned because the network was too slow. */
+  canceled: boolean
   anchor: CdSuggestAnchor
 }
 
@@ -751,6 +756,9 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   // output carries no type info), so on click we list the base dir once and
   // memoize the result to avoid re-listing on every click of the same listing.
   const lsDirCacheRef = useRef<Map<string, Map<string, boolean>>>(new Map())
+  // After any completion-side fetch times out, skip further remote completion
+  // lookups for 30s instead of piling up slow SFTP/exec requests.
+  const completionCooldownRef = useRef(new CompletionFetchCooldown())
   // Base directory of the listing currently being captured (set by
   // startLsCaptureIfMatch, consumed by finalizeLsCapture → setLsEntries to bind
   // onto each entry). Not read at click time — clicks use entry.baseDirPromise.
@@ -926,13 +934,15 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     // command sets `dockerContainerRef` mid-handler, so ask the refs themselves.
     if (!(dockerContainerRef.current || kubectlExecRef.current)) return
     if (!dir || lsDirCacheRef.current.has(dir)) return
-    void fsListFiles(lsFsTarget(), dir)
+    if (completionCooldownRef.current.isActive()) return
+    void withFetchTimeout(fsListFiles(lsFsTarget(), dir))
       .then((got) => {
         if (!lsDirCacheRef.current.has(dir)) {
           lsDirCacheRef.current.set(dir, new Map(got.map((e) => [e.name, e.isDir])))
         }
       })
-      .catch(() => {
+      .catch((err) => {
+        if (isFetchTimeout(err)) markCompletionSlow()
         /* no map: names stay plain, links still work */
       })
   }
@@ -957,12 +967,14 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     const cache = lsDirCacheRef.current
     let dirMap = cache.get(base)
     if (dirMap?.has(name)) return dirMap.get(name) ?? null
+    if (completionCooldownRef.current.isActive()) return null
     try {
-      const entries = await fsListFiles(lsFsTarget(), base)
+      const entries = await withFetchTimeout(fsListFiles(lsFsTarget(), base))
       dirMap = new Map(entries.map((e) => [e.name, e.isDir]))
       cache.set(base, dirMap)
       return dirMap.get(name) ?? null
-    } catch {
+    } catch (err) {
+      if (isFetchTimeout(err)) markCompletionSlow()
       return null
     }
   }
@@ -1191,11 +1203,13 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     const cache = lsDirCacheRef.current
     let dirMap = cache.get(base)
     if (!dirMap) {
+      if (completionCooldownRef.current.isActive()) return entries
       try {
-        const got = await fsListFiles(lsFsTarget(), base)
+        const got = await withFetchTimeout(fsListFiles(lsFsTarget(), base))
         dirMap = new Map(got.map((e) => [e.name, e.isDir]))
         cache.set(base, dirMap)
-      } catch {
+      } catch (err) {
+        if (isFetchTimeout(err)) markCompletionSlow()
         return entries
       }
     }
@@ -1435,12 +1449,14 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
             ls.dirFlags = cached
             return
           }
+          if (completionCooldownRef.current.isActive()) return
           try {
-            const got = await fsListFiles(lsFsTarget(), base)
+            const got = await withFetchTimeout(fsListFiles(lsFsTarget(), base))
             const map = new Map(got.map((e) => [e.name, e.isDir]))
             lsDirCacheRef.current.set(base, map)
             if (lsCaptureRef.current === ls) ls.dirFlags = map
-          } catch {
+          } catch (err) {
+            if (isFetchTimeout(err)) markCompletionSlow()
             // No map: directories simply stay uncoloured, links still work.
           }
         })()
@@ -4496,11 +4512,13 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     items: CdCandidate[],
     omitted: number,
     loading: boolean,
+    canceled = false,
   ) => {
     const prev = cdRef.current
     // Plan §2: never show an empty panel — with nothing to offer there is nothing
-    // the user can act on. The loading state is the exception: it explains itself.
-    if (items.length === 0 && !loading) {
+    // the user can act on. Loading and the slow-network cancel notice are the
+    // exceptions: they explain why the list is empty.
+    if (items.length === 0 && !loading && !canceled) {
       closeCdSuggest()
       return
     }
@@ -4518,6 +4536,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
       items,
       omitted,
       loading,
+      canceled,
       anchor,
       // -1, not 0: the panel is an offer, not a decision. A fresh panel (and one
       // whose items no longer line up with the old highlight) starts unselected —
@@ -4569,6 +4588,12 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
    * request itself is debounced.
    */
   const requestCdListing = (line: string, base: string, prefix: string, force: boolean) => {
+    // The link was slow a moment ago: hide the dropdown for the cooldown window
+    // instead of showing a pick list that would only echo slowly.
+    if (completionCooldownRef.current.isActive()) {
+      closeCdSuggest()
+      return
+    }
     const targetKey = cdTargetKey()
     const key = cdCacheKey(targetKey, base)
     const cached = force ? null : cdCacheRef.current.get(key)
@@ -4583,7 +4608,11 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     const token = ++cdTokenRef.current
     cdDebounceRef.current = setTimeout(() => {
       cdDebounceRef.current = null
-      fsListFiles(lsFsTarget(), base)
+      if (completionCooldownRef.current.isActive()) {
+        closeCdSuggest()
+        return
+      }
+      withFetchTimeout(fsListFiles(lsFsTarget(), base))
         .then((entries) => {
           if (token !== cdTokenRef.current) return
           cdCacheRef.current.set(key, entries)
@@ -4592,13 +4621,17 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
           const built = buildCdCandidates(base, entries, st.prefix)
           renderCdSuggest(st.line, base, st.prefix, built.items, built.omitted, false)
         })
-        .catch(() => {
+        .catch((err) => {
           // §P3: a failed listing is silent — the panel simply stays empty rather
           // than nagging about a directory the user may have mistyped anyway.
+          // A slow link is the exception: say the fetch was canceled instead of
+          // leaving the panel stuck on its loading row, and stop trying for 30s.
           if (token !== cdTokenRef.current) return
+          const timedOut = isFetchTimeout(err)
+          if (timedOut) markCompletionSlow()
           const st = cdRef.current
           if (!st || st.base !== base) return
-          renderCdSuggest(st.line, base, st.prefix, [], 0, false)
+          renderCdSuggest(st.line, base, st.prefix, [], 0, false, timedOut)
         })
     }, CD_DEBOUNCE_MS)
   }
@@ -5009,6 +5042,17 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     }
   }
 
+  /**
+   * A completion fetch just timed out: the link is slow, so hide the ghost
+   * overlay immediately and keep every completion overlay off for 30s. On a
+   * slow link the grey tail runs ahead of the remote echo and reads as laggy
+   * text; leaving it hidden is cleaner than repainting it over a late echo.
+   */
+  const markCompletionSlow = () => {
+    completionCooldownRef.current.arm()
+    closeGhost()
+  }
+
   /** Take the usage card down and invalidate any in-flight probe/fetch. */
   const closeUsage = () => {
     usageTokenRef.current += 1
@@ -5049,16 +5093,30 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     setUsageView(next)
     if (!canFetch) return true
 
+    // The link timed out recently: don't start another remote probe for 30s.
+    if (completionCooldownRef.current.isActive()) {
+      const slow: UsageCardState = {
+        ...next,
+        loading: false,
+        error: t('usageCardFetchCanceled'),
+      }
+      usageRef.current = slow
+      setUsageView(slow)
+      return true
+    }
+
     const kind = isLocal ? (isWslShell(localShellType) ? 'wsl' : 'local') : 'ssh'
-    fetchCommandUsage({
-      tabId,
-      command: target.command,
-      subcommand: target.subcommand,
-      kind,
-      distro: localDistro ?? undefined,
-      shell: isLocal ? localShellType : undefined,
-      fingerprint: deviceFingerprint,
-    })
+    withFetchTimeout(
+      fetchCommandUsage({
+        tabId,
+        command: target.command,
+        subcommand: target.subcommand,
+        kind,
+        distro: localDistro ?? undefined,
+        shell: isLocal ? localShellType : undefined,
+        fingerprint: deviceFingerprint,
+      }),
+    )
       .then((result) => {
         if (usageTokenRef.current !== token || !usageRef.current) return
         const updated: UsageCardState = { ...usageRef.current, loading: false, result, error: null }
@@ -5067,7 +5125,13 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
       })
       .catch((err) => {
         if (usageTokenRef.current !== token || !usageRef.current) return
-        const message = typeof err === 'string' ? err : String((err as Error)?.message ?? err)
+        const timedOut = isFetchTimeout(err)
+        if (timedOut) markCompletionSlow()
+        const message = timedOut
+          ? t('usageCardFetchCanceled')
+          : typeof err === 'string'
+            ? err
+            : String((err as Error)?.message ?? err)
         const updated: UsageCardState = {
           ...usageRef.current,
           loading: false,
@@ -5157,7 +5221,15 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     // panels hanging off the same caret would both claim ↓/↑.
     // `line === ''` is kept alive on purpose (a fresh prompt is exactly where
     // `Alt`+`/` should list what is available); `null` means "not an input line".
-    if (!ghostSuggestEnabled || line === null || cdRef.current) {
+    // Slow-link cooldown: hide the ghost overlay too. The grey tail is painted
+    // ahead of the caret and only becomes real when the remote echo lands, so on
+    // a stalled link it reads as laggy echo rather than help.
+    if (
+      !ghostSuggestEnabled ||
+      line === null ||
+      cdRef.current ||
+      completionCooldownRef.current.isActive()
+    ) {
       closeGhost()
       return
     }
@@ -5718,6 +5790,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
           activeIndex={cdView.active}
           omitted={cdView.omitted}
           loading={cdView.loading}
+          canceled={cdView.canceled}
           anchor={cdView.anchor}
           // ~11 rows: enough for real use, small enough to never swallow the pane.
           maxHeight={260}

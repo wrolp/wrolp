@@ -1,5 +1,5 @@
 import { test, expect, type Page } from './helpers/fixtures'
-import { installTauriMock, invokedCalls } from './helpers/tauriMock'
+import { installTauriMock, invokedCalls, type TauriMockOptions } from './helpers/tauriMock'
 
 // The Warp-style `cd` directory dropdown (plan: task/plans/cd-directory-dropdown-plan.md).
 //
@@ -53,11 +53,12 @@ const listed = async (page: Page, dir: string) =>
   ).length
 
 /** Open a local POSIX terminal sitting at a bare prompt in /var/www. */
-async function connect(page: Page) {
+async function connect(page: Page, extra: Partial<TauriMockOptions> = {}) {
   await installTauriMock(page, {
     localTerminals: [BASH_ENTRY],
     pollOutputChunks: [['user@host:~$ ']],
     filesByDir: FILES,
+    ...extra,
   })
   await page.goto('/')
   await page.locator('.conn-item.local-term-item').filter({ hasText: BASH_ENTRY.name }).click()
@@ -242,4 +243,66 @@ test('the right-click switch turns it off', async ({ page }) => {
 
   await expect(panel(page)).toHaveCount(0)
   expect(await listed(page, '/var/www')).toBe(baseline)
+})
+
+test('a slow listing is canceled, says so and skips refetching for 30 seconds', async ({
+  page,
+}) => {
+  // The network is too slow: the listing misses the completion timeout.
+  await connect(page, { delayCommands: { target_list_files: 5000 } })
+
+  await type(page, 'cd ')
+  await expect(panel(page)).toBeVisible()
+  await expect(panel(page).locator('.term-cd-suggest-hint')).toContainText(/listing|正在列目录/i)
+
+  // The timeout abandons the request and the panel explains why, with no rows.
+  await expect(panel(page).locator('.term-cd-suggest-hint')).toContainText(/cancel|已取消/i, {
+    timeout: 5000,
+  })
+  expect(await rowNames(page)).toEqual([])
+
+  // Within the 30s slow-link cooldown, the dropdown stays hidden and no new
+  // listing is opened.
+  const before = await listed(page, '/var/www')
+  await page.keyboard.press('Backspace')
+  await type(page, ' ')
+  await expect(panel(page)).toHaveCount(0)
+  await page.waitForTimeout(500)
+  expect(await listed(page, '/var/www')).toBe(before)
+})
+
+test('the slow-link cooldown hides the ghost suggestion tail and list', async ({ page }) => {
+  await connect(page, {
+    delayCommands: { target_list_files: 5000 },
+    commandSnippets: [
+      {
+        id: 's1',
+        command: 'git status -sb',
+        alias: 'short status',
+        hidden: false,
+        connectionId: null,
+        description: null,
+      },
+    ],
+  })
+
+  // Normally the prefix paints a grey tail.
+  await type(page, 'git s')
+  await expect(page.locator('.term-ghost')).toHaveText('tatus -sb')
+  for (let i = 0; i < 5; i++) await page.keyboard.press('Backspace')
+  await expect(page.locator('.term-ghost')).toHaveText('')
+
+  // Trigger the slow-link cooldown via a timed-out cd listing.
+  await type(page, 'cd ')
+  await expect(panel(page).locator('.term-cd-suggest-hint')).toContainText(/cancel|已取消/i, {
+    timeout: 5000,
+  })
+  await page.keyboard.press('Escape')
+  for (let i = 0; i < 3; i++) await page.keyboard.press('Backspace')
+
+  // During the cooldown the tail and its list stay hidden.
+  await type(page, 'git s')
+  await expect(page.locator('.term-ghost')).toHaveText('')
+  await page.keyboard.press('Alt+/')
+  await expect(page.locator('.term-ghost-suggest')).toHaveCount(0)
 })

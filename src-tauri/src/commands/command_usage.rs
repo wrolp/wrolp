@@ -355,27 +355,45 @@ fn select_fetch_route(
   }
 }
 
+/// How long one on-demand usage probe may run before a slow link is abandoned.
+/// Keeps the completion-side fetch from pinning a channel forever when the
+/// network stalls (the frontend also times out and shows the cancel notice).
+const USAGE_FETCH_TIMEOUT_SECS: u64 = 5;
+
 async fn run_fetch_route(
   route: &FetchRoute,
   posix_command: &str,
   windows_command: &str,
 ) -> Result<String, String> {
-  match route {
-    FetchRoute::Ssh(handle) => crate::host_analysis::exec_on_handle(handle, posix_command).await,
-    FetchRoute::Local(EnumRoute::Wsl(distro)) => {
-      let route = EnumRoute::Wsl(distro.clone());
-      crate::host_commands::run_route_command(&route, posix_command).await
+  let work = async {
+    match route {
+      FetchRoute::Ssh(handle) => crate::host_analysis::exec_on_handle(handle, posix_command).await,
+      FetchRoute::Local(EnumRoute::Wsl(distro)) => {
+        let route = EnumRoute::Wsl(distro.clone());
+        crate::host_commands::run_route_command(&route, posix_command).await
+      }
+      #[cfg(windows)]
+      FetchRoute::Local(EnumRoute::LocalWindows) => {
+        let route = EnumRoute::LocalWindows;
+        crate::host_commands::run_route_command(&route, windows_command).await
+      }
+      #[cfg(not(windows))]
+      FetchRoute::Local(EnumRoute::LocalPosix) => {
+        let route = EnumRoute::LocalPosix;
+        crate::host_commands::run_route_command(&route, posix_command).await
+      }
     }
-    #[cfg(windows)]
-    FetchRoute::Local(EnumRoute::LocalWindows) => {
-      let route = EnumRoute::LocalWindows;
-      crate::host_commands::run_route_command(&route, windows_command).await
-    }
-    #[cfg(not(windows))]
-    FetchRoute::Local(EnumRoute::LocalPosix) => {
-      let route = EnumRoute::LocalPosix;
-      crate::host_commands::run_route_command(&route, posix_command).await
-    }
+  };
+  match tokio::time::timeout(
+    std::time::Duration::from_secs(USAGE_FETCH_TIMEOUT_SECS),
+    work,
+  )
+  .await
+  {
+    Ok(result) => result,
+    Err(_) => Err(format!(
+      "usage lookup timed out after {USAGE_FETCH_TIMEOUT_SECS}s"
+    )),
   }
 }
 

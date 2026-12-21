@@ -11,13 +11,16 @@
 import assert from 'node:assert/strict'
 import {
   CD_MAX_CANDIDATES,
+  COMPLETION_FETCH_COOLDOWN_MS,
   CdListCache,
+  CompletionFetchCooldown,
   applyKeystroke,
   buildCdCandidates,
   cdCacheKey,
   cdCommandFor,
   clearLineBytes,
   isCdSupported,
+  isFetchTimeout,
   isHistoryRecall,
   joinCdPath,
   parentDirOf,
@@ -26,6 +29,7 @@ import {
   projectInputLine,
   splitCdArg,
   unechoedTail,
+  withFetchTimeout,
 } from '../src/components/terminal/cdSuggest.ts'
 
 let failures = 0
@@ -34,6 +38,17 @@ let checks = 0
 function check(name, fn) {
   try {
     fn()
+    checks += 1
+    console.log(`  ok  ${name}`)
+  } catch (err) {
+    failures += 1
+    console.error(`  NOT OK  ${name}\n    ${err.message}`)
+  }
+}
+
+async function checkAsync(name, fn) {
+  try {
+    await fn()
     checks += 1
     console.log(`  ok  ${name}`)
   } catch (err) {
@@ -323,6 +338,38 @@ check('CdListCache evicts the least-recently-used entry first', () => {
   assert.equal(cache.get('b', 30), null)
   assert.equal(cache.get('a', 30), 1)
   assert.equal(cache.get('c', 30), 3)
+})
+
+// ---- 7. Slow-link fetch timeout ---------------------------------------------
+
+await checkAsync('withFetchTimeout passes a fast answer through', async () => {
+  assert.equal(await withFetchTimeout(Promise.resolve('ok'), 50), 'ok')
+})
+
+await checkAsync('withFetchTimeout cancels an answer that misses the deadline', async () => {
+  const pending = new Promise(() => {})
+  await assert.rejects(withFetchTimeout(pending, 20), (err) => isFetchTimeout(err))
+})
+
+await checkAsync('withFetchTimeout keeps ordinary failures distinct from a timeout', async () => {
+  await assert.rejects(
+    withFetchTimeout(Promise.reject(new Error('boom')), 50),
+    (err) => err.message === 'boom' && !isFetchTimeout(err),
+  )
+})
+
+check('CompletionFetchCooldown blocks fetches for 30s after a timeout', () => {
+  const cooldown = new CompletionFetchCooldown()
+  assert.equal(COMPLETION_FETCH_COOLDOWN_MS, 30_000)
+  assert.equal(cooldown.isActive(1000), false)
+  cooldown.arm(1000)
+  assert.equal(cooldown.isActive(1000), true)
+  assert.equal(cooldown.isActive(1000 + COMPLETION_FETCH_COOLDOWN_MS - 1), true)
+  assert.equal(cooldown.isActive(1000 + COMPLETION_FETCH_COOLDOWN_MS), false)
+  // A second timeout restarts the window from that moment.
+  cooldown.arm(5000)
+  assert.equal(cooldown.isActive(30_000), true)
+  assert.equal(cooldown.isActive(35_000), false)
 })
 
 console.log(`\n${checks} checks, ${failures} failed`)
