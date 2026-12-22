@@ -258,15 +258,31 @@ export function TooltipProvider() {
     [hide, holdChain],
   )
 
+  /** The hovered element disappeared or was hidden (e.g. a clicked button
+   * collapsed its own header): no mouseout fires, so drop the tooltip here. */
+  const anchorGone = useCallback(
+    () =>
+      chainRef.current.some(
+        (item) => !item.el.isConnected || item.el.getClientRects().length === 0,
+      ),
+    [],
+  )
+
   const onMouseMove = useCallback(
     (e: MouseEvent) => {
       cursorRef.current = { x: e.clientX, y: e.clientY }
-      if (chainRef.current.length) place()
+      if (chainRef.current.length) {
+        if (anchorGone()) {
+          hide()
+        } else {
+          place()
+        }
+      }
       // The menu that was holding titles back is gone (a click outside it, a pick):
       // put them back so the rows keep their labels.
       releaseHeld()
     },
-    [place, releaseHeld],
+    [anchorGone, place, releaseHeld, hide],
   )
 
   useEffect(() => {
@@ -289,17 +305,23 @@ export function TooltipProvider() {
   }, [onMouseOver, onMouseOut, onMouseMove, hide, yieldToMenu, clearTimer])
 
   // A hovered element can vanish under the pointer (the palette closes, a row is
-  // deleted). The browser fires no mouseout for a detached element, so the bubble
-  // used to linger until the next pointer move. Watch only while a tooltip is on
-  // screen, and drop it as soon as anything in the hover chain leaves the DOM.
+  // deleted, a clicked button hides its header). The browser fires no mouseout
+  // for a detached or display:none element, so the bubble used to linger until
+  // the next pointer move. Watch only while a tooltip is on screen, and drop it
+  // as soon as anything in the hover chain leaves the DOM or stops rendering.
   useEffect(() => {
     if (!visible) return
     const observer = new MutationObserver(() => {
-      if (chainRef.current.some((item) => !item.el.isConnected)) hide()
+      if (anchorGone()) hide()
     })
-    observer.observe(document.body, { childList: true, subtree: true })
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'style', 'hidden'],
+    })
     return () => observer.disconnect()
-  }, [visible, hide])
+  }, [visible, anchorGone, hide])
 
   // Measure once it has text, then place it — before paint, so it never flashes at (0,0).
   useLayoutEffect(() => {

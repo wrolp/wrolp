@@ -30,7 +30,15 @@ test('hiding a pane header frees its row and hovering the top edge peeks it back
   const before = (await body.boundingBox())!
   expect(before).not.toBeNull()
 
+  // Hover long enough to show its tooltip, then hide the header: the button
+  // becomes display:none, so the tooltip must drop immediately rather than
+  // linger/follow the pointer with no mouseout.
+  await toggle.hover()
+  const tip = page.locator('.wl-tooltip')
+  await expect(tip).toHaveAttribute('data-visible', 'true')
+  await expect(tip).toHaveText('Hide pane header')
   await toggle.click()
+  await expect(tip).toHaveAttribute('data-visible', 'false')
   await expect(header).toHaveClass(/is-hidden/)
   await expect(header).toBeHidden()
   await expect(page.locator('.term-pane-header-hotzone')).toBeVisible()
