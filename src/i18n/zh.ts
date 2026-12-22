@@ -799,7 +799,7 @@ const zh: Partial<Record<TranslationKey, string>> = {
   cdSuggestHintIdle: '↑↓ 选择 · Enter 直接执行输入 · Esc 关闭',
   cdSuggestMore: '还有 {n} 项，继续输入以缩小范围',
   cdSuggestLoading: '正在列目录…',
-  cdSuggestCanceled: '网络较慢，已取消列目录',
+  cdSuggestCanceled: '响应超时，已取消列目录',
   // 幽灵命令补全（→ 写入灰色尾巴最近的一段，End 写其余，Alt+/ 打开候选列表；Tab 始终归 shell）
   termGhostSuggest: '命令补全',
   termGhostSuggestTitle:
@@ -815,7 +815,7 @@ const zh: Partial<Record<TranslationKey, string>> = {
   usageCardTitle: '命令用法',
   usageCardLoading: '正在读取 {command} 的用法…',
   usageCardError: '读取用法失败：{err}',
-  usageCardFetchCanceled: '网络较慢，已取消读取',
+  usageCardFetchCanceled: '响应超时，已取消读取',
   usageCardLocalOnly: '已关闭设备读取 —— 仅显示缓存与本地信息。',
   usageCardNoHelp: '暂未缓存 {command} 的用法正文。',
   usageCardSynopsis: '用法',

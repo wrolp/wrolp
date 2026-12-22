@@ -17,7 +17,7 @@ export interface CdSuggestPanelProps {
   /** Matches dropped by the 200-item cap. */
   omitted: number
   loading: boolean
-  /** The listing was abandoned because the network was too slow. */
+  /** The listing was abandoned because the response timed out. */
   canceled: boolean
   anchor: CdSuggestAnchor
   maxHeight: number

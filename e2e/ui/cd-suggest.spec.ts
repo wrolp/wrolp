@@ -245,10 +245,10 @@ test('the right-click switch turns it off', async ({ page }) => {
   expect(await listed(page, '/var/www')).toBe(baseline)
 })
 
-test('a slow listing is canceled, says so and skips refetching for 30 seconds', async ({
+test('a listing that times out is canceled, says so and skips refetching for 30 seconds', async ({
   page,
 }) => {
-  // The network is too slow: the listing misses the completion timeout.
+  // The target answers too slowly: the listing misses the completion timeout.
   await connect(page, { delayCommands: { target_list_files: 5000 } })
 
   await type(page, 'cd ')
@@ -261,7 +261,7 @@ test('a slow listing is canceled, says so and skips refetching for 30 seconds', 
   })
   expect(await rowNames(page)).toEqual([])
 
-  // Within the 30s slow-link cooldown, the dropdown stays hidden and no new
+  // Within the 30s timeout cooldown, the dropdown stays hidden and no new
   // listing is opened.
   const before = await listed(page, '/var/www')
   await page.keyboard.press('Backspace')
@@ -271,7 +271,7 @@ test('a slow listing is canceled, says so and skips refetching for 30 seconds', 
   expect(await listed(page, '/var/www')).toBe(before)
 })
 
-test('the slow-link cooldown hides the ghost suggestion tail and list', async ({ page }) => {
+test('the timeout cooldown hides the ghost suggestion tail and list', async ({ page }) => {
   await connect(page, {
     delayCommands: { target_list_files: 5000 },
     commandSnippets: [
@@ -292,7 +292,7 @@ test('the slow-link cooldown hides the ghost suggestion tail and list', async ({
   for (let i = 0; i < 5; i++) await page.keyboard.press('Backspace')
   await expect(page.locator('.term-ghost')).toHaveText('')
 
-  // Trigger the slow-link cooldown via a timed-out cd listing.
+  // Trigger the timeout cooldown via a timed-out cd listing.
   await type(page, 'cd ')
   await expect(panel(page).locator('.term-cd-suggest-hint')).toContainText(/cancel|已取消/i, {
     timeout: 5000,

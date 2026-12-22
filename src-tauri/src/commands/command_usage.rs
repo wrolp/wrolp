@@ -355,9 +355,10 @@ fn select_fetch_route(
   }
 }
 
-/// How long one on-demand usage probe may run before a slow link is abandoned.
-/// Keeps the completion-side fetch from pinning a channel forever when the
-/// network stalls (the frontend also times out and shows the cancel notice).
+/// How long one on-demand usage probe may run before a slow or unresponsive
+/// target is abandoned. Keeps the completion-side fetch from pinning a channel
+/// forever when the link or the system stalls (the frontend also times out and
+/// shows the cancel notice).
 const USAGE_FETCH_TIMEOUT_SECS: u64 = 5;
 
 async fn run_fetch_route(

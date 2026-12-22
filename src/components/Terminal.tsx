@@ -250,7 +250,7 @@ interface CdSuggestState {
   active: number
   omitted: number
   loading: boolean
-  /** The listing was abandoned because the network was too slow. */
+  /** The listing was abandoned because the response timed out. */
   canceled: boolean
   anchor: CdSuggestAnchor
 }
@@ -756,8 +756,9 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   // output carries no type info), so on click we list the base dir once and
   // memoize the result to avoid re-listing on every click of the same listing.
   const lsDirCacheRef = useRef<Map<string, Map<string, boolean>>>(new Map())
-  // After any completion-side fetch times out, skip further remote completion
-  // lookups for 30s instead of piling up slow SFTP/exec requests.
+  // After any completion-side fetch times out, skip further completion lookups
+  // for 30s instead of piling up requests to a host that answers slowly
+  // (whether due to the network or system load).
   const completionCooldownRef = useRef(new CompletionFetchCooldown())
   // Base directory of the listing currently being captured (set by
   // startLsCaptureIfMatch, consumed by finalizeLsCapture → setLsEntries to bind
@@ -4516,7 +4517,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   ) => {
     const prev = cdRef.current
     // Plan §2: never show an empty panel — with nothing to offer there is nothing
-    // the user can act on. Loading and the slow-network cancel notice are the
+    // the user can act on. Loading and the timeout cancel notice are the
     // exceptions: they explain why the list is empty.
     if (items.length === 0 && !loading && !canceled) {
       closeCdSuggest()
@@ -4588,8 +4589,8 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
    * request itself is debounced.
    */
   const requestCdListing = (line: string, base: string, prefix: string, force: boolean) => {
-    // The link was slow a moment ago: hide the dropdown for the cooldown window
-    // instead of showing a pick list that would only echo slowly.
+    // A fetch timed out a moment ago: hide the dropdown for the cooldown window
+    // instead of showing a pick list that would only answer slowly.
     if (completionCooldownRef.current.isActive()) {
       closeCdSuggest()
       return
@@ -4624,7 +4625,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
         .catch((err) => {
           // §P3: a failed listing is silent — the panel simply stays empty rather
           // than nagging about a directory the user may have mistyped anyway.
-          // A slow link is the exception: say the fetch was canceled instead of
+          // A timeout is the exception: say the fetch was canceled instead of
           // leaving the panel stuck on its loading row, and stop trying for 30s.
           if (token !== cdTokenRef.current) return
           const timedOut = isFetchTimeout(err)
@@ -5043,10 +5044,11 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   }
 
   /**
-   * A completion fetch just timed out: the link is slow, so hide the ghost
-   * overlay immediately and keep every completion overlay off for 30s. On a
-   * slow link the grey tail runs ahead of the remote echo and reads as laggy
-   * text; leaving it hidden is cleaner than repainting it over a late echo.
+   * A completion fetch just timed out: the host (network or system load) is
+   * answering slowly, so hide the ghost overlay immediately and keep every
+   * completion overlay off for 30s. When echoes stall the grey tail runs ahead
+   * of them and reads as laggy text; leaving it hidden is cleaner than
+   * repainting it over a late echo.
    */
   const markCompletionSlow = () => {
     completionCooldownRef.current.arm()
@@ -5221,9 +5223,9 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     // panels hanging off the same caret would both claim ↓/↑.
     // `line === ''` is kept alive on purpose (a fresh prompt is exactly where
     // `Alt`+`/` should list what is available); `null` means "not an input line".
-    // Slow-link cooldown: hide the ghost overlay too. The grey tail is painted
-    // ahead of the caret and only becomes real when the remote echo lands, so on
-    // a stalled link it reads as laggy echo rather than help.
+    // Timeout cooldown: hide the ghost overlay too. The grey tail is painted
+    // ahead of the caret and only becomes real when the echo lands, so when the
+    // host is slow to answer it reads as laggy echo rather than help.
     if (
       !ghostSuggestEnabled ||
       line === null ||

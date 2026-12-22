@@ -840,7 +840,7 @@ const en = {
   cdSuggestHintIdle: '↑↓ pick · Enter runs what you typed · Esc close',
   cdSuggestMore: '{n} more — keep typing to narrow',
   cdSuggestLoading: 'Listing…',
-  cdSuggestCanceled: 'Network too slow — listing canceled',
+  cdSuggestCanceled: 'Response timed out — listing canceled',
   // Ghost command completion (→ applies the nearest part of the grey tail, End the
   // rest, Alt+/ opens the list; Tab always belongs to the shell).
   termGhostSuggest: 'Command completion',
@@ -857,7 +857,7 @@ const en = {
   usageCardTitle: 'Command usage',
   usageCardLoading: 'Reading usage for {command}…',
   usageCardError: 'Could not read usage: {err}',
-  usageCardFetchCanceled: 'Network too slow — lookup canceled',
+  usageCardFetchCanceled: 'Response timed out — lookup canceled',
   usageCardLocalOnly: 'Device lookup is off — showing cached and local knowledge only.',
   usageCardNoHelp: 'No usage body cached yet for {command}.',
   usageCardSynopsis: 'Synopsis',

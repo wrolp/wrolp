@@ -53,15 +53,16 @@ export const CD_MAX_CANDIDATES = 200
 export const CD_DEBOUNCE_MS = 120
 
 /**
- * How long any completion-side remote value fetch (SFTP directory listing,
- * device usage probe) may stay pending before the UI gives up on it. On a slow
- * link the round trip can outlast the user's attention: canceling keeps the
- * panel from spinning forever and lets a late answer be ignored instead of
- * painted over newer input.
+ * How long any completion-side value fetch (SFTP directory listing, device
+ * usage probe) may stay pending before the UI gives up on it. When the host
+ * answers slowly — slow link or busy system, remote or local — the round trip
+ * can outlast the user's attention: canceling keeps the panel from spinning
+ * forever and lets a late answer be ignored instead of painted over newer
+ * input.
  */
 export const COMPLETION_FETCH_TIMEOUT_MS = 3000
 
-/** Rejection reason from `withFetchTimeout`: the request was canceled as too slow. */
+/** Rejection reason from `withFetchTimeout`: the request was canceled after the timeout. */
 export class FetchTimeoutError extends Error {
   constructor() {
     super('completion fetch timed out')
@@ -69,7 +70,7 @@ export class FetchTimeoutError extends Error {
   }
 }
 
-/** True when `err` came from `withFetchTimeout` giving up on a slow request. */
+/** True when `err` came from `withFetchTimeout` giving up on a request that missed its deadline. */
 export function isFetchTimeout(err: unknown): boolean {
   return err instanceof FetchTimeoutError
 }
@@ -100,13 +101,13 @@ export function withFetchTimeout<T>(
 }
 
 /**
- * Once a completion fetch has timed out the link is known to be slow: skip new
- * remote completion lookups for this long so typing does not pile up hanging
- * SFTP connections and usage probes.
+ * Once a completion fetch has timed out the target is known to answer slowly
+ * (network or system load): skip new completion lookups for this long so
+ * typing does not pile up hanging SFTP connections and usage probes.
  */
 export const COMPLETION_FETCH_COOLDOWN_MS = 30_000
 
-/** The shared "slow link" window that gates every completion-side remote fetch. */
+/** The shared timeout-cooldown window that gates every completion-side fetch. */
 export class CompletionFetchCooldown {
   private until = 0
   private readonly cooldownMs: number
