@@ -138,6 +138,64 @@ test('the same → still accepts the tail when no composition is open', async ({
   await expect(page.locator('.xterm-rows')).toContainText(`${PROMPT}git status`)
 })
 
+test('repeated Enter on a bare prompt is coalesced while the shell answers slowly', async ({
+  page,
+}) => {
+  await installTauriMock(page, {
+    connections: [DEMO_CONN],
+    pollOutputChunks: [[PROMPT]],
+    commandSnippets: SNIPPETS,
+  })
+  await page.goto('/')
+  await page.locator('.connection-item').first().click()
+  await expect(page.locator('.xterm-rows')).toContainText(PROMPT)
+  // Model a slow shell: each bare `\r` is answered 600ms later with its newline
+  // and the next prompt (a busy host / laggy link).
+  await page.evaluate((prompt) => {
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>
+        }
+      }
+    ).__TAURI_INTERNALS__
+    const orig = internals.invoke.bind(internals)
+    const pending: string[] = []
+    internals.invoke = async (cmd: string, args: Record<string, unknown> = {}) => {
+      const res = await orig(cmd, args)
+      if (cmd === 'send_input' && /^[\r\n]+$/.test(String(args.data ?? ''))) {
+        setTimeout(() => pending.push('\r\n' + prompt), 600)
+        return res
+      }
+      if (cmd === 'poll_output') return [...(res as string[]), ...pending.splice(0)]
+      return res
+    }
+  }, PROMPT)
+  await page.locator('.xterm-screen').click()
+
+  // Mashing Enter while the previous one is unanswered sends a single newline.
+  await page.keyboard.press('Enter')
+  await page.waitForTimeout(40)
+  await page.keyboard.press('Enter')
+  await page.waitForTimeout(40)
+  await page.keyboard.press('Enter')
+  await page.waitForTimeout(150)
+  expect(await sentInput(page)).toEqual(['\r'])
+
+  // The answer lands as one new prompt row — no blank row before it.
+  const rows = async () =>
+    (await page.locator('.xterm-rows > div').allTextContents()).map((t) =>
+      t.replace(/\u00a0/g, ' ').trimEnd(),
+    )
+  await expect
+    .poll(async () => (await rows()).slice(0, 3))
+    .toEqual([PROMPT.trimEnd(), PROMPT.trimEnd(), ''])
+
+  // Once the prompt is back on screen, the next Enter reaches the shell again.
+  await page.keyboard.press('Enter')
+  await expect.poll(() => sentInput(page)).toEqual(['\r', '\r'])
+})
+
 test('a keystroke flush never opens a second concurrent poll', async ({ page }) => {
   await bootLocalShell(page)
 
