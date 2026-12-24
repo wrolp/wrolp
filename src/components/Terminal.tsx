@@ -141,6 +141,10 @@ const APP_FRAME_HOLD_MS = 600
 // it (powerlevel10k's transient prompt). Long enough for the redraw to arrive on a
 // slow link, short enough that a stale row is never addressed after a scroll.
 const SUBMIT_REPAINT_HOLD_MS = 1500
+// An empty Enter waiting for its next prompt is coalesced only while the shell is
+// plausibly still answering; past this the guard lets a fresh Enter through even
+// if the response prompt was never recognised (unusual PS1, echo disabled).
+const EMPTY_SUBMIT_EXPIRE_MS = 10_000
 import {
   LS_CAPTURE_TIMEOUT_MS,
   LS_MAX_BYTES,
@@ -1492,6 +1496,13 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   // `staleSubmit` in the input handler is what keeps that window from writing the old
   // command into the history a second time.
   const lastSubmitRowRef = useRef(-1)
+  // A bare-prompt Enter is in flight, waiting for the shell to print its next
+  // prompt. Extra Enters pressed in that window are dropped (see onData): each
+  // queued `\r` reaches the tty before the slow shell reads it, and the echoed
+  // newline lands on screen as a blank row before the prompt arrives.
+  const emptySubmitPendingRef = useRef(false)
+  const emptySubmitAtRef = useRef(0)
+  const emptySubmitRowRef = useRef(-1)
   // The text is needed as well as the row: a late repaint can put that same submitted
   // command on a DIFFERENT row, where the pending tail of the next command would
   // otherwise be appended to it.
@@ -1667,6 +1678,24 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     }
   }
 
+  /**
+   * Release the bare-Enter guard once the shell's answer prompt is on screen: the
+   * cursor has moved off the submitted row and that row now holds a prompt with
+   * nothing typed after it. A newline echoed before a slow prompt is not enough —
+   * the row is blank until the prompt actually lands.
+   */
+  const settleEmptySubmit = () => {
+    if (!emptySubmitPendingRef.current) return
+    const term = termRef.current
+    if (!term) return
+    const buf = term.buffer.active
+    if (buf.baseY + buf.cursorY <= emptySubmitRowRef.current) return
+    const parsed = readSubmittedLine(term)
+    if (parsed && parsed.prompt.trim() && !parsed.command.trim()) {
+      emptySubmitPendingRef.current = false
+    }
+  }
+
   // Single funnel for all output chunks: AI-command coloring first, then the
   // ls clickable capture, then the cat/head/tail capture machine, then the
   // generic-table capture machine, otherwise passthrough.
@@ -1721,6 +1750,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     // ` && …` echo never showed up (a keystroke echo survived only because a
     // post-input write is parsed synchronously).
     const afterWrite = () => {
+      settleEmptySubmit()
       if (shellReadyRef.current) recolorLiveLine()
       // powerlevel10k repaints the accepted line as its *transient* prompt — `❯ cmd`
       // with no SGR — as the first thing it writes after Enter, wiping the colours
@@ -2848,6 +2878,30 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
         // nothing: from here this submit's content genuinely cannot be known.
         const submitEchoed = submitParsed?.command.trim() ?? ''
         const submitTyped = typedLineRef.current.trim()
+        // Bare-prompt repeated Enter: while the shell is slow to answer the last
+        // empty Enter, every extra `\r` reaches the tty before its next prompt and
+        // its echoed newline shows up as a blank row. Coalesce them into the one
+        // in-flight submit until the answer prompt is on screen (settleEmptySubmit)
+        // or the guard expires.
+        const barePromptEnter =
+          isLoneEnter &&
+          submitParsed !== null &&
+          submitParsed.prompt.trim().length > 0 &&
+          submitEchoed === '' &&
+          submitTyped === ''
+        if (barePromptEnter) {
+          if (
+            emptySubmitPendingRef.current &&
+            performance.now() - emptySubmitAtRef.current < EMPTY_SUBMIT_EXPIRE_MS
+          ) {
+            return
+          }
+          emptySubmitPendingRef.current = true
+          emptySubmitAtRef.current = performance.now()
+          emptySubmitRowRef.current = submitRow
+        } else {
+          emptySubmitPendingRef.current = false
+        }
         const staleExtension =
           submitEchoed.length > 0 &&
           submitEchoed === lastSubmitCommandRef.current &&
