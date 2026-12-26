@@ -1,9 +1,9 @@
 import { test, expect } from './helpers/fixtures'
-import { installTauriMock } from './helpers/tauriMock'
+import { installTauriMock, invokedCalls } from './helpers/tauriMock'
 
-// Picking "+ New Group…" in the connection editor must start with an EMPTY box.
-// It used to keep the currently selected group name, so "new group" silently
-// saved back into the group the user was trying to leave.
+// The group field is a path input now: `/` nests levels ("Prod/East"), the
+// header "+" seeds it with the whole path, and a malformed path is refused
+// before anything is sent to the backend.
 
 const CONN_A = {
   id: 'c1',
@@ -22,24 +22,38 @@ const CONN_B = {
   group: 'Network',
 }
 
-test('choosing "+ New Group…" starts with an empty name box', async ({ page }) => {
+test('the group add button seeds the full path and a nested path saves', async ({ page }) => {
   await installTauriMock(page, { connections: [CONN_A, CONN_B] })
   await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
   await page.goto('/')
 
   // The group header's "+" only materialises on hover; it seeds the editor with
-  // that group. It starts from an empty editor (the Home CTA would open one).
+  // that group's full path.
   await page.locator('.conn-group-header', { hasText: 'Network' }).hover()
   await page.locator('.conn-group-add[title="Add connection to Network"]').click()
 
   const modal = page.locator('.modal')
   await expect(modal).toBeVisible()
 
-  const groupSelect = modal
-    .locator('select')
-    .filter({ has: page.locator('option[value="__new__"]') })
-  await expect(groupSelect).toHaveValue('Network')
+  const groupInput = modal.locator('.group-path-combo input')
+  await expect(groupInput).toHaveValue('Network')
+  await expect(groupInput).toHaveAttribute('placeholder', 'Group path, use / for sub-groups')
 
-  await groupSelect.selectOption('__new__')
-  await expect(modal.getByPlaceholder('New group name')).toHaveValue('')
+  // Focusing the field offers existing paths; the seeded group is listed.
+  await groupInput.click()
+  await expect(modal.locator('.group-path-suggestions')).toBeVisible()
+  await expect(modal.locator('.group-path-option')).toHaveText(['Network'])
+
+  // Typing a path with a level separator is kept and saved as-is.
+  await groupInput.fill('Lab/Dev')
+  await expect(groupInput).toHaveValue('Lab/Dev')
+
+  await modal.locator('input[placeholder="My Server"]').fill('Nested')
+  await modal.locator('input[placeholder="192.168.1.100"]').fill('10.0.0.9')
+  await modal.locator('.btn-primary').click()
+
+  await expect(modal).toBeHidden()
+  const saved = (await invokedCalls(page)).filter((c) => c.cmd === 'save_connection').at(-1)?.args
+    .config as Record<string, unknown>
+  expect(saved.group).toBe('Lab/Dev')
 })

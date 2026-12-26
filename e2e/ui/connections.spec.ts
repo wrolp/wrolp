@@ -32,9 +32,9 @@ test('renders connections grouped by group name', async ({ page }) => {
   })
   await page.goto('/')
 
-  // Group headers render in sidebar order: Local Terminals, then Ungrouped
-  // (c1, c2), then Production (c3).
-  await expect(page.locator('.conn-group-name')).toHaveText(['Local', 'Ungrouped', 'Production'])
+  // Group headers render in sidebar order: Local Terminals, then named groups
+  // (Production), with Ungrouped pinned after the named tree.
+  await expect(page.locator('.conn-group-name')).toHaveText(['Local', 'Production', 'Ungrouped'])
   const production = page.locator('.conn-group').filter({ hasText: 'Production' })
   await expect(production.locator('.connection-item')).toContainText('Backup')
   await expect(production.locator('.connection-item').locator('.conn-host')).toHaveText(

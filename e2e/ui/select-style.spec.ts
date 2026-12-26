@@ -34,6 +34,45 @@ async function openConnectionEditor(page: Page, connections: unknown[] = [DEMO_C
   await expect(page.locator('.modal')).toBeVisible()
 }
 
+/** The group field is a path input now; switch the editor to VNC so its
+ *  Authentication <select> is present for the SelectOverlay assertions. */
+async function openVncEditor(page: Page) {
+  await openConnectionEditor(page)
+  await page.locator('.auth-type-toggle label', { hasText: 'VNC' }).click()
+  await expect(page.locator('.modal .form-group select').first()).toBeVisible()
+}
+
+/** Open a file in the editor and return its language <select>: the one select
+ *  in the app with enough options to overflow a menu. */
+async function openFileEditor(page: Page) {
+  const name = 'app.ini'
+  const path = `/srv/${name}`
+  const content = 'key=value\n'
+  await installTauriMock(page, {
+    connections: [DEMO_CONN],
+    pollOutputChunks: [['root@demo:~$ ']],
+    fileEntries: [
+      { name, path, isDir: false, size: content.length, mode: '-rw-r--r--', modified: '' },
+    ],
+    fileContent: {
+      path,
+      content,
+      size: content.length,
+      mode: '-rw-r--r--',
+      isBinary: false,
+      isTooLarge: false,
+      encoding: 'utf-8',
+      needsEncoding: false,
+    },
+  })
+  await page.goto('/')
+  await page.locator('.connection-item').click()
+  await selectRailMode(page, 'files')
+  await page.locator('.tree-row.file', { hasText: name }).dblclick()
+  await expect(page.locator('.monaco-editor')).toBeVisible()
+  return page.locator('.editor-select select').first()
+}
+
 const selectStyle = (page: Page) =>
   page
     .locator('.modal .form-group select')
@@ -60,7 +99,7 @@ test('a select draws its own chevron with room on the right', async ({ page }) =
     // Pin the theme: Playwright's default color-scheme emulation is light.
     localStorage.setItem('wrolp-theme', 'dark')
   })
-  await openConnectionEditor(page)
+  await openVncEditor(page)
 
   const style = await selectStyle(page)
   // The native arrow is gone, replaced by an inline SVG…
@@ -82,18 +121,20 @@ test('clicking a select opens a themed listbox, not the OS popup', async ({ page
     localStorage.setItem('wrolp-lang', 'en')
     localStorage.setItem('wrolp-theme', 'dark')
   })
-  await openConnectionEditor(page)
+  await openVncEditor(page)
 
   const select = page.locator('.modal .form-group select').first()
   await select.click()
 
   const menu = page.locator('.wl-select-menu')
   await expect(menu).toBeVisible()
-  await expect(menu.locator('.wl-select-option').first()).toHaveText('(No Group)')
+  await expect(menu.locator('.wl-select-option').first()).toHaveText(
+    'Automatic (VNC password first)',
+  )
 
   // The hover highlight is a dark wash, never the OS's light grey. Hover a row
   // that is NOT the current value so we measure the plain `active` colour.
-  const option = menu.locator('.wl-select-option').first()
+  const option = menu.locator('.wl-select-option').nth(1)
   await option.hover()
   await expect(option).toHaveClass(/active/)
   const bg = await option.evaluate((el) => getComputedStyle(el).backgroundColor)
@@ -104,10 +145,10 @@ test('clicking a select opens a themed listbox, not the OS popup', async ({ page
   expect(((nums[0] + nums[1] + nums[2]) / 3) * scale).toBeLessThan(100)
 
   // Picking a row writes through the native setter + `change`, so React's
-  // onChange still runs (this one opens the "new group" input).
-  await menu.locator('.wl-select-option', { hasText: '+ New Group…' }).click()
+  // onChange still runs (this one updates the controlled select value).
+  await menu.locator('.wl-select-option', { hasText: 'Prefer VeNCrypt' }).click()
   await expect(menu).toHaveCount(0)
-  await expect(page.getByPlaceholder('New group name')).toHaveValue('')
+  await expect(select).toHaveValue('vencrypt')
 
   await select.click()
   await expect(menu).toBeVisible()
@@ -123,35 +164,22 @@ test('clicking a select opens a themed listbox, not the OS popup', async ({ page
 
 test('selectOption still works with the custom popup in place', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
-  await openConnectionEditor(page)
+  await openVncEditor(page)
 
   const select = page.locator('.modal .form-group select').first()
-  await select.selectOption('__new__')
+  await select.selectOption('vencrypt')
   // No OS popup was involved; the React handler reacted to the change event.
-  await expect(page.getByPlaceholder('New group name')).toBeVisible()
+  await expect(select).toHaveValue('vencrypt')
   await expect(page.locator('.wl-select-menu')).toHaveCount(0)
 })
 
-// Enough saved groups to make the list far taller than any viewport.
-const MANY_GROUPS = [
-  DEMO_CONN,
-  ...Array.from({ length: 40 }, (_, i) => ({
-    id: `c${i + 2}`,
-    name: `Host ${i}`,
-    host: `10.0.0.${i + 2}`,
-    port: 22,
-    username: 'root',
-    group: `Group ${String(i).padStart(2, '0')}`,
-  })),
-]
-
-test('a long group list scrolls inside the viewport instead of running off it', async ({
+test('a long option list scrolls inside the viewport instead of running off it', async ({
   page,
 }) => {
   await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
-  await openConnectionEditor(page, MANY_GROUPS)
-
-  const select = page.locator('.modal .form-group select').first()
+  const select = await openFileEditor(page)
+  await select.selectOption({ index: 0 })
+  const before = await select.inputValue()
   await select.click()
 
   const menu = page.locator('.wl-select-menu')
@@ -180,8 +208,9 @@ test('a long group list scrolls inside the viewport instead of running off it', 
   await expect(menu).toBeVisible()
 
   // The tail of the list is still reachable and clickable.
-  await menu.locator('.wl-select-option', { hasText: '+ New Group…' }).click()
-  await expect(page.getByPlaceholder('New group name')).toBeVisible()
+  await menu.locator('.wl-select-option').last().click()
+  await expect(menu).toHaveCount(0)
+  expect(await select.inputValue()).not.toBe(before)
 })
 
 test('a tall language list opens below the toolbar instead of parking above', async ({ page }) => {
@@ -237,12 +266,10 @@ test('a tall language list opens below the toolbar instead of parking above', as
 
 test('the list shows its own scrollbar and keeps its place while rows hover', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
-  await openConnectionEditor(page, MANY_GROUPS)
-
-  const select = page.locator('.modal .form-group select').first()
+  const select = await openFileEditor(page)
   // Pin the chosen value to the FIRST row, so a reveal-the-selection bug would
   // yank a bottom-scrolled list all the way back to the top.
-  await select.selectOption({ label: '(No Group)' })
+  await select.selectOption({ index: 0 })
   await select.click()
 
   const menu = page.locator('.wl-select-menu')
@@ -285,7 +312,7 @@ test('the light theme gets its own chevron and a light-scheme list', async ({ pa
     localStorage.setItem('wrolp-lang', 'en')
     localStorage.setItem('wrolp-theme', 'light')
   })
-  await openConnectionEditor(page)
+  await openVncEditor(page)
 
   const style = await selectStyle(page)
   expect(style.colorScheme).toContain('light')

@@ -43,6 +43,8 @@ export interface MockConnection {
 export interface TauriMockOptions {
   /** Initial connection list returned by `list_connections`. */
   connections?: MockConnection[]
+  /** Initial declared group paths returned by `list_groups` (empty groups etc.). */
+  groups?: string[]
   /**
    * Chunks fed to `poll_output`, drained one array per call (each element is a
    * single poll response: an array of output chunks). Once drained, subsequent
@@ -423,6 +425,48 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
 
     // Stateful connection store so save -> refresh reflects new entries.
     const conns: MockConnection[] = (opts.connections ?? []).map((c) => ({ ...c }))
+    // Declared group paths (ordered): empty groups and the independent sibling
+    // order. `create_group` / `reorder_groups` / rename / delete keep it in step
+    // with the Rust side's `groups` list.
+    const groupPaths: string[] = [...(opts.groups ?? [])]
+    // Group paths follow the same canonical form as the Rust side: `/` separates
+    // levels, `\/` is a literal slash inside a name (kept escaped), every
+    // segment is trimmed and empty segments vanish.
+    const normalizeGroup = (raw: unknown): string | undefined => {
+      const text = typeof raw === 'string' ? raw : ''
+      const segments: string[] = []
+      let cur = ''
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i]
+        if (ch === '\\' && (text[i + 1] === '/' || text[i + 1] === '\\')) {
+          cur += ch + text[i + 1]
+          i++
+          continue
+        }
+        if (ch === '/') {
+          segments.push(cur)
+          cur = ''
+          continue
+        }
+        cur += ch
+      }
+      segments.push(cur)
+      const kept = segments.map((s) => s.trim()).filter(Boolean)
+      return kept.length > 0 ? kept.join('/') : undefined
+    }
+    // Parent of a canonical path, ignoring escaped `\/` inside a name (a naive
+    // lastIndexOf('/') would find the escaped slash). Mirrors `groupParentPath`.
+    const groupParent = (path: string): string => {
+      let last = -1
+      for (let i = 0; i < path.length; i++) {
+        if (path[i] === '\\') {
+          i++
+          continue
+        }
+        if (path[i] === '/') last = i
+      }
+      return last < 0 ? '' : path.slice(0, last)
+    }
     // Stateful local-terminal store: the section duplicates by writing the whole
     // list and re-reading it, so the mock has to answer with what was written.
     const localTerminals: unknown[] = [...(opts.localTerminals ?? [])]
@@ -749,6 +793,7 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
             return JSON.stringify(conns)
           case 'save_connection': {
             const c = args.config as MockConnection
+            c.group = normalizeGroup(c.group)
             const i = conns.findIndex((x) => x.id === c.id)
             if (i >= 0) conns[i] = c
             else conns.push(c)
@@ -789,20 +834,136 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
             if (i >= 0) conns.splice(i, 1)
             return true
           }
-          // Group rename rewrites the connections in the store, so the sidebar's
-          // next `list_connections` shows the new header (the real backend does
-          // exactly this). An empty name ungroups, matching the command.
+          // Group rename rewrites the whole subtree in the active workspace's
+          // store, so the sidebar's next `list_connections` shows the new
+          // headers (the real backend does the same). A destination owned by
+          // another group rejects like the Rust command.
           case 'rename_group': {
-            const oldName = String(args.oldName ?? '')
-            const newName = String(args.newName ?? '').trim()
+            const oldPath = normalizeGroup(args.oldName)
+            const newPath = normalizeGroup(args.newName)
+            if (!oldPath || !newPath) return false
+            if (oldPath === newPath) return false
+            const oldPrefix = `${oldPath}/`
+            const newPrefix = `${newPath}/`
+            const conflict =
+              conns.some((c) => {
+                const g = normalizeGroup(c.group)
+                if (!g) return false
+                if (g === oldPath || g.startsWith(oldPrefix)) return false
+                return g === newPath || g.startsWith(newPrefix)
+              }) ||
+              groupPaths.some(
+                (p) =>
+                  p !== oldPath &&
+                  !p.startsWith(oldPrefix) &&
+                  (p === newPath || p.startsWith(newPrefix)),
+              )
+            if (conflict) throw 'group_path_exists'
             let any = false
             for (const c of conns) {
-              if ((c.group ?? '') === oldName) {
-                c.group = newName || undefined
+              const g = normalizeGroup(c.group)
+              if (!g) continue
+              if (g === oldPath) {
+                c.group = newPath
+                any = true
+              } else if (g.startsWith(oldPrefix)) {
+                c.group = `${newPath}${g.slice(oldPath.length)}`
+                any = true
+              }
+            }
+            for (let i = 0; i < groupPaths.length; i++) {
+              if (groupPaths[i] === oldPath) {
+                groupPaths[i] = newPath
+                any = true
+              } else if (groupPaths[i].startsWith(oldPrefix)) {
+                groupPaths[i] = `${newPath}${groupPaths[i].slice(oldPath.length)}`
                 any = true
               }
             }
             return any
+          }
+          // Deleting a group subtree moves its connections up one level.
+          case 'delete_group': {
+            const deleted = normalizeGroup(args.groupName)
+            if (!deleted) return false
+            const parent = groupParent(deleted)
+            const prefix = `${deleted}/`
+            let any = false
+            for (const c of conns) {
+              const g = normalizeGroup(c.group)
+              if (!g) continue
+              if (g === deleted) {
+                c.group = parent || undefined
+                any = true
+              } else if (g.startsWith(prefix)) {
+                const suffix = g.slice(prefix.length)
+                c.group = parent ? `${parent}/${suffix}` : suffix
+                any = true
+              }
+            }
+            // Declared groups follow the same remap; the deleted path itself drops.
+            for (let i = 0; i < groupPaths.length; i++) {
+              if (groupPaths[i].startsWith(prefix)) {
+                const suffix = groupPaths[i].slice(prefix.length)
+                groupPaths[i] = parent ? `${parent}/${suffix}` : suffix
+                any = true
+              }
+            }
+            const before = groupPaths.length
+            for (let i = groupPaths.length - 1; i >= 0; i--) {
+              if (groupPaths[i] === deleted) groupPaths.splice(i, 1)
+            }
+            if (groupPaths.length < before) any = true
+            return any
+          }
+          // Declared groups: ordered paths, including empty ones.
+          case 'list_groups':
+            return [...groupPaths]
+          case 'create_group': {
+            const path = normalizeGroup(args.path)
+            if (!path) throw 'group_path_empty'
+            const prefix = `${path}/`
+            const taken =
+              groupPaths.some((p) => p === path || p.startsWith(prefix)) ||
+              conns.some((c) => {
+                const g = normalizeGroup(c.group)
+                return !!g && (g === path || g.startsWith(prefix))
+              })
+            if (taken) throw 'group_path_exists'
+            groupPaths.push(path)
+            return true
+          }
+          case 'reorder_groups': {
+            const seen = new Set<string>()
+            const next: string[] = []
+            for (const raw of (args.orderedPaths as string[] | undefined) ?? []) {
+              const p = normalizeGroup(raw)
+              if (!p || seen.has(p)) continue
+              seen.add(p)
+              next.push(p)
+            }
+            groupPaths.splice(0, groupPaths.length, ...next)
+            return true
+          }
+          // Reorder + group updates: requested ids first, the rest keep their
+          // relative order behind them (same as `reorder_connections`).
+          case 'reorder_connections': {
+            const ordered = (args.orderedIds as string[] | undefined) ?? []
+            const updates = args.groupUpdates as Record<string, string> | undefined
+            if (updates) {
+              for (const c of conns) {
+                if (Object.prototype.hasOwnProperty.call(updates, c.id)) {
+                  c.group = normalizeGroup(updates[c.id])
+                }
+              }
+            }
+            const matched = ordered
+              .map((id) => conns.find((c) => c.id === id))
+              .filter((c): c is MockConnection => !!c)
+            const matchedIds = new Set(matched.map((c) => c.id))
+            const unmatched = conns.filter((c) => !matchedIds.has(c.id))
+            conns.splice(0, conns.length, ...matched, ...unmatched)
+            return true
           }
           case 'list_workspaces':
             return JSON.stringify(

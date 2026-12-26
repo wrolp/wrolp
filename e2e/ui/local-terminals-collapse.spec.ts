@@ -14,6 +14,8 @@ const LOCAL_ENTRY = {
 }
 
 const SENTINEL = '\u0000local-terminals'
+// Collapse keys are scoped per workspace; the default one is active here.
+const SCOPED_SENTINEL = `default\u0000${SENTINEL}`
 
 async function boot(page: Page, windowConfig: Record<string, unknown> = {}) {
   await page.addInitScript(() => localStorage.setItem('wrolp-lang', 'en'))
@@ -46,7 +48,7 @@ test('collapsing the local terminals section is persisted', async ({ page }) => 
         .filter((c) => c.cmd === 'save_window_config')
         .map((c) => (c.args.config as { collapsedGroups?: string[] } | undefined)?.collapsedGroups),
     )
-    .toContainEqual([SENTINEL])
+    .toContainEqual([SCOPED_SENTINEL])
 
   // Expanding removes the key again, so a later launch starts open.
   await header(page).click()
