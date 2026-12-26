@@ -123,10 +123,20 @@ test('renaming edits the last segment only and rewrites the subtree', async ({ p
 
 test('deleting a nested group moves its connections up one level', async ({ page }) => {
   await boot(page)
-  page.on('dialog', (dialog) => dialog.accept())
 
   await groupHeader(page, 'East').click({ button: 'right' })
   await page.locator('.context-menu-item', { hasText: 'Delete Group' }).click()
+
+  // The in-app dialog must not call delete_group until its Delete button is clicked.
+  const confirm = page.locator('.modal', { hasText: 'Delete group "Prod/East"?' })
+  await expect(confirm).toBeVisible()
+  await confirm.locator('button', { hasText: 'Cancel' }).click()
+  await expect(confirm).toHaveCount(0)
+  expect((await invokedCalls(page)).filter((c) => c.cmd === 'delete_group')).toEqual([])
+
+  await groupHeader(page, 'East').click({ button: 'right' })
+  await page.locator('.context-menu-item', { hasText: 'Delete Group' }).click()
+  await page.locator('.modal-actions .danger').click()
 
   await expect
     .poll(async () =>

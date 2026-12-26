@@ -252,9 +252,11 @@ test('an empty group survives being emptied and until it is deleted', async ({ p
   expect(await calls(page, 'rename_group')).toEqual([{ oldName: 'Lab/Empty', newName: 'Lab/Full' }])
 
   // Deleting it removes the declared entry for good.
-  page.on('dialog', (d) => d.accept())
   await header(page, 'Full').click({ button: 'right' })
   await page.locator('.context-menu-item', { hasText: 'Delete Group' }).click()
+  const dialog = page.locator('.modal-actions')
+  await expect(dialog).toBeVisible()
+  await dialog.locator('.danger').click()
   await expect(header(page, 'Full')).toHaveCount(0)
 })
 

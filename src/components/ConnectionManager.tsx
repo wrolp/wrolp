@@ -750,12 +750,28 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
     return () => window.removeEventListener('keydown', onKey)
   }, [groupCreate])
 
-  const handleDeleteGroup = async (groupName: string) => {
-    if (confirm(t('deleteGroupConfirm', { group: groupName }))) {
-      await deleteGroup(groupName)
-      onCollapsedGroupsChange?.(remapCollapsedOnDelete(collapsedGroups, groupName))
-      onConnectionChange()
+  useEffect(() => {
+    if (!confirmDelete) return
+    const onKey = (e: KeyboardEvent) => {
+      if (isDismissKey(e)) {
+        e.preventDefault()
+        setConfirmDelete(null)
+      }
     }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [confirmDelete])
+
+  const handleDeleteGroup = (groupName: string) => {
+    setConfirmDelete({
+      title: t('deleteGroup'),
+      message: t('deleteGroupConfirm', { group: groupName }),
+      onConfirm: async () => {
+        await deleteGroup(groupName)
+        onCollapsedGroupsChange?.(remapCollapsedOnDelete(collapsedGroups, groupName))
+        onConnectionChange()
+      },
+    })
     setGroupContextMenu(null)
   }
 
@@ -1261,7 +1277,7 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
         <div className="modal-overlay">
           <div className="modal">
             <div className="modal-title">{confirmDelete.title}</div>
-            <div className="modal-body" style={{ padding: '12px 20px' }}>
+            <div className="modal-body" style={{ padding: '12px 20px', whiteSpace: 'pre-line' }}>
               {confirmDelete.message}
             </div>
             <div className="modal-actions">
