@@ -1,4 +1,70 @@
 use super::*;
+
+/// Split a group path on unescaped `/`, trimming each segment and dropping
+/// empty ones. A literal slash inside a name is written `\/` and a literal
+/// backslash `\\` — both kept in their canonical escaped form (mirrors
+/// `splitGroupSegments` in `src/lib/connectionTree.ts`).
+fn group_segments(raw: &str) -> Vec<String> {
+  let mut out: Vec<String> = Vec::new();
+  let mut cur = String::new();
+  let mut chars = raw.chars().peekable();
+  while let Some(ch) = chars.next() {
+    if ch == '\\' {
+      match chars.peek() {
+        Some(&'/') | Some(&'\\') => {
+          cur.push(ch);
+          cur.push(chars.next().unwrap());
+        }
+        _ => cur.push(ch),
+      }
+      continue;
+    }
+    if ch == '/' {
+      out.push(cur.trim().to_string());
+      cur.clear();
+      continue;
+    }
+    cur.push(ch);
+  }
+  out.push(cur.trim().to_string());
+  out.into_iter().filter(|s| !s.is_empty()).collect()
+}
+
+/// Canonical group path, or `None` for "ungrouped". Mirrors the frontend's
+/// `normalizeGroupPath` in `src/lib/connectionTree.ts` so both sides agree on
+/// what "Prod / Asia" means (and on `\/` being part of a name, e.g. a subnet
+/// group `192.168.1.0\/24`).
+fn normalize_group_path(raw: &str) -> Option<String> {
+  let segments = group_segments(raw);
+  if segments.is_empty() {
+    None
+  } else {
+    Some(segments.join("/"))
+  }
+}
+
+/// The parent of a canonical group path, ignoring escaped `\/` inside a name:
+/// `Prod/192.168.1.0\/24` → `Prod` (a naive `rsplit_once('/')` would return
+/// `Prod/192.168.1.0\`). Mirrors `groupParentPath` in the frontend.
+fn group_parent_path(path: &str) -> Option<String> {
+  let mut last: Option<usize> = None;
+  let mut escaped = false;
+  for (i, ch) in path.char_indices() {
+    if escaped {
+      escaped = false;
+      continue;
+    }
+    if ch == '\\' {
+      escaped = true;
+      continue;
+    }
+    if ch == '/' {
+      last = Some(i);
+    }
+  }
+  last.map(|i| path[..i].to_string())
+}
+
 #[tauri::command]
 pub async fn list_connections(state: tauri::State<'_, AppState>) -> Result<String, String> {
   let connections = state.connections.lock().map_err(|e| e.to_string())?;
@@ -26,6 +92,12 @@ pub async fn save_connection(
       .map_err(|e| e.to_string())?;
     // Auto-assign to the active workspace on save (both create and update).
     config.workspace_id = Some(active_id.clone());
+    // Store the canonical path so "Prod / Asia" and "Prod//Asia" both persist
+    // as "Prod/Asia". Empty means ungrouped.
+    config.group = config
+      .group
+      .as_deref()
+      .and_then(|g| normalize_group_path(g));
     let found = connections.iter_mut().find(|c| c.id == config.id);
     if let Some(existing) = found {
       *existing = config.clone();
@@ -73,31 +145,143 @@ pub async fn reorder_connections(
   {
     let mut connections = state.connections.lock().map_err(|e| e.to_string())?;
 
-    // Apply group overrides (empty string = ungrouped / None)
+    // Apply group overrides (empty string = ungrouped / None), normalized the
+    // same way as the path tree.
     if let Some(ref updates) = group_updates {
       for conn in connections.iter_mut() {
         if let Some(new_group) = updates.get(&conn.id) {
-          conn.group = if new_group.is_empty() {
-            None
-          } else {
-            Some(new_group.clone())
-          };
+          conn.group = normalize_group_path(new_group);
         }
       }
     }
 
-    // Sort by the new order; connections not in ordered_ids stay at the end
-    let order_map: std::collections::HashMap<&String, usize> = ordered_ids
+    // Matched ids first in the requested order; anything not listed keeps its
+    // relative order behind them instead of being sorted with a sentinel key —
+    // connections of other workspaces are never shuffled among themselves.
+    let order_map: std::collections::HashMap<String, usize> = ordered_ids
       .iter()
+      .cloned()
       .enumerate()
       .map(|(i, id)| (id, i))
       .collect();
-    connections.sort_by_key(|c| order_map.get(&c.id).copied().unwrap_or(usize::MAX));
+    let mut drained = std::mem::take(&mut *connections);
+    let (mut matched, unmatched): (Vec<ConnectionConfig>, Vec<ConnectionConfig>) = drained
+      .drain(..)
+      .partition(|c| order_map.contains_key(&c.id));
+    matched.sort_by_key(|c| order_map[&c.id]);
+    connections.extend(matched);
+    connections.extend(unmatched);
   }
 
   // Persist
   persist_connections(&state).await?;
 
+  Ok(true)
+}
+
+// ==================== Explicit groups (empty groups, independent order) ====================
+
+/// The active workspace's explicitly declared group paths, in list order. The
+/// order is also the sibling display order (see `buildConnectionTree`), so an
+/// empty group exists only by being in this list.
+#[tauri::command]
+pub async fn list_groups(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
+  let groups = state.groups.lock().map_err(|e| e.to_string())?;
+  let active_id = state
+    .active_workspace_id
+    .lock()
+    .map_err(|e| e.to_string())?;
+  Ok(
+    groups
+      .iter()
+      .filter(|g| g.workspace_id == *active_id)
+      .map(|g| g.path.clone())
+      .collect(),
+  )
+}
+
+/// Does `path` already exist as a group in `workspace_id` — either declared in
+/// the explicit list or implied by a connection's group path (including
+/// descendants, since a group exists as soon as something lives below it)?
+fn group_path_taken(
+  connections: &[ConnectionConfig],
+  groups: &[GroupInfo],
+  workspace_id: &str,
+  path: &str,
+) -> bool {
+  let prefix = format!("{}/", path);
+  let declared = groups
+    .iter()
+    .any(|g| g.workspace_id == workspace_id && (g.path == path || g.path.starts_with(&prefix)));
+  declared
+    || connections.iter().any(|c| {
+      if c.workspace_id.as_deref() != Some(workspace_id) {
+        return false;
+      }
+      match c.group.as_deref().and_then(|g| normalize_group_path(g)) {
+        Some(group) => group == path || group.starts_with(&prefix),
+        None => false,
+      }
+    })
+}
+
+/// Declare an (initially empty) group. Refused with `group_path_exists` when a
+/// group with that path is already there.
+#[tauri::command]
+pub async fn create_group(state: tauri::State<'_, AppState>, path: String) -> Result<bool, String> {
+  let path = normalize_group_path(&path).ok_or_else(|| "group_path_empty".to_string())?;
+  {
+    let connections = state.connections.lock().map_err(|e| e.to_string())?;
+    let mut groups = state.groups.lock().map_err(|e| e.to_string())?;
+    let active_id = state
+      .active_workspace_id
+      .lock()
+      .map_err(|e| e.to_string())?
+      .clone();
+    if group_path_taken(&connections, &groups, &active_id, &path) {
+      return Err("group_path_exists".to_string());
+    }
+    groups.push(GroupInfo {
+      path,
+      workspace_id: active_id,
+    });
+  }
+  persist_connections(&state).await?;
+  Ok(true)
+}
+
+/// Replace the active workspace's declared group list with `ordered_paths`
+/// (normalized and deduplicated). A sibling reorder drag sends this: the list
+/// order is what makes the group order independent of the connection order.
+#[tauri::command]
+pub async fn reorder_groups(
+  state: tauri::State<'_, AppState>,
+  ordered_paths: Vec<String>,
+) -> Result<bool, String> {
+  {
+    let mut groups = state.groups.lock().map_err(|e| e.to_string())?;
+    let active_id = state
+      .active_workspace_id
+      .lock()
+      .map_err(|e| e.to_string())?
+      .clone();
+    let mut seen = std::collections::HashSet::new();
+    let mut next: Vec<GroupInfo> = Vec::new();
+    for raw in ordered_paths {
+      let Some(path) = normalize_group_path(&raw) else {
+        continue;
+      };
+      if seen.insert(path.clone()) {
+        next.push(GroupInfo {
+          path,
+          workspace_id: active_id.clone(),
+        });
+      }
+    }
+    groups.retain(|g| g.workspace_id != active_id);
+    groups.extend(next);
+  }
+  persist_connections(&state).await?;
   Ok(true)
 }
 
@@ -145,11 +329,14 @@ pub async fn delete_workspace(
     return Err("Cannot delete the default workspace".to_string());
   }
   {
-    // Global lock order: connections → workspaces → active_workspace_id.
+    // Global lock order: connections → groups → workspaces → active_workspace_id.
     // Taking them in this order (the same order as `persist_connections`)
     // prevents an ABBA deadlock with a concurrent save.
     let mut connections = state.connections.lock().map_err(|e| e.to_string())?;
     connections.retain(|c| c.workspace_id.as_deref() != Some(&workspace_id));
+    // The workspace's declared groups go with it — they belong to no one else.
+    let mut groups = state.groups.lock().map_err(|e| e.to_string())?;
+    groups.retain(|g| g.workspace_id != workspace_id);
     // Remove the workspace itself.
     let mut workspaces = state.workspaces.lock().map_err(|e| e.to_string())?;
     workspaces.retain(|w| w.id != workspace_id);
@@ -277,24 +464,83 @@ async fn persist_local_terminals(state: &AppState) -> Result<(), String> {
   Ok(())
 }
 
-/// Rename a group: updates the `group` field of every connection in that group.
+/// Rename a group subtree: every connection whose path is `old_name` or sits
+/// below it gets the prefix swapped to `new_name`. Scoped to the active
+/// workspace. A destination that already belongs to another group is refused
+/// instead of silently merged.
 #[tauri::command]
 pub async fn rename_group(
   state: tauri::State<'_, AppState>,
   old_name: String,
   new_name: String,
 ) -> Result<bool, String> {
+  let old_path = normalize_group_path(&old_name).ok_or_else(|| "group_path_empty".to_string())?;
+  let new_path = normalize_group_path(&new_name).ok_or_else(|| "group_path_empty".to_string())?;
+  if old_path == new_path {
+    return Ok(false);
+  }
+
   let changed = {
     let mut connections = state.connections.lock().map_err(|e| e.to_string())?;
-    let new = new_name.trim().to_string();
+    let mut groups = state.groups.lock().map_err(|e| e.to_string())?;
+    let active_id = state
+      .active_workspace_id
+      .lock()
+      .map_err(|e| e.to_string())?
+      .clone();
+    let old_prefix = format!("{}/", old_path);
+    let new_prefix = format!("{}/", new_path);
+
+    let conflict_conns = connections.iter().any(|conn| {
+      if conn.workspace_id.as_deref() != Some(active_id.as_str()) {
+        return false;
+      }
+      let Some(group) = conn.group.as_deref().and_then(|g| normalize_group_path(g)) else {
+        return false;
+      };
+      if group == old_path || group.starts_with(&old_prefix) {
+        return false;
+      }
+      group == new_path || group.starts_with(&new_prefix)
+    });
+    // An empty declared group can collide too: it has no connection to notice.
+    let conflict_groups = groups.iter().any(|g| {
+      g.workspace_id == active_id
+        && g.path != old_path
+        && !g.path.starts_with(&old_prefix)
+        && (g.path == new_path || g.path.starts_with(&new_prefix))
+    });
+    if conflict_conns || conflict_groups {
+      return Err("group_path_exists".to_string());
+    }
+
     let mut any = false;
     for conn in connections.iter_mut() {
-      if conn.group.as_deref() == Some(old_name.as_str()) {
-        conn.group = if new.is_empty() {
-          None
-        } else {
-          Some(new.clone())
-        };
+      if conn.workspace_id.as_deref() != Some(active_id.as_str()) {
+        continue;
+      }
+      let Some(group) = conn.group.as_deref().and_then(|g| normalize_group_path(g)) else {
+        continue;
+      };
+      if group == old_path {
+        conn.group = Some(new_path.clone());
+        any = true;
+      } else if let Some(suffix) = group.strip_prefix(&old_prefix) {
+        conn.group = Some(format!("{}/{}", new_path, suffix));
+        any = true;
+      }
+    }
+    // The declared list follows the same rewrite: an empty group under the old
+    // path would otherwise become an orphan header nothing can reach.
+    for group in groups.iter_mut() {
+      if group.workspace_id != active_id {
+        continue;
+      }
+      if group.path == old_path {
+        group.path = new_path.clone();
+        any = true;
+      } else if let Some(suffix) = group.path.strip_prefix(&old_prefix) {
+        group.path = format!("{}/{}", new_path, suffix);
         any = true;
       }
     }
@@ -307,21 +553,64 @@ pub async fn rename_group(
   Ok(changed)
 }
 
-/// Delete a group: ungroup all connections that belong to it (the connections
-/// themselves are kept, just moved out of the group).
+/// Delete a group subtree: its direct connections move up to the parent group
+/// (top-level becomes ungrouped), and descendant paths lose the deleted prefix
+/// so they become children of that same parent. Scoped to the active workspace.
 #[tauri::command]
 pub async fn delete_group(
   state: tauri::State<'_, AppState>,
   group_name: String,
 ) -> Result<bool, String> {
+  let deleted_path =
+    normalize_group_path(&group_name).ok_or_else(|| "group_path_empty".to_string())?;
+  let parent = group_parent_path(&deleted_path);
+  let prefix = format!("{}/", deleted_path);
+
   let changed = {
     let mut connections = state.connections.lock().map_err(|e| e.to_string())?;
+    let mut groups = state.groups.lock().map_err(|e| e.to_string())?;
+    let active_id = state
+      .active_workspace_id
+      .lock()
+      .map_err(|e| e.to_string())?
+      .clone();
     let mut any = false;
     for conn in connections.iter_mut() {
-      if conn.group.as_deref() == Some(group_name.as_str()) {
-        conn.group = None;
+      if conn.workspace_id.as_deref() != Some(active_id.as_str()) {
+        continue;
+      }
+      let Some(group) = conn.group.as_deref().and_then(|g| normalize_group_path(g)) else {
+        continue;
+      };
+      if group == deleted_path {
+        conn.group = parent.clone();
+        any = true;
+      } else if let Some(suffix) = group.strip_prefix(&prefix) {
+        conn.group = match &parent {
+          Some(p) => Some(format!("{}/{}", p, suffix)),
+          None => Some(suffix.to_string()),
+        };
         any = true;
       }
+    }
+    // Declared groups follow the same remap (empty ones included): children lose
+    // the deleted prefix, the deleted path itself is dropped.
+    for group in groups.iter_mut() {
+      if group.workspace_id != active_id {
+        continue;
+      }
+      if let Some(suffix) = group.path.strip_prefix(&prefix) {
+        group.path = match &parent {
+          Some(p) => format!("{}/{}", p, suffix),
+          None => suffix.to_string(),
+        };
+        any = true;
+      }
+    }
+    let before = groups.len();
+    groups.retain(|g| !(g.workspace_id == active_id && g.path == deleted_path));
+    if groups.len() < before {
+      any = true;
     }
     any
   };

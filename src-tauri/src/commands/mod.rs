@@ -11,7 +11,7 @@
 #[allow(unused_imports)]
 pub(crate) use super::ssh_session::{
   ActiveRecording, AppState, ConnectResult, ConnectionConfig, ContainerInfo, DirDownloadSummary,
-  DirUploadSummary, FileEntry, HostKeySeen, HostKeyWatch, LocalShell, LocalShellDir,
+  DirUploadSummary, FileEntry, GroupInfo, HostKeySeen, HostKeyWatch, LocalShell, LocalShellDir,
   LocalTerminalEntry, SerialSession, SshError, SshHandler, SshSession, SwitchedUser, TargetRef,
   TelnetSession, TransferControl, TransferRegistry, TunnelInfo, UploadBatch, UploadSession,
   VncControlMsg, VncSession,
@@ -301,21 +301,28 @@ pub(crate) async fn persist_connections(state: &tauri::State<'_, AppState>) -> R
     Some(p) => p.join("connections.json"),
     None => return Ok(()),
   };
-  // Snapshot under the locks (same order: connections → workspaces → active),
-  // then release all three before encrypting + writing on a blocking thread.
-  // AES encryption plus fsync must not run on an async worker.
-  let (all_conns, workspaces, active_id) = {
+  // Snapshot under the locks (same order: connections → groups → workspaces →
+  // active), then release all four before encrypting + writing on a blocking
+  // thread. AES encryption plus fsync must not run on an async worker.
+  let (all_conns, groups, workspaces, active_id) = {
     let all_conns = state.connections.lock().map_err(|e| e.to_string())?.clone();
+    let groups = state.groups.lock().map_err(|e| e.to_string())?.clone();
     let workspaces = state.workspaces.lock().map_err(|e| e.to_string())?.clone();
     let active_id = state
       .active_workspace_id
       .lock()
       .map_err(|e| e.to_string())?
       .clone();
-    (all_conns, workspaces, active_id)
+    (all_conns, groups, workspaces, active_id)
   };
   tokio::task::spawn_blocking(move || {
-    crate::ssh_session::write_encrypted_connections(&path, &all_conns, &workspaces, &active_id)
+    crate::ssh_session::write_encrypted_connections(
+      &path,
+      &all_conns,
+      &groups,
+      &workspaces,
+      &active_id,
+    )
   })
   .await
   .map_err(|e| format!("connections.json write task failed: {e}"))?

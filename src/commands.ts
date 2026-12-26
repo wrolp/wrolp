@@ -339,6 +339,24 @@ export async function deleteGroup(groupName: string): Promise<boolean> {
   return await invoke<boolean>('delete_group', { groupName })
 }
 
+/** The active workspace's explicitly declared group paths, in list order (also
+ *  the sibling display order). Empty groups exist only in this list. */
+export async function listGroups(): Promise<string[]> {
+  return await invoke<string[]>('list_groups')
+}
+
+/** Declare an (initially empty) group. Rejects with `group_path_exists` when
+ *  the path is already a group (declared or implied by a connection). */
+export async function createGroup(path: string): Promise<boolean> {
+  return await invoke<boolean>('create_group', { path })
+}
+
+/** Replace the active workspace's declared group list with this order — what a
+ *  sibling reorder drag sends so group order is independent of connections. */
+export async function reorderGroups(orderedPaths: string[]): Promise<boolean> {
+  return await invoke<boolean>('reorder_groups', { orderedPaths })
+}
+
 // ===== Workspace management =====
 
 export async function listWorkspaces(): Promise<{

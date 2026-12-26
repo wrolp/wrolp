@@ -559,6 +559,334 @@ async fn reorder_and_group_rename_ungroup() {
   assert_eq!(conns.iter().find(|x| x.id == "c").unwrap().group, None);
 }
 
+#[tokio::test]
+async fn group_path_subtree_rename_delete_and_conflict() {
+  let app = build_test_app();
+
+  let mut a = conn("a", "Alpha");
+  a.group = Some(" Prod / East ".into());
+  let mut b = conn("b", "Beta");
+  b.group = Some("Prod/East/Sub".into());
+  let mut c = conn("c", "Gamma");
+  c.group = Some("Prod/West".into());
+  let d = conn("d", "Delta");
+  for c in [a, b, c, d] {
+    commands::save_connection(app.state(), c).await.unwrap();
+  }
+  // save_connection stores the canonical path.
+  assert_eq!(
+    list_conns(&app)
+      .await
+      .iter()
+      .find(|x| x.id == "a")
+      .unwrap()
+      .group
+      .as_deref(),
+    Some("Prod/East")
+  );
+
+  // Renaming a parent rewrites every descendant prefix, other groups untouched.
+  assert!(
+    commands::rename_group(app.state(), "Prod/East".into(), "Prod/NA/East".into())
+      .await
+      .expect("rename subtree")
+  );
+  let conns = list_conns(&app).await;
+  let group_of = |id: &str| conns.iter().find(|x| x.id == id).unwrap().group.clone();
+  assert_eq!(group_of("a").as_deref(), Some("Prod/NA/East"));
+  assert_eq!(group_of("b").as_deref(), Some("Prod/NA/East/Sub"));
+  assert_eq!(group_of("c").as_deref(), Some("Prod/West"));
+
+  // Renaming onto a path another group already owns is refused, not merged.
+  let err = commands::rename_group(app.state(), "Prod/NA/East".into(), "Prod/West".into())
+    .await
+    .expect_err("conflict");
+  assert_eq!(err, "group_path_exists");
+
+  // Deleting a nested group moves its connections up one level and keeps
+  // descendants under the same parent (Prod/NA -> Prod).
+  assert!(commands::delete_group(app.state(), "Prod/NA".into())
+    .await
+    .expect("delete nested"));
+  let conns = list_conns(&app).await;
+  let group_of = |id: &str| conns.iter().find(|x| x.id == id).unwrap().group.clone();
+  assert_eq!(group_of("a").as_deref(), Some("Prod/East"));
+  assert_eq!(group_of("b").as_deref(), Some("Prod/East/Sub"));
+
+  // Deleting a top-level group sends direct members to ungrouped and children
+  // to top-level paths.
+  assert!(commands::delete_group(app.state(), "Prod".into())
+    .await
+    .expect("delete top"));
+  let conns = list_conns(&app).await;
+  let group_of = |id: &str| conns.iter().find(|x| x.id == id).unwrap().group.clone();
+  assert_eq!(group_of("a").as_deref(), Some("East"));
+  assert_eq!(group_of("b").as_deref(), Some("East/Sub"));
+  assert_eq!(group_of("c").as_deref(), Some("West"));
+  assert_eq!(group_of("d"), None);
+}
+
+#[tokio::test]
+async fn group_rename_and_delete_only_touch_active_workspace() {
+  let app = build_test_app();
+  let mut a = conn("a", "Alpha");
+  a.group = Some("Prod/East".into());
+  commands::save_connection(app.state(), a).await.unwrap();
+
+  let work = commands::create_workspace(app.state(), "Work".into())
+    .await
+    .expect("create workspace");
+  commands::switch_workspace(app.state(), work.clone())
+    .await
+    .expect("switch");
+  let mut w = conn("w", "WorkConn");
+  w.group = Some("Prod/East".into());
+  commands::save_connection(app.state(), w).await.unwrap();
+
+  // Back in default, both rename and delete must leave the work workspace alone.
+  commands::switch_workspace(app.state(), "default".into())
+    .await
+    .unwrap();
+  assert!(
+    commands::rename_group(app.state(), "Prod/East".into(), "Lab".into())
+      .await
+      .expect("rename")
+  );
+  assert!(commands::delete_group(app.state(), "Lab".into())
+    .await
+    .expect("delete"));
+  assert_eq!(list_conns(&app).await[0].group, None);
+
+  commands::switch_workspace(app.state(), work).await.unwrap();
+  let conns = list_conns(&app).await;
+  assert_eq!(conns.len(), 1);
+  assert_eq!(conns[0].group.as_deref(), Some("Prod/East"));
+}
+
+#[tokio::test]
+async fn reorder_preserves_unmatched_relative_order_and_normalizes_groups() {
+  let app = build_test_app();
+  for id in ["a", "b", "c", "d"] {
+    commands::save_connection(app.state(), conn(id, id))
+      .await
+      .unwrap();
+  }
+
+  let mut updates = std::collections::HashMap::new();
+  updates.insert("b".to_string(), "Prod / West".to_string());
+  updates.insert("d".to_string(), "  ".to_string());
+  commands::reorder_connections(app.state(), vec!["c".into(), "a".into()], Some(updates))
+    .await
+    .expect("reorder partial");
+
+  let conns = list_conns(&app).await;
+  let order: Vec<&str> = conns.iter().map(|c| c.id.as_str()).collect();
+  // Requested ids first, unlisted ones keep their relative order behind them.
+  assert_eq!(order, vec!["c", "a", "b", "d"]);
+  let group_of = |id: &str| conns.iter().find(|x| x.id == id).unwrap().group.clone();
+  assert_eq!(group_of("b").as_deref(), Some("Prod/West"));
+  assert_eq!(group_of("d"), None);
+}
+
+// ==================== Explicit groups (empty groups, own order) ====================
+
+async fn list_groups(app: &TestApp) -> Vec<String> {
+  commands::list_groups(app.state())
+    .await
+    .expect("list_groups")
+}
+
+#[tokio::test]
+async fn explicit_group_create_list_reorder_and_persist_as_v3() {
+  let app = build_test_app();
+
+  // An empty group needs no connection: the path is canonicalized and listed.
+  assert!(commands::create_group(app.state(), " Prod / Lab ".into())
+    .await
+    .expect("create empty"));
+  assert_eq!(list_groups(&app).await, vec!["Prod/Lab"]);
+
+  // Declaring it again is refused, and so is a path a connection already implies.
+  assert_eq!(
+    commands::create_group(app.state(), "Prod/Lab".into())
+      .await
+      .expect_err("duplicate"),
+    "group_path_exists"
+  );
+  let mut a = conn("a", "Alpha");
+  a.group = Some("Prod/East".into());
+  commands::save_connection(app.state(), a).await.unwrap();
+  assert_eq!(
+    commands::create_group(app.state(), "Prod/East".into())
+      .await
+      .expect_err("implied by a connection"),
+    "group_path_exists"
+  );
+
+  // reorder_groups replaces the active workspace's list in the given order
+  // (normalized, deduplicated) — this is the independent sibling order.
+  assert!(commands::reorder_groups(
+    app.state(),
+    vec!["Prod/East".into(), "Prod/Lab".into(), "Prod/East".into()]
+  )
+  .await
+  .expect("reorder"));
+  assert_eq!(list_groups(&app).await, vec!["Prod/East", "Prod/Lab"]);
+
+  // It is disk state, not memory state: the encrypted v3 envelope carries it.
+  let persisted = std::fs::read_to_string(app._dir.path().join("connections.json")).expect("file");
+  assert!(persisted.contains("\"version\": 3"), "v3 envelope");
+  assert!(persisted.contains("Prod/Lab"), "explicit group on disk");
+}
+
+#[tokio::test]
+async fn explicit_groups_follow_rename_delete_and_workspace_delete() {
+  let app = build_test_app();
+  commands::create_group(app.state(), "Prod/Lab".into())
+    .await
+    .expect("empty group");
+  commands::create_group(app.state(), "Prod/Lab/Deep".into())
+    .await
+    .expect("nested empty group");
+
+  // Rename rewrites the declared list too (a conflict with an empty declared
+  // group is refused as well, since that group has no connection to notice).
+  assert!(
+    commands::rename_group(app.state(), "Prod/Lab".into(), "Prod/QA".into())
+      .await
+      .expect("rename")
+  );
+  assert_eq!(
+    list_groups(&app).await,
+    vec!["Prod/QA", "Prod/QA/Deep"],
+    "declared paths follow the prefix rewrite"
+  );
+  commands::create_group(app.state(), "Prod/Ops".into())
+    .await
+    .expect("another empty group");
+  assert_eq!(
+    commands::rename_group(app.state(), "Prod/QA".into(), "Prod/Ops".into())
+      .await
+      .expect_err("declared duplicate"),
+    "group_path_exists"
+  );
+
+  // Delete remaps descendants and drops the deleted path itself.
+  assert!(commands::delete_group(app.state(), "Prod".into())
+    .await
+    .expect("delete"));
+  assert_eq!(list_groups(&app).await, vec!["QA", "QA/Deep", "Ops"]);
+
+  // A workspace's declared groups die with it; another workspace's stay.
+  let work = commands::create_workspace(app.state(), "Work".into())
+    .await
+    .expect("create workspace");
+  commands::switch_workspace(app.state(), work.clone())
+    .await
+    .unwrap();
+  commands::create_group(app.state(), "Lab/Work".into())
+    .await
+    .expect("work group");
+  assert_eq!(list_groups(&app).await, vec!["Lab/Work"]);
+  commands::switch_workspace(app.state(), "default".into())
+    .await
+    .unwrap();
+  assert_eq!(list_groups(&app).await, vec!["QA", "QA/Deep", "Ops"]);
+  assert!(commands::delete_workspace(app.state(), work)
+    .await
+    .expect("delete workspace"));
+  // Deleting Work must not touch default's list.
+  assert_eq!(list_groups(&app).await, vec!["QA", "QA/Deep", "Ops"]);
+}
+
+#[tokio::test]
+async fn escaped_group_names_stay_one_level_across_rename_delete() {
+  let app = build_test_app();
+
+  // A subnet group typed as its display name is stored escaped: `\/` is part of
+  // the name, not a level separator.
+  commands::create_group(app.state(), "192.168.1.0\\/24".into())
+    .await
+    .expect("subnet group");
+  commands::create_group(app.state(), "Prod/192.168.1.0\\/24/Web".into())
+    .await
+    .expect("subnet sub-group");
+  assert_eq!(
+    list_groups(&app).await,
+    vec!["192.168.1.0\\/24", "Prod/192.168.1.0\\/24/Web"],
+    "the slash inside the name stays escaped (the parent is implied, not declared)"
+  );
+
+  // Plain text with the same shape normalizes to the same canonical path: a
+  // user who types `Prod / 10.0.0.0\/8` gets trimmed segments, kept escape.
+  let mut c = conn("c1", "Host One");
+  c.group = Some(" Prod / 10.0.0.0\\/8 ".into());
+  commands::save_connection(app.state(), c)
+    .await
+    .expect("save");
+  let conns = list_conns(&app).await;
+  assert_eq!(conns[0].group.as_deref(), Some("Prod/10.0.0.0\\/8"));
+
+  // Renaming the subnet group swaps the whole subtree; the escaped slash is
+  // not mistaken for a level boundary.
+  assert_eq!(
+    commands::rename_group(
+      app.state(),
+      "Prod/192.168.1.0\\/24".into(),
+      "Prod/10.0.0.0\\/8".into()
+    )
+    .await
+    .expect_err("collides with the connection's group"),
+    "group_path_exists"
+  );
+  assert!(commands::rename_group(
+    app.state(),
+    "Prod/192.168.1.0\\/24".into(),
+    "Prod/Lab".into()
+  )
+  .await
+  .expect("rename"));
+  assert_eq!(
+    list_groups(&app).await,
+    vec!["192.168.1.0\\/24", "Prod/Lab/Web"]
+  );
+
+  // Deleting a nested subnet group moves its members one level up — the parent
+  // is found on the unescaped separator only (a naive `rsplit_once('/')` would
+  // have taken the escaped slash and asked for `QA/192.168.2.0\`).
+  commands::create_group(app.state(), "QA/192.168.2.0\\/24".into())
+    .await
+    .expect("nested subnet");
+  assert!(
+    commands::delete_group(app.state(), "QA/192.168.2.0\\/24".into())
+      .await
+      .expect("delete")
+  );
+  assert_eq!(
+    list_groups(&app).await,
+    vec!["192.168.1.0\\/24", "Prod/Lab/Web"]
+  );
+
+  // Deleting the escaped top-level group leaves the escaped name intact for
+  // its connection, and empties the group itself.
+  let mut nested = conn("c2", "Host Two");
+  nested.group = Some("192.168.1.0\\/24".into());
+  commands::save_connection(app.state(), nested)
+    .await
+    .expect("save nested");
+  assert!(
+    commands::delete_group(app.state(), "192.168.1.0\\/24".into())
+      .await
+      .expect("delete top")
+  );
+  let conns = list_conns(&app).await;
+  assert_eq!(
+    conns.iter().find(|c| c.id == "c2").unwrap().group,
+    None,
+    "top-level delete ungroups, it does not strip only the prefix"
+  );
+}
+
 // ==================== Window config / keepalive / auto-record ====================
 
 #[tokio::test]

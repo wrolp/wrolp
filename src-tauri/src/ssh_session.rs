@@ -251,6 +251,8 @@ pub struct PersistedConnection {
 /// Envelope written to `connections.json`. Version history:
 /// - 1: encrypted format with `connections` array
 /// - 2: adds `workspaces`, `activeWorkspaceId`, per-connection `workspaceId`
+/// - 3: adds `groups` (explicitly declared group paths, ordered — empty groups
+///   and independent sibling order live here; older builds ignore the field)
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedFile {
   version: u8,
@@ -259,6 +261,8 @@ struct PersistedFile {
   #[serde(default = "default_workspace_id")]
   active_workspace_id: String,
   connections: Vec<PersistedConnection>,
+  #[serde(default)]
+  groups: Vec<GroupInfo>,
 }
 
 /// A named workspace grouping connections.
@@ -268,6 +272,18 @@ pub struct WorkspaceInfo {
   pub id: String,
   pub name: String,
   pub created_at: String,
+}
+
+/// An explicitly declared group inside a workspace. `groups` is an ordered list:
+/// a path listed here exists even with no connections (empty group), and the
+/// list order also drives the sibling display order (see `buildConnectionTree` in
+/// `src/lib/connectionTree.ts`). Groups implied only by connection paths are
+/// not stored here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupInfo {
+  pub path: String,
+  pub workspace_id: String,
 }
 
 impl PersistedConnection {
@@ -434,10 +450,11 @@ pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Res
   result
 }
 
-/// Serialize connections + workspace metadata to disk (v2 envelope).
+/// Serialize connections + workspace metadata to disk (v3 envelope).
 pub(crate) fn write_encrypted_connections(
   path: &std::path::Path,
   conns: &[ConnectionConfig],
+  groups: &[GroupInfo],
   workspaces: &[WorkspaceInfo],
   active_workspace_id: &str,
 ) -> Result<(), String> {
@@ -446,10 +463,11 @@ pub(crate) fn write_encrypted_connections(
     persisted.push(PersistedConnection::from_conn(c)?);
   }
   let file = PersistedFile {
-    version: 2,
+    version: 3,
     workspaces: workspaces.to_vec(),
     active_workspace_id: active_workspace_id.to_string(),
     connections: persisted,
+    groups: groups.to_vec(),
   };
   let content = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
   write_atomic(path, content.as_bytes()).map_err(|e| e.to_string())?;
@@ -1215,11 +1233,14 @@ pub struct AppState {
   /// `Some(temp_dir)` so they never touch the real user config.
   pub base_dir: Option<std::path::PathBuf>,
   /// Lock order (global, enforced by convention — never invert):
-  /// `connections` → `workspaces` → `active_workspace_id`.
+  /// `connections` → `groups` → `workspaces` → `active_workspace_id`.
   /// Every command that needs more than one of these must acquire them in
   /// this order; holding a later lock while taking an earlier one can deadlock
   /// against `persist_connections`.
   pub connections: StdMutex<Vec<ConnectionConfig>>,
+  /// Explicitly declared connection groups (ordered). Empty groups and the
+  /// independent sibling order live in this list; see `GroupInfo`.
+  pub groups: StdMutex<Vec<GroupInfo>>,
   /// Available workspaces (owned by this app instance).
   pub workspaces: StdMutex<Vec<WorkspaceInfo>>,
   /// Currently active workspace id.
@@ -1484,7 +1505,7 @@ impl AppState {
   /// anchor before calling this (always `Some`); `tauri::test` integration
   /// tests inject `Some(temp_dir)` so they never touch the real user config.
   pub fn new_with_base(db: DbConn, base_dir: Option<std::path::PathBuf>) -> Self {
-    let (connections, workspaces, active_workspace_id) =
+    let (connections, groups, workspaces, active_workspace_id) =
       get_initial_connections(base_dir.as_deref());
     let ai_config = crate::ai::load_ai_config_in(base_dir.as_deref()).ok();
     let local_terminals = get_initial_local_terminals(base_dir.as_deref());
@@ -1492,6 +1513,7 @@ impl AppState {
     Self {
       base_dir,
       connections: StdMutex::new(connections),
+      groups: StdMutex::new(groups),
       workspaces: StdMutex::new(workspaces),
       active_workspace_id: StdMutex::new(active_workspace_id),
       sessions: StdMutex::new(HashMap::new()),
@@ -1585,12 +1607,18 @@ pub fn local_terminals_path_in(base_dir: &std::path::Path) -> std::path::PathBuf
   base_dir.join("local_terminals.json")
 }
 
-/// Load initial connection list, workspaces, and active workspace id from config.
-/// Supports v2 (workspace-aware) and v1 (encrypted) formats, and transparently
-/// migrates legacy plaintext files by re-writing them in the v2 format.
-fn get_initial_connections(
-  base_dir: Option<&std::path::Path>,
-) -> (Vec<ConnectionConfig>, Vec<WorkspaceInfo>, String) {
+/// Load initial connection list, groups, workspaces, and active workspace id from
+/// config. Supports v3 (groups), v2 (workspace-aware) and v1 (encrypted) formats,
+/// and transparently migrates legacy plaintext files by re-writing them in the
+/// current format.
+type InitialState = (
+  Vec<ConnectionConfig>,
+  Vec<GroupInfo>,
+  Vec<WorkspaceInfo>,
+  String,
+);
+
+fn get_initial_connections(base_dir: Option<&std::path::Path>) -> InitialState {
   let path = base_dir
     .map(connections_path_in)
     .or_else(get_connections_path);
@@ -1602,7 +1630,12 @@ fn get_initial_connections(
     }
   }
   let default_ws = default_workspace();
-  (Vec::new(), vec![default_ws], "default".to_string())
+  (
+    Vec::new(),
+    Vec::new(),
+    vec![default_ws],
+    "default".to_string(),
+  )
 }
 
 fn default_workspace() -> WorkspaceInfo {
@@ -1613,10 +1646,8 @@ fn default_workspace() -> WorkspaceInfo {
   }
 }
 
-fn load_connections_content(
-  path: &std::path::Path,
-  content: &str,
-) -> (Vec<ConnectionConfig>, Vec<WorkspaceInfo>, String) {
+fn load_connections_content(path: &std::path::Path, content: &str) -> InitialState {
+  // v3: { "version": 3, ..., "groups": [{ "path", "workspaceId" }] }
   // v2: { "version": 2, "workspaces": [...], "activeWorkspaceId": "...", "connections": [...] }
   if let Ok(file) = serde_json::from_str::<PersistedFile>(content) {
     if file.version >= 2 {
@@ -1632,7 +1663,8 @@ fn load_connections_content(
       } else {
         file.workspaces
       };
-      return (out, workspaces, file.active_workspace_id);
+      // A v2 file has no `groups` field at all: serde's default leaves it empty.
+      return (out, file.groups, workspaces, file.active_workspace_id);
     }
     if file.version == 1 {
       // v1 → v2 migration: add a default workspace, assign legacy connections to it.
@@ -1650,11 +1682,12 @@ fn load_connections_content(
       for conn in &mut out {
         conn.workspace_id = Some("default".to_string());
       }
-      // Persist as v2 immediately.
-      if let Err(e) = write_encrypted_connections(path, &out, &[default_ws.clone()], "default") {
-        eprintln!("[connections] v1→v2 migration failed: {}", e);
+      // Persist as the current format immediately.
+      if let Err(e) = write_encrypted_connections(path, &out, &[], &[default_ws.clone()], "default")
+      {
+        eprintln!("[connections] v1→v3 migration failed: {}", e);
       }
-      return (out, vec![default_ws], "default".to_string());
+      return (out, Vec::new(), vec![default_ws], "default".to_string());
     }
   }
 
@@ -1664,14 +1697,19 @@ fn load_connections_content(
       conn.workspace_id = Some("default".to_string());
     }
     let default_ws = default_workspace();
-    if let Err(e) = write_encrypted_connections(path, &old, &[default_ws.clone()], "default") {
-      eprintln!("[connections] legacy→v2 migration failed: {}", e);
+    if let Err(e) = write_encrypted_connections(path, &old, &[], &[default_ws.clone()], "default") {
+      eprintln!("[connections] legacy→v3 migration failed: {}", e);
     }
-    return (old, vec![default_ws], "default".to_string());
+    return (old, Vec::new(), vec![default_ws], "default".to_string());
   }
 
   let default_ws = default_workspace();
-  (Vec::new(), vec![default_ws], "default".to_string())
+  (
+    Vec::new(),
+    Vec::new(),
+    vec![default_ws],
+    "default".to_string(),
+  )
 }
 
 #[cfg(test)]
@@ -1867,9 +1905,9 @@ mod vnc_via_tunnel_persist_tests {
     std::fs::create_dir_all(&dir).unwrap();
     let path = connections_path_in(&dir);
 
-    write_encrypted_connections(&path, &[cfg], &[default_workspace()], "default")
+    write_encrypted_connections(&path, &[cfg], &[], &[default_workspace()], "default")
       .expect("write encrypted connections");
-    let (loaded, _, _) = get_initial_connections(Some(&dir));
+    let (loaded, _, _, _) = get_initial_connections(Some(&dir));
     let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(loaded.len(), 1);
