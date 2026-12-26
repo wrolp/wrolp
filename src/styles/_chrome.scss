@@ -860,7 +860,8 @@ html[data-theme='dark'] .titlebar-btn {
   font-size: var(--fs-xs);
   font-weight: 600;
   color: $text-secondary;
-  text-transform: uppercase;
+  // No `text-transform: uppercase`: group names are user data and must keep
+  // their original casing (e.g. `myApp` must not render as `MYAPP`).
   // Relative tracking, so the header keeps its air when the 界面字号 knob moves.
   letter-spacing: 0.05em;
 

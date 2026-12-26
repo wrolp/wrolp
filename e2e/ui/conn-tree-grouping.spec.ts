@@ -55,6 +55,24 @@ test('renders nested groups as a tree with subtree counts', async ({ page }) => 
   await expect(page.locator('.conn-name')).toHaveText(['East One', 'Web One', 'West One', 'Loose'])
 })
 
+test('group names keep their original casing', async ({ page }) => {
+  await boot(page, [
+    {
+      id: 'm1',
+      name: 'Camel',
+      host: '10.0.1.1',
+      port: 22,
+      username: 'root',
+      group: 'myApp/ProdEast',
+    },
+  ])
+
+  // The header renders user data verbatim, not an uppercase label.
+  await expect(page.locator('.conn-group-name')).toHaveText(['Local', 'myApp', 'ProdEast'])
+  const name = groupHeader(page, 'ProdEast').locator('.conn-group-name')
+  expect(await name.evaluate((el) => getComputedStyle(el).textTransform)).toBe('none')
+})
+
 test('collapsing a parent hides its descendants and expanding restores them', async ({ page }) => {
   await boot(page)
 
