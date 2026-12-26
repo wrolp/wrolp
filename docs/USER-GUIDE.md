@@ -639,7 +639,7 @@ Current default shortcuts:
 - **Minimal mode** (`Ctrl+Shift+Z`): hides titlebar, activity rail, sidebar, tab bar, panel and bottom status bar, leaving only the terminal; exit minimal mode to restore.
 - **Bottom status bar**: toggleable in Settings; shows connection state, terminal dimensions, recording indicator and available updates.
 - **Theme & language**: `Settings → Appearance` switches light/dark theme, language, terminal palette, accent color and terminal fonts.
-- **Tray icon**: closing the main window hides to tray by default (rather than quitting).
+- **Tray icon**: on by default and switchable in Settings; closing the main window hides to tray (with its live sessions) while the icon is shown, and quits when it is hidden. The tray menu offers show/hide the window, hide the tray icon itself (with a confirmation pointing back to Settings), switch to any open session, reopen a recently used connection or local terminal, and quit (with a confirmation).
 - **Window state persistence**: position, size, and opacity are restored after restart.
 - **Auto-updater**: prompts to download & install when a new version is detected (a real pubkey must be configured before shipping — see `README`).
 
