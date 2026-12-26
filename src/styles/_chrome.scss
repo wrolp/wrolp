@@ -848,7 +848,8 @@ html[data-theme='dark'] .titlebar-btn {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 4px 8px 2px;
+  // `--depth` is set inline by the tree rows; 0 keeps the original padding.
+  padding: 4px 8px 2px calc(8px + var(--depth, 0) * 14px);
 
   .collapse-chevron {
     margin-right: 2px;
@@ -1143,7 +1144,7 @@ html[data-theme='dark'] .titlebar-btn {
 
 .connection-item {
   &.indented {
-    padding-left: 24px;
+    padding-left: calc(8px + var(--depth, 1) * 14px);
   }
 
   // Drag-and-drop visual feedback
@@ -1156,6 +1157,29 @@ html[data-theme='dark'] .titlebar-btn {
     border-bottom: 2px solid var(--border-focus);
     padding-bottom: 4px;
   }
+
+  // The locate button's flash: a wash that fades out over the same 1600ms the
+  // row keeps its `.located` class (ConnectionManager.LOCATE_FLASH_MS).
+  &.located {
+    animation: conn-locate-flash 1.6s ease-out;
+  }
+}
+
+@keyframes conn-locate-flash {
+  0% {
+    background: rgba($accent, 0.38);
+  }
+  100% {
+    background: transparent;
+  }
+}
+
+// Keyboard navigation: rows are focusable (`tabIndex` roving) so arrows can
+// move along the tree — the ring has to be visible on both row kinds.
+.conn-group-header:focus-visible,
+.connection-item:focus-visible {
+  outline: 1px solid var(--border-focus);
+  outline-offset: -1px;
 }
 
 // SSH tunnels rendered as children of a connection. The action buttons stay
@@ -1171,7 +1195,9 @@ html[data-theme='dark'] .titlebar-btn {
   display: flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 12px 2px 36px;
+  // The wrapper `.conn-tunnels` carries the connection's tree depth; a tunnel
+  // sits 12px to the right of its connection row.
+  padding: 2px 12px 2px calc(20px + var(--depth, 1) * 14px);
   font-size: var(--fs-xs);
   color: $text-muted;
   cursor: pointer;

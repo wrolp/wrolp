@@ -23,6 +23,7 @@ import { focusTerminal } from './Terminal'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
 import { isDismissKey } from '../lib/keybindings'
+import { groupDisplayPath } from '../lib/connectionTree'
 
 /**
  * Modal overlay that portals into <body>.
@@ -1101,7 +1102,7 @@ export const CommandListPanel: React.FC<CommandListPanelProps> = ({
       if (items.length > 0) {
         groups.push({
           id: c.id,
-          title: c.group ? `${c.group} / ${c.name}` : c.name,
+          title: c.group ? `${groupDisplayPath(c.group)} / ${c.name}` : c.name,
           items,
           empty: false,
         })
@@ -2723,7 +2724,10 @@ export const CommandListPanel: React.FC<CommandListPanelProps> = ({
                         <option value={editingConnectionId}>{t('snippetGroupUnknown')}</option>
                       )}
                       {groupConnections(connections).map(({ group, items }) => (
-                        <optgroup key={group || '__ungrouped__'} label={group || t('ungrouped')}>
+                        <optgroup
+                          key={group || '__ungrouped__'}
+                          label={group ? groupDisplayPath(group) : t('ungrouped')}
+                        >
                           {items.map((c) => (
                             <option key={c.id} value={c.id}>
                               {c.name}

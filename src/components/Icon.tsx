@@ -106,6 +106,10 @@ export type IconName =
   | 'statusDot'
   // The pane header's recording control: a record button, not a status pip.
   | 'recordButton'
+  // Sidebar tree: the "show me where the open connection is" crosshair.
+  | 'locate'
+  // Declaring an empty group / a sub-group.
+  | 'folderPlus'
 
 const PATHS: Record<IconName, ReactNode> = {
   // lucide: refresh-cw
@@ -135,6 +139,14 @@ const PATHS: Record<IconName, ReactNode> = {
   // lucide: folder
   folder: (
     <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+  ),
+  // lucide: folder-plus — declare an (empty) group / a sub-group
+  folderPlus: (
+    <>
+      <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+      <path d="M12 10v6" />
+      <path d="M9 13h6" />
+    </>
   ),
   // lucide: folder-up (the toolbar's "parent directory" action)
   folderUp: (
@@ -603,6 +615,15 @@ const PATHS: Record<IconName, ReactNode> = {
   ),
   // lucide: check
   check: <path d="M20 6 9 17l-5-5" />,
+  // lucide: locate-fixed — a crosshair over the target, for "show me where the
+  // open connection sits in the tree".
+  locate: (
+    <>
+      <circle cx="12" cy="12" r="7" />
+      <circle cx="12" cy="12" r="2" />
+      <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
+    </>
+  ),
   // lucide: server
   server: (
     <>

@@ -160,6 +160,7 @@ import {
   renameWorkspace,
   switchWorkspace,
   listConnections,
+  listGroups,
   recordConnectionUsed,
   recordLocalTerminalUsed,
   listRecentConnections,
@@ -289,6 +290,12 @@ import {
 } from './lib/themeStore'
 import type { Motion, TerminalPalette, ThemeMode } from './lib/themeStore'
 import { ACCENT_PRESETS } from './lib/accentPresets'
+import {
+  collectGroupPaths,
+  migrateLegacyCollapsedKeys,
+  replaceWorkspaceCollapsedKeys,
+  workspaceCollapsedKeys,
+} from './lib/connectionTree'
 import './styles/App.scss'
 
 // Global connection cache
@@ -2358,6 +2365,9 @@ export default function App() {
   const [newConnectionRequested, setNewConnectionRequested] = useState(false)
   const clearNewConnectionRequest = useCallback(() => setNewConnectionRequested(false), [])
   const [connections, setConnections] = useState<ConnectionConfig[]>([])
+  // The active workspace's explicitly declared group paths, in list order
+  // (empty groups + independent sibling order — see connectionTree.ts).
+  const [groups, setGroups] = useState<string[]>([])
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([])
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>('default')
   const [localTerminals, setLocalTerminals] = useState<LocalTerminalEntry[]>([])
@@ -3603,7 +3613,13 @@ export default function App() {
   } = useTheme()
   const isLightTheme = resolvedTheme === 'light'
   const [aiInputHeight, setAiInputHeight] = useState(0)
+  // Persisted form of the collapse state: `"<workspaceId>\u0000<group path>"`
+  // entries (see connectionTree.ts), so each workspace remembers its own folds.
   const [collapsedGroups, setCollapsedGroups] = useState<string[]>([])
+  // When window.json and the workspace list have both arrived, legacy (unscoped)
+  // collapse keys are bound to the active workspace — see the migration effect.
+  const [windowConfigLoaded, setWindowConfigLoaded] = useState(false)
+  const [workspacesLoaded, setWorkspacesLoaded] = useState(false)
   const [autoRecord, setAutoRecordState] = useState(false)
   // SSH keepalive settings (Settings page). Read on startup, persisted to
   // window.json so future connect() calls in Rust pick them up.
@@ -3697,10 +3713,19 @@ export default function App() {
         .catch(() => {})
     }, 400)
   }, [])
-  // Persist collapsed connection-group state (debounced).
+  // Persist collapsed connection-group state (debounced). The persisted list
+  // carries every workspace's slice (`"<workspaceId>\u0000<key>"`); the sidebar
+  // hands over only the active workspace's keys, so only that slice is swapped.
   const collapsedGroupsSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const activeWorkspaceIdRef = useRef(activeWorkspaceId)
+  activeWorkspaceIdRef.current = activeWorkspaceId
   const handleCollapsedGroupsChange = useCallback((value: string[]) => {
-    setCollapsedGroups(value)
+    const next = replaceWorkspaceCollapsedKeys(
+      collapsedGroupsRef.current,
+      activeWorkspaceIdRef.current,
+      value,
+    )
+    setCollapsedGroups(next)
     if (collapsedGroupsSaveTimer.current) clearTimeout(collapsedGroupsSaveTimer.current)
     collapsedGroupsSaveTimer.current = setTimeout(() => {
       const win = getCurrentWindow()
@@ -3714,12 +3739,26 @@ export default function App() {
             maximized,
             opacity: opacityRef.current,
             aiInputHeight: aiInputHeightRef.current,
-            collapsedGroups: value,
+            collapsedGroups: next,
           }),
         )
         .catch(() => {})
     }, 400)
   }, [])
+  // The collapse state the sidebar works with: just the active workspace's keys.
+  const activeCollapsedGroups = useMemo(
+    () => workspaceCollapsedKeys(collapsedGroups, activeWorkspaceId),
+    [collapsedGroups, activeWorkspaceId],
+  )
+  // Pre-scoping builds wrote bare keys. Bind them to the workspace that was
+  // active when they were read, once both halves (window config + workspace
+  // list) have landed; afterwards every entry carries its own scope.
+  const collapsedMigrated = useRef(false)
+  useEffect(() => {
+    if (!windowConfigLoaded || !workspacesLoaded || collapsedMigrated.current) return
+    collapsedMigrated.current = true
+    setCollapsedGroups((all) => migrateLegacyCollapsedKeys(all, activeWorkspaceIdRef.current))
+  }, [windowConfigLoaded, workspacesLoaded])
   // Auto-record Sessions toggle (Settings). Persists to window.json so future
   // connect() calls in Rust pick it up.
   const handleAutoRecordChange = useCallback((enabled: boolean) => {
@@ -4630,6 +4669,7 @@ export default function App() {
         }
       })
       .catch(() => {})
+      .finally(() => setWindowConfigLoaded(true))
     getKeepalive()
       .then((k) => {
         setKeepaliveInterval(k.interval)
@@ -4773,9 +4813,12 @@ export default function App() {
 
   const loadConnections = async () => {
     try {
-      const conns = await listConnections()
+      // The declared groups are part of the same snapshot: an empty group exists
+      // only in that list, and dropping the refresh would make it vanish.
+      const [conns, groupPaths] = await Promise.all([listConnections(), listGroups()])
       cachedConnections = conns
       setConnections(conns)
+      setGroups(groupPaths)
     } catch (err) {
       console.error('Failed to load connections:', err)
       // Keep the sidebar showing the last known list instead of blanking it.
@@ -4788,6 +4831,7 @@ export default function App() {
       const data = await listWorkspaces()
       setWorkspaces(data.workspaces)
       setActiveWorkspaceId(data.activeWorkspaceId)
+      setWorkspacesLoaded(true)
     } catch (err) {
       console.error('Failed to load workspaces:', err)
       toastErrorOnce(t('workspacesLoadFailed', { err: errorText(err) }))
@@ -7490,9 +7534,7 @@ export default function App() {
   // has to refresh that column.
   const networkPanelNode = (
     <NetworkScanPanel
-      existingGroups={Array.from(
-        new Set(connections.map((c) => c.group?.trim()).filter((g): g is string => !!g)),
-      )}
+      existingGroups={collectGroupPaths(connections, groups)}
       onSaved={handleConnectionChange}
     />
   )
@@ -10280,9 +10322,13 @@ export default function App() {
               }
               onOpenLocalDir={handleOpenLocalDir}
               onLocalTerminalsChanged={reloadLocalTerminals}
-              collapsedGroups={collapsedGroups}
+              collapsedGroups={activeCollapsedGroups}
               onCollapsedGroupsChange={handleCollapsedGroupsChange}
+              groups={groups}
               filter={navFilter}
+              onClearFilter={() => setNavQuery('')}
+              onToast={(text) => setToast({ kind: 'success', text })}
+              activeConnectionId={activeSnippetConnectionId}
               tunnels={tunnels}
               onStartTunnel={handleStartTunnel}
               onRemoveTunnel={handleRemoveTunnel}

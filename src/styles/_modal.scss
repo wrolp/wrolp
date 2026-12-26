@@ -1188,3 +1188,33 @@ input[type='password']::-ms-clear {
     }
   }
 }
+
+// Group path editor: an input whose suggestions are full group paths, indented
+// by level so the tree shape is readable before saving.
+.group-path-combo {
+  position: relative;
+
+  .serial-port-suggestions {
+    max-height: 220px;
+  }
+
+  .group-path-option {
+    flex-direction: row;
+    align-items: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .group-path-none {
+    color: $text-secondary;
+  }
+}
+
+// Rename dialog: the fixed parent path sits above the single-segment input.
+.group-rename-parent {
+  margin-bottom: 8px;
+  font-size: var(--fs-sm);
+  color: $text-secondary;
+  word-break: break-all;
+}

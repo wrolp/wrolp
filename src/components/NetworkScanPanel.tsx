@@ -5,6 +5,7 @@ import type { ConnectionConfig, IcmpScanResult, ScanResult } from '../types'
 import { icmpScan, scanNetwork, saveConnection, udpScan } from '../commands'
 import { useI18n } from '../i18n'
 import { Icon } from './Icon'
+import { groupDisplayPath, joinGroupPath } from '../lib/connectionTree'
 
 interface NetworkScanPanelProps {
   /** Groups offered by the group dropdown. */
@@ -255,9 +256,11 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
       // Only SSH has a sensible default login to guess.
       username: kind === 'ssh' ? 'root' : '',
       kind,
-      group: group.trim() || undefined,
+      // The "new group" box is a name (a `/` in it belongs to the name); a
+      // path picked from the dropdown is already canonical.
+      group: groupMode === 'new' ? joinGroupPath(null, group) : group.trim() || undefined,
     }),
-    [group],
+    [group, groupMode],
   )
 
   const handleAdd = async (r: ScanResult) => {
@@ -365,7 +368,7 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
                 <option value="">{t('noGroup')}</option>
                 {existingGroups.map((g) => (
                   <option key={g} value={g}>
-                    {g}
+                    {groupDisplayPath(g)}
                   </option>
                 ))}
                 <option value="__new__">{t('newGroup')}</option>

@@ -20,6 +20,8 @@ import {
   reorderConnections,
   renameGroup,
   deleteGroup,
+  createGroup,
+  reorderGroups,
   getLocalTerminals,
   saveLocalTerminals,
   listWslDistros,
@@ -35,6 +37,27 @@ import { shellIconName } from '../lib/shellIcon'
 import { useI18n } from '../i18n'
 import type { TranslationKey } from '../i18n/en'
 import { ClearableInput } from './ClearableInput'
+import { copyText } from '../lib/clipboard'
+import {
+  buildConnectionTree,
+  collectGroupPaths,
+  flattenConnectionTree,
+  groupBaseName,
+  groupDisplayPath,
+  groupParentPath,
+  groupPathChain,
+  isValidGroupPath,
+  isValidGroupSegment,
+  joinGroupPath,
+  MAX_GROUP_DEPTH,
+  normalizeGroupPath,
+  planConnectionMove,
+  planGroupDrop,
+  remapCollapsedOnDelete,
+  rewriteCollapsedPrefix,
+  splitGroupSegments,
+  unescapeGroupName,
+} from '../lib/connectionTree'
 
 interface ConnectionManagerProps {
   connections: ConnectionConfig[]
@@ -62,6 +85,9 @@ interface ConnectionManagerProps {
   onLocalTerminalsChanged?: () => void
   collapsedGroups?: string[]
   onCollapsedGroupsChange?: (value: string[]) => void
+  /** The active workspace's explicitly declared group paths, in list order —
+   *  empty groups and the independent sibling order (see `buildConnectionTree`). */
+  groups?: string[]
   /**
    * The nav column's single filter box. It narrows both the connection list and
    * the local-terminal entries; there was no text search on either before, which
@@ -69,6 +95,12 @@ interface ConnectionManagerProps {
    * panel. Raw text — matching is case-insensitive, display is not.
    */
   filter?: string
+  /** Dropping the filter (the locate button clears it when it hides the target). */
+  onClearFilter?: () => void
+  /** Short success message the sidebar cannot render inline (e.g. "path copied"). */
+  onToast?: (text: string) => void
+  /** Connection of the focused terminal tab, if any — what the locate button reveals. */
+  activeConnectionId?: string | null
   /** Active SSH tunnels, used to mark saved definitions as running. */
   tunnels?: TunnelInfo[]
   /** Start a saved tunnel definition (opens/auto-connects a tab if needed). */
@@ -95,6 +127,14 @@ const SHELL_PRESETS: { value: string; labelKey: TranslationKey }[] = [
 
 const UNGROUPED = '__ungrouped__'
 
+/** How long the locate button's flash class stays on the row (matches CSS). */
+const LOCATE_FLASH_MS = 1600
+
+/** Cap indentation so six levels don't squeeze the name out of a 264px column. */
+function depthStyle(depth: number): React.CSSProperties {
+  return { '--depth': Math.min(Math.max(depth, 0), MAX_GROUP_DEPTH) } as React.CSSProperties
+}
+
 /**
  * The nav column's filter predicate. `q` is lower-cased by the caller so the
  * work is not redone per row.
@@ -104,9 +144,13 @@ const UNGROUPED = '__ungrouped__'
  * only ever rendered from whatever survived.
  */
 function matchesFilter(conn: ConnectionConfig, q: string): boolean {
-  return [conn.name, conn.host, conn.username, conn.group].some((field) =>
-    field?.toLowerCase().includes(q),
-  )
+  return [
+    conn.name,
+    conn.host,
+    conn.username,
+    conn.group,
+    conn.group ? groupDisplayPath(conn.group) : undefined,
+  ].some((field) => field?.toLowerCase().includes(q))
 }
 
 export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
@@ -129,7 +173,11 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
   onLocalTerminalsChanged,
   collapsedGroups = [],
   onCollapsedGroupsChange,
+  groups = [],
   filter = '',
+  onClearFilter,
+  onToast,
+  activeConnectionId,
   tunnels = [],
   onStartTunnel,
   onRemoveTunnel,
@@ -161,9 +209,20 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
     group: string
   } | null>(null)
   // In-app rename dialog (the native `window.prompt` looked like an OS popup in
-  // the WebView and cannot be themed). `error` is a backend/validation message.
+  // the WebView and cannot be themed). A nested group only edits its own last
+  // segment; `parentPath` is fixed and shown as the prefix. `error` is a
+  // validation/backend message.
   const [groupRename, setGroupRename] = useState<{
-    oldName: string
+    oldPath: string
+    parentPath: string
+    value: string
+    error: string
+  } | null>(null)
+  // "New group" dialog. A declared group exists even with no connections, so
+  // this is the only way to create an empty folder (a connection editor's path
+  // input declares the group lazily through the connection instead).
+  const [groupCreate, setGroupCreate] = useState<{
+    parentPath: string
     value: string
     error: string
   } | null>(null)
@@ -179,6 +238,12 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
   const [tfRemotePort, setTfRemotePort] = useState('')
   const [tfName, setTfName] = useState('')
   const [tunnelStarting, setTunnelStarting] = useState(false)
+  // Keyboard navigation: which row is the roving Tab stop (null → first row).
+  const [focusKey, setFocusKey] = useState<string | null>(null)
+  // The connection row the locate button flashed; cleared when the flash ends.
+  const [locatedConnId, setLocatedConnId] = useState<string | null>(null)
+  // Bumped on every locate so clicking again re-runs the scroll/flash effect.
+  const [locateNonce, setLocateNonce] = useState(0)
 
   // The shell's "new connection" ask (Home's CTA, the palette). The form lives
   // here, so the ask is a flag turned into the same modal the panel's own "+"
@@ -193,105 +258,83 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
     onNewConnectionOpened?.()
   }, [openNewConnection, onNewConnectionOpened])
 
-  // Drag-and-drop state
+  // Drag-and-drop state. `group` is the normalized full path; undefined means
+  // the connection is ungrouped (or the dragged item is a group subtree).
   const dragDataRef = useRef<{
     type: 'connection' | 'group'
     id?: string
-    group: string
+    group?: string
   } | null>(null)
   const [dragOverTarget, setDragOverTarget] = useState<{
-    key: string // 'conn:<id>' | 'group:<key>' | 'group-end:<key>'
+    key: string // 'conn:<id>' | 'group:<path>' | 'group:__ungrouped__'
     position: 'before' | 'after'
   } | null>(null)
 
-  const groupOf = (conn: ConnectionConfig) => conn.group?.trim() || UNGROUPED
-
-  /**
-   * Compute the new full order of connection IDs (and any group changes)
-   * after a drag-and-drop operation, then persist via reorder_connections.
-   */
-  const handleDrop = useCallback(
-    async (
-      dropType: 'connection' | 'group' | 'group-end',
-      dropConnId: string | undefined,
-      dropGroup: string,
-      dropPosition: 'before' | 'after',
-    ) => {
-      const drag = dragDataRef.current
-      if (!drag) return
-
-      const allConns = [...connections]
-      const groupUpdates: Record<string, string> = {}
-
-      if (drag.type === 'connection') {
-        const dragConn = allConns.find((c) => c.id === drag.id)
-        if (!dragConn) return
-
-        // Remove dragged connection from the list
-        const filtered = allConns.filter((c) => c.id !== drag.id)
-
-        // If group changed, queue a group update
-        if (drag.group !== dropGroup) {
-          groupUpdates[drag.id!] = dropGroup === UNGROUPED ? '' : dropGroup
-        }
-
-        let insertIdx: number
-        if (dropType === 'group') {
-          // Drop on group header → add to end of that group
-          const groupConns = filtered.filter((c) => groupOf(c) === dropGroup)
-          if (groupConns.length === 0) {
-            insertIdx = filtered.length // empty group → end of list
-          } else {
-            const lastInGroup = groupConns[groupConns.length - 1]
-            insertIdx = filtered.findIndex((c) => c.id === lastInGroup.id) + 1
-          }
-        } else {
-          // Drop on a connection item
-          const dropIdx = filtered.findIndex((c) => c.id === dropConnId)
-          if (dropIdx < 0) return
-          insertIdx = dropPosition === 'after' ? dropIdx + 1 : dropIdx
-        }
-
-        filtered.splice(insertIdx, 0, dragConn)
-
-        const orderedIds = filtered.map((c) => c.id)
-        await reorderConnections(
-          orderedIds,
-          Object.keys(groupUpdates).length > 0 ? groupUpdates : undefined,
-        )
-      } else if (drag.type === 'group' && dropType === 'group') {
-        // Reordering whole groups — move all of dragGroup before/after dropGroup
-        if (drag.group === dropGroup) return
-
-        const dragGroupConns = allConns.filter((c) => groupOf(c) === drag.group)
-        if (dragGroupConns.length === 0) return
-
-        const remaining = allConns.filter((c) => groupOf(c) !== drag.group)
-
-        // Find the first connection of dropGroup in remaining
-        const firstDropIdx = remaining.findIndex((c) => groupOf(c) === dropGroup)
-        if (firstDropIdx < 0) {
-          // Drop group doesn't exist in remaining → append to end
-          remaining.push(...dragGroupConns)
-          const orderedIds = remaining.map((c) => c.id)
-          await reorderConnections(orderedIds)
-        } else {
-          const insertIdx = dropPosition === 'after' ? firstDropIdx + 1 : firstDropIdx
-          const newOrder = [
-            ...remaining.slice(0, insertIdx),
-            ...dragGroupConns,
-            ...remaining.slice(insertIdx),
-          ]
-          const orderedIds = newOrder.map((c) => c.id)
-          await reorderConnections(orderedIds)
-        }
-      }
-
+  const persistMovePlan = useCallback(
+    async (plan: { orderedIds: string[]; groupUpdates: Record<string, string> } | null) => {
       dragDataRef.current = null
       setDragOverTarget(null)
+      if (!plan) return
+      const updates = plan.groupUpdates
+      await reorderConnections(
+        plan.orderedIds,
+        Object.keys(updates).length > 0 ? updates : undefined,
+      )
       onConnectionChange()
     },
-    [connections, onConnectionChange],
+    [onConnectionChange],
+  )
+
+  /** Drop a connection onto a connection row (before/after) or a group header. */
+  const handleDropConnection = useCallback(
+    async (
+      target:
+        | { kind: 'connection'; connId: string; position: 'before' | 'after' }
+        | { kind: 'group'; groupPath: string | undefined },
+    ) => {
+      const drag = dragDataRef.current
+      if (!drag || drag.type !== 'connection' || !drag.id) {
+        dragDataRef.current = null
+        setDragOverTarget(null)
+        return
+      }
+      await persistMovePlan(planConnectionMove(connections, drag.id, target))
+    },
+    [connections, persistMovePlan],
+  )
+
+  /** Drop a group subtree before/after another group header.
+   *
+   * A group drag never reorders connections: the group list is its own order,
+   * so the backend gets a cross-parent rename (when the parent changes) plus
+   * the complete new path order (`reorder_groups`). */
+  const handleDropGroup = useCallback(
+    async (targetPath: string, position: 'before' | 'after') => {
+      const drag = dragDataRef.current
+      if (!drag || drag.type !== 'group' || !drag.group) {
+        dragDataRef.current = null
+        setDragOverTarget(null)
+        return
+      }
+      const plan = planGroupDrop(connections, groups, drag.group, targetPath, position)
+      dragDataRef.current = null
+      setDragOverTarget(null)
+      if (!plan) return
+      try {
+        if (plan.move) {
+          await renameGroup(plan.move.from, plan.move.to)
+          // A collapse key of the moved subtree follows its new path.
+          onCollapsedGroupsChange?.(
+            rewriteCollapsedPrefix(collapsedGroups, plan.move.from, plan.move.to),
+          )
+        }
+        await reorderGroups(plan.orderedPaths)
+      } catch (e) {
+        onError?.(String(e))
+      }
+      onConnectionChange()
+    },
+    [connections, groups, collapsedGroups, onCollapsedGroupsChange, onConnectionChange, onError],
   )
 
   /** Determine before/after based on cursor Y relative to element center */
@@ -311,26 +354,53 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
     onMouseLeave,
   } = useCustomScrollbar()
 
-  // Group connections by `group` field, preserving insertion order
-  const grouped = useMemo(() => {
+  // Filter first, then derive the tree from what survived: ancestor nodes stay
+  // alive as long as a descendant matched, and a group's count becomes the
+  // number of matching connections below it.
+  const filteredConnections = useMemo(() => {
     const q = filter.toLowerCase()
-    const map = new Map<string, ConnectionConfig[]>()
-    for (const conn of connections) {
-      if (q && !matchesFilter(conn, q)) continue
-      const key = conn.group?.trim() || UNGROUPED
-      if (!map.has(key)) map.set(key, [])
-      map.get(key)!.push(conn)
-    }
-    return Array.from(map.entries())
+    return q ? connections.filter((conn) => matchesFilter(conn, q)) : connections
   }, [connections, filter])
+  // Declared groups (incl. empty ones) shape the tree only outside a search: a
+  // group with no matching connection is noise while filtering, so there the
+  // tree is derived from the matches alone.
+  const tree = useMemo(
+    () => buildConnectionTree(filteredConnections, filter ? undefined : groups),
+    [filteredConnections, filter, groups],
+  )
 
   // While filtering, group collapse state is ignored: a hidden match is worse
   // than an unexpectedly open group, and the user's own collapse choices are
   // untouched the moment the box clears. Same rule the command drawer uses.
   const searching = filter.length > 0
+  const visibleBlocks = useMemo(
+    () => flattenConnectionTree(tree, collapsedGroups, searching),
+    [tree, collapsedGroups, searching],
+  )
+  const ungroupedCollapsed = !searching && collapsedGroups.includes(UNGROUPED)
   // The header count is what is actually in the list below it, so a filter that
   // halves the list halves the number instead of leaving "12" over three rows.
-  const shownCount = grouped.reduce((n, [, conns]) => n + conns.length, 0)
+  const shownCount = filteredConnections.length
+
+  // Row keys in DOM order, only what is on screen (a collapsed group contributes
+  // just its header). Drives the roving tab stop and the arrow keys.
+  const rowKeys = useMemo(() => {
+    // No named groups at all: the flat list has no headers.
+    if (tree.roots.length === 0) return filteredConnections.map((c) => `conn:${c.id}`)
+    const keys: string[] = []
+    for (const block of visibleBlocks) {
+      keys.push(`group:${block.node.path}`)
+      for (const conn of block.connections) keys.push(`conn:${conn.id}`)
+    }
+    if (tree.ungrouped.length > 0) {
+      keys.push(`group:${UNGROUPED}`)
+      if (!ungroupedCollapsed) for (const conn of tree.ungrouped) keys.push(`conn:${conn.id}`)
+    }
+    return keys
+  }, [tree, visibleBlocks, ungroupedCollapsed, filteredConnections])
+  // Roving tabindex: one row is in the Tab order; arrows move it. A key whose
+  // row went away (group collapsed, connection deleted) falls back to row one.
+  const tabbableKey = focusKey && rowKeys.includes(focusKey) ? focusKey : (rowKeys[0] ?? null)
 
   const toggleGroup = (key: string) => {
     const next = collapsedGroups.includes(key)
@@ -338,6 +408,101 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
       : [...collapsedGroups, key]
     onCollapsedGroupsChange?.(next)
   }
+
+  /**
+   * Arrow-key navigation over the visible rows (Up/Down/Home/End), fold/unfold
+   * with Left/Right, Enter/Space to activate — same as clicking the row. The
+   * `+` button inside a header keeps its own keys (`target !== row` bails).
+   */
+  const handleListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement
+    const row = target.closest<HTMLElement>('[data-row-key]')
+    if (!row || target !== row || !listRef.current?.contains(row)) return
+    const rows = Array.from(listRef.current.querySelectorAll<HTMLElement>('[data-row-key]'))
+    const idx = rows.indexOf(row)
+    if (idx < 0) return
+    const key = row.dataset.rowKey ?? ''
+    const isGroup = key.startsWith('group:')
+    const path = isGroup ? key.slice('group:'.length) : ''
+    const expanded = row.getAttribute('aria-expanded') === 'true'
+
+    switch (e.key) {
+      case 'ArrowDown':
+        e.preventDefault()
+        rows[Math.min(idx + 1, rows.length - 1)]?.focus()
+        break
+      case 'ArrowUp':
+        e.preventDefault()
+        rows[Math.max(idx - 1, 0)]?.focus()
+        break
+      case 'Home':
+        e.preventDefault()
+        rows[0]?.focus()
+        break
+      case 'End':
+        e.preventDefault()
+        rows[rows.length - 1]?.focus()
+        break
+      case 'ArrowRight':
+        if (!isGroup) break
+        e.preventDefault()
+        // Expanded: step into the first child. Collapsed: open in place.
+        if (expanded) rows[idx + 1]?.focus()
+        else toggleGroup(path)
+        break
+      case 'ArrowLeft':
+        e.preventDefault()
+        if (isGroup) {
+          if (expanded) toggleGroup(path)
+          else if (path !== UNGROUPED) {
+            const parent = groupParentPath(path)
+            if (parent) rows.find((r) => r.dataset.rowKey === `group:${parent}`)?.focus()
+          }
+        } else {
+          // A connection folds back to its group header (or Ungrouped for one).
+          const conn = filteredConnections.find((c) => c.id === key.slice('conn:'.length))
+          const groupPath = normalizeGroupPath(conn?.group)
+          rows.find((r) => r.dataset.rowKey === `group:${groupPath ?? UNGROUPED}`)?.focus()
+        }
+        break
+      case 'Enter':
+      case ' ':
+        // Same as clicking the row: a header toggles, a connection opens.
+        e.preventDefault()
+        row.click()
+        break
+    }
+  }
+
+  /**
+   * Reveal the focused tab's connection: drop a filter that hides it, open every
+   * ancestor group, then scroll its row into view and flash it.
+   */
+  const locateActiveConnection = () => {
+    const conn = activeConnectionId
+      ? connections.find((c) => c.id === activeConnectionId)
+      : undefined
+    if (!conn) return
+    if (filter) onClearFilter?.()
+    const path = normalizeGroupPath(conn.group)
+    const keepOpen = path ? groupPathChain(path) : [UNGROUPED]
+    const next = collapsedGroups.filter((k) => !keepOpen.includes(k))
+    if (next.length !== collapsedGroups.length) onCollapsedGroupsChange?.(next)
+    setLocatedConnId(conn.id)
+    setLocateNonce((n) => n + 1)
+  }
+
+  // Scroll the located row into view and let the flash expire. `locateNonce`
+  // reruns this when the same connection is located again.
+  useEffect(() => {
+    if (!locatedConnId) return
+    const el = listRef.current?.querySelector<HTMLElement>(
+      `.connection-item[data-conn-id="${locatedConnId}"]`,
+    )
+    el?.scrollIntoView({ block: 'center' })
+    const timer = setTimeout(() => setLocatedConnId(null), LOCATE_FLASH_MS)
+    return () => clearTimeout(timer)
+  }, [locatedConnId, locateNonce, listRef])
 
   const handleEdit = (conn: ConnectionConfig) => {
     setEditing(conn)
@@ -448,34 +613,116 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
     }
   }
 
-  const openGroupRename = (oldName: string) => {
+  const openGroupRename = (path: string) => {
     setGroupContextMenu(null)
-    setGroupRename({ oldName, value: oldName, error: '' })
+    setGroupRename({
+      oldPath: path,
+      parentPath: groupParentPath(path) ?? '',
+      // The box edits one level's *name*: show it unescaped, so a subnet group
+      // reads "192.168.1.0/24" instead of its stored "192.168.1.0\/24".
+      value: unescapeGroupName(groupBaseName(path)),
+      error: '',
+    })
   }
 
   const submitGroupRename = async () => {
     if (!groupRename) return
-    const newName = groupRename.value.trim()
-    if (!newName) {
+    const { oldPath, parentPath, value } = groupRename
+    const segment = value.trim()
+    if (!segment) {
       setGroupRename({ ...groupRename, error: t('groupNameRequired') })
       return
     }
-    if (newName === groupRename.oldName) {
+    if (!isValidGroupSegment(segment)) {
+      setGroupRename({ ...groupRename, error: t('groupPathInvalid') })
+      return
+    }
+    const newPath = joinGroupPath(parentPath, segment)
+    if (!newPath || !isValidGroupPath(newPath)) {
+      setGroupRename({ ...groupRename, error: t('groupPathInvalid') })
+      return
+    }
+    if (newPath === oldPath) {
       setGroupRename(null)
       return
     }
+    // The side only sees the active workspace's connections, the same scope the
+    // backend rename applies to. A collision is refused rather than merged —
+    // including a collision with an empty declared group (no connection notices).
+    const oldPrefix = `${oldPath}/`
+    const newPrefix = `${newPath}/`
+    const conflictConnections = connections.some((conn) => {
+      const group = normalizeGroupPath(conn.group)
+      if (!group) return false
+      if (group === oldPath || group.startsWith(oldPrefix)) return false
+      return group === newPath || group.startsWith(newPrefix)
+    })
+    const conflictDeclared = groups.some(
+      (path) =>
+        path !== oldPath &&
+        !path.startsWith(oldPrefix) &&
+        (path === newPath || path.startsWith(newPrefix)),
+    )
+    if (conflictConnections || conflictDeclared) {
+      setGroupRename({ ...groupRename, error: t('groupPathExists') })
+      return
+    }
     try {
-      await renameGroup(groupRename.oldName, newName)
-      // Keep collapsed state in sync with the renamed group
-      if (collapsedGroups.includes(groupRename.oldName)) {
-        onCollapsedGroupsChange?.(
-          collapsedGroups.filter((g) => g !== groupRename.oldName).concat(newName),
-        )
-      }
+      await renameGroup(oldPath, newPath)
+      // Keep collapsed state in sync with the renamed subtree.
+      onCollapsedGroupsChange?.(rewriteCollapsedPrefix(collapsedGroups, oldPath, newPath))
       setGroupRename(null)
       onConnectionChange()
     } catch (e) {
-      setGroupRename({ ...groupRename, error: String(e) })
+      const message = String(e)
+      setGroupRename({
+        ...groupRename,
+        error: message.includes('group_path_exists') ? t('groupPathExists') : message,
+      })
+    }
+  }
+
+  const openGroupCreate = (parentPath: string) => {
+    setGroupContextMenu(null)
+    setGroupCreate({ parentPath, value: '', error: '' })
+  }
+
+  const submitGroupCreate = async () => {
+    if (!groupCreate) return
+    const { parentPath, value } = groupCreate
+    const name = value.trim()
+    if (!name) {
+      setGroupCreate({ ...groupCreate, error: t('groupNameRequired') })
+      return
+    }
+    if (!isValidGroupSegment(name)) {
+      setGroupCreate({ ...groupCreate, error: t('groupPathInvalid') })
+      return
+    }
+    // This box is a *name*, not a path: a `/` in it belongs to the name (a
+    // subnet group like 192.168.1.0/24) and is stored escaped. Levels come from
+    // "New sub-group…" on an existing group (or a path in the connection form).
+    const full = joinGroupPath(parentPath || null, name)
+    if (!full || !isValidGroupPath(full)) {
+      setGroupCreate({ ...groupCreate, error: t('groupPathInvalid') })
+      return
+    }
+    // Same list the tree renders from: a path that already exists as a group
+    // (declared or implied by connections) is refused rather than merged.
+    if (collectGroupPaths(connections, groups).includes(full)) {
+      setGroupCreate({ ...groupCreate, error: t('groupPathExists') })
+      return
+    }
+    try {
+      await createGroup(full)
+      setGroupCreate(null)
+      onConnectionChange()
+    } catch (e) {
+      const message = String(e)
+      setGroupCreate({
+        ...groupCreate,
+        error: message.includes('group_path_exists') ? t('groupPathExists') : message,
+      })
     }
   }
 
@@ -491,12 +738,22 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
     return () => window.removeEventListener('keydown', onKey)
   }, [groupRename])
 
+  useEffect(() => {
+    if (!groupCreate) return
+    const onKey = (e: KeyboardEvent) => {
+      if (isDismissKey(e)) {
+        e.preventDefault()
+        setGroupCreate(null)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [groupCreate])
+
   const handleDeleteGroup = async (groupName: string) => {
     if (confirm(t('deleteGroupConfirm', { group: groupName }))) {
       await deleteGroup(groupName)
-      if (collapsedGroups.includes(groupName)) {
-        onCollapsedGroupsChange?.(collapsedGroups.filter((g) => g !== groupName))
-      }
+      onCollapsedGroupsChange?.(remapCollapsedOnDelete(collapsedGroups, groupName))
       onConnectionChange()
     }
     setGroupContextMenu(null)
@@ -504,11 +761,11 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
 
   /** Saved tunnel definitions of a connection, rendered as tree children.
    *  Clicking a node toggles it: start when inactive, stop when running. */
-  const renderTunnels = (conn: ConnectionConfig) => {
+  const renderTunnels = (conn: ConnectionConfig, depth: number) => {
     const defs = conn.tunnels ?? []
     if (defs.length === 0) return null
     return (
-      <div className="conn-tunnels">
+      <div className="conn-tunnels" style={depthStyle(depth)}>
         {defs.map((def) => {
           const active = tunnels.find(
             (tun) => tun.connectionId === conn.id && tun.configId === def.id,
@@ -590,6 +847,65 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
     )
   }
 
+  /** One connection row plus its tunnel children, at a tree depth. */
+  const renderConnectionRow = (conn: ConnectionConfig, depth: number) => {
+    const dragKey = `conn:${conn.id}`
+    const rowKey = `conn:${conn.id}`
+    return (
+      <React.Fragment key={conn.id}>
+        <ConnectionItem
+          conn={conn}
+          depth={depth}
+          tabIndex={tabbableKey === rowKey ? 0 : -1}
+          onFocus={() => setFocusKey(rowKey)}
+          located={locatedConnId === conn.id}
+          onSelect={onSelectConnection}
+          onContextMenu={(e) => {
+            e.preventDefault()
+            setContextMenu({ x: e.clientX, y: e.clientY, conn })
+          }}
+          onDragStart={(e, c) => {
+            dragDataRef.current = {
+              type: 'connection',
+              id: c.id,
+              group: normalizeGroupPath(c.group),
+            }
+            e.dataTransfer.effectAllowed = 'move'
+          }}
+          onDragOver={(e, c) => {
+            // Groups only accept drops on group headers (before/after sibling),
+            // never on a connection row.
+            if (dragDataRef.current?.type === 'group') return
+            e.preventDefault()
+            const pos = computeDropPosition(e, e.currentTarget as HTMLElement)
+            setDragOverTarget({ key: `conn:${c.id}`, position: pos })
+          }}
+          onDragLeave={() => setDragOverTarget(null)}
+          onDrop={(e, c) => {
+            e.preventDefault()
+            if (dragDataRef.current?.type === 'group') return
+            const pos = computeDropPosition(e, e.currentTarget as HTMLElement)
+            void handleDropConnection({ kind: 'connection', connId: c.id, position: pos })
+          }}
+          onDragEnd={() => {
+            dragDataRef.current = null
+            setDragOverTarget(null)
+          }}
+          isDragOver={dragOverTarget?.key === dragKey ? dragOverTarget.position : null}
+          onEdit={(c) => handleEdit(c)}
+          onDuplicate={(c) => handleDuplicate(c)}
+          onDelete={(c) => handleDelete(c)}
+        />
+        {renderTunnels(conn, depth)}
+      </React.Fragment>
+    )
+  }
+
+  // The locate button only exists while a saved connection owns the focused tab.
+  const activeConnection = activeConnectionId
+    ? connections.find((c) => c.id === activeConnectionId)
+    : undefined
+
   return (
     <>
       <div className="sidebar">
@@ -598,6 +914,26 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
         <div className="panel-head sec">
           <span className="panel-title">{t('connections')}</span>
           <span className="cnt">{shownCount}</span>
+          {activeConnection && (
+            <button
+              type="button"
+              className="icon-btn conn-locate-btn"
+              onClick={locateActiveConnection}
+              title={t('locateActiveConnection')}
+              aria-label={t('locateActiveConnection')}
+            >
+              <Icon name="locate" size={14} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="icon-btn conn-new-group-btn"
+            onClick={() => openGroupCreate('')}
+            title={t('newGroupAction')}
+            aria-label={t('newGroupAction')}
+          >
+            <Icon name="folderPlus" size={14} />
+          </button>
           <button
             type="button"
             className="icon-btn"
@@ -628,7 +964,12 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
           onMouseEnter={onMouseEnter}
           onMouseLeave={onMouseLeave}
         >
-          <div className="sidebar-list" ref={listRef} onScroll={onScroll}>
+          <div
+            className="sidebar-list"
+            ref={listRef}
+            onScroll={onScroll}
+            onKeyDown={handleListKeyDown}
+          >
             <LocalTerminalsSection
               entries={localTerminals}
               filter={filter}
@@ -639,7 +980,7 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
               onOpenInFileManager={onOpenLocalDir}
               onChanged={onLocalTerminalsChanged}
             />
-            {searching && grouped.length === 0 ? (
+            {searching && filteredConnections.length === 0 ? (
               // Distinct from "no connections yet": the list is not empty, the
               // query just found nothing in it, and the typed text is echoed
               // back so a stray paste is obvious at a glance.
@@ -649,7 +990,7 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
                 </div>
                 <div>{t('navNoMatches', { query: filter })}</div>
               </div>
-            ) : connections.length === 0 ? (
+            ) : connections.length === 0 && tree.roots.length === 0 ? (
               <div className="empty-state">
                 <div>
                   <Icon name="desktop" />
@@ -659,167 +1000,162 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
                   {t('addSshConnectionHint')}
                 </div>
               </div>
-            ) : grouped.length === 1 && grouped[0][0] === UNGROUPED ? (
-              // No groups — render flat list
-              grouped[0][1].map((conn) => (
-                <React.Fragment key={conn.id}>
-                  <ConnectionItem
-                    conn={conn}
-                    onSelect={onSelectConnection}
-                    onContextMenu={(e) => {
-                      e.preventDefault()
-                      setContextMenu({ x: e.clientX, y: e.clientY, conn })
-                    }}
-                    onDragStart={(e, c) => {
-                      dragDataRef.current = { type: 'connection', id: c.id, group: groupOf(c) }
-                      e.dataTransfer.effectAllowed = 'move'
-                    }}
-                    onDragOver={(e, c) => {
-                      e.preventDefault()
-                      const pos = computeDropPosition(e, e.currentTarget as HTMLElement)
-                      setDragOverTarget({ key: `conn:${c.id}`, position: pos })
-                    }}
-                    onDragLeave={() => setDragOverTarget(null)}
-                    onDrop={(e, c) => {
-                      e.preventDefault()
-                      const pos = computeDropPosition(e, e.currentTarget as HTMLElement)
-                      handleDrop('connection', c.id, groupOf(c), pos)
-                    }}
-                    onDragEnd={() => {
-                      dragDataRef.current = null
-                      setDragOverTarget(null)
-                    }}
-                    isDragOver={
-                      dragOverTarget?.key === `conn:${conn.id}` ? dragOverTarget.position : null
-                    }
-                    onEdit={(c) => handleEdit(c)}
-                    onDuplicate={(c) => handleDuplicate(c)}
-                    onDelete={(c) => handleDelete(c)}
-                  />
-                  {renderTunnels(conn)}
-                </React.Fragment>
-              ))
+            ) : tree.roots.length === 0 ? (
+              // No named groups at all — keep the original flat list with no
+              // headers, so upgrading a flat workspace looks unchanged.
+              filteredConnections.map((conn) => renderConnectionRow(conn, 0))
             ) : (
-              // Grouped rendering
-              grouped.map(([key, conns]) => {
-                const isUngrouped = key === UNGROUPED
-                const collapsed = !searching && collapsedGroups.includes(key)
-                const isGroupDragOver = dragOverTarget?.key === `group:${key}`
-                return (
-                  <div key={key} className="conn-group">
-                    <div
-                      className={`conn-group-header${isGroupDragOver ? ' drag-over' : ''}`}
-                      onClick={() => toggleGroup(key)}
-                      onContextMenu={(e) => {
-                        if (isUngrouped) return
-                        e.preventDefault()
-                        e.stopPropagation()
-                        setGroupContextMenu({ x: e.clientX, y: e.clientY, group: key })
-                      }}
-                      draggable={!isUngrouped}
-                      onDragStart={(e) => {
-                        if (isUngrouped) return
-                        dragDataRef.current = { type: 'group', group: key }
-                        e.dataTransfer.effectAllowed = 'move'
-                      }}
-                      onDragOver={(e) => {
-                        e.preventDefault()
-                        // Only highlight if dragging a connection (to move into this group)
-                        // or dragging a group (to reorder)
-                        if (dragDataRef.current) {
+              // Tree rendering: group blocks are flattened in pre-order, each
+              // with its own depth for CSS indentation. Ungrouped rows follow
+              // the named tree as their own collapsible block.
+              <>
+                {visibleBlocks.map(({ node, collapsed, connections: nodeConns }) => {
+                  const isGroupDragOver = dragOverTarget?.key === `group:${node.path}`
+                  const rowKey = `group:${node.path}`
+                  return (
+                    <div key={node.path} className="conn-group" data-group-path={node.path}>
+                      <div
+                        className={`conn-group-header${isGroupDragOver ? ' drag-over' : ''}`}
+                        style={depthStyle(node.depth)}
+                        data-row-key={rowKey}
+                        tabIndex={tabbableKey === rowKey ? 0 : -1}
+                        aria-expanded={!collapsed}
+                        onFocus={() => setFocusKey(rowKey)}
+                        onClick={() => toggleGroup(node.path)}
+                        onContextMenu={(e) => {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          setGroupContextMenu({
+                            x: e.clientX,
+                            y: e.clientY,
+                            group: node.path,
+                          })
+                        }}
+                        draggable
+                        onDragStart={(e) => {
+                          dragDataRef.current = { type: 'group', group: node.path }
+                          e.dataTransfer.effectAllowed = 'move'
+                        }}
+                        onDragOver={(e) => {
+                          const drag = dragDataRef.current
+                          if (!drag) return
+                          if (drag.type === 'connection') {
+                            e.preventDefault()
+                            setDragOverTarget({ key: `group:${node.path}`, position: 'after' })
+                            return
+                          }
+                          if (!drag.group) return
+                          // No highlight for self, descendants or a path that
+                          // already belongs to another group — the drop would
+                          // be refused, so the cursor must say so first.
+                          if (
+                            planGroupDrop(connections, groups, drag.group, node.path, 'before') ===
+                            null
+                          )
+                            return
+                          e.preventDefault()
                           const pos = computeDropPosition(e, e.currentTarget as HTMLElement)
-                          setDragOverTarget({ key: `group:${key}`, position: pos })
-                        }
+                          setDragOverTarget({ key: `group:${node.path}`, position: pos })
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverTarget?.key === `group:${node.path}`) {
+                            setDragOverTarget(null)
+                          }
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault()
+                          const drag = dragDataRef.current
+                          if (!drag) return
+                          if (drag.type === 'connection') {
+                            void handleDropConnection({ kind: 'group', groupPath: node.path })
+                          } else if (drag.type === 'group') {
+                            const pos = computeDropPosition(e, e.currentTarget as HTMLElement)
+                            void handleDropGroup(node.path, pos)
+                          }
+                        }}
+                        onDragEnd={() => {
+                          dragDataRef.current = null
+                          setDragOverTarget(null)
+                        }}
+                      >
+                        <span className={`collapse-chevron${collapsed ? '' : ' expanded'}`} />
+                        <span className="conn-group-name" title={groupDisplayPath(node.path)}>
+                          {node.name}
+                        </span>
+                        <span className="conn-group-count">{node.totalCount}</span>
+                        <button
+                          className="conn-group-add"
+                          title={t('addConnectionTo', { group: groupDisplayPath(node.path) })}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setEditing(null)
+                            setDuplicating(false)
+                            setDefaultGroup(node.path)
+                            setShowModal(true)
+                          }}
+                        >
+                          +
+                        </button>
+                      </div>
+                      {!collapsed &&
+                        nodeConns.map((conn) => renderConnectionRow(conn, node.depth + 1))}
+                    </div>
+                  )
+                })}
+                {tree.ungrouped.length > 0 && (
+                  <div className="conn-group" data-group-path={UNGROUPED}>
+                    <div
+                      className={`conn-group-header${
+                        dragOverTarget?.key === `group:${UNGROUPED}` ? ' drag-over' : ''
+                      }`}
+                      style={depthStyle(0)}
+                      data-row-key={`group:${UNGROUPED}`}
+                      tabIndex={tabbableKey === `group:${UNGROUPED}` ? 0 : -1}
+                      aria-expanded={!ungroupedCollapsed}
+                      onFocus={() => setFocusKey(`group:${UNGROUPED}`)}
+                      onClick={() => toggleGroup(UNGROUPED)}
+                      onDragOver={(e) => {
+                        if (dragDataRef.current?.type !== 'connection') return
+                        e.preventDefault()
+                        setDragOverTarget({ key: `group:${UNGROUPED}`, position: 'after' })
                       }}
                       onDragLeave={() => {
-                        if (dragOverTarget?.key === `group:${key}`) setDragOverTarget(null)
+                        if (dragOverTarget?.key === `group:${UNGROUPED}`) setDragOverTarget(null)
                       }}
                       onDrop={(e) => {
                         e.preventDefault()
-                        if (!dragDataRef.current) return
-                        const drag = dragDataRef.current
-                        if (drag.type === 'connection') {
-                          // Move connection into this group (end of group)
-                          handleDrop('group', undefined, key, 'after')
-                        } else if (drag.type === 'group') {
-                          // Reorder groups
-                          const pos = computeDropPosition(e, e.currentTarget as HTMLElement)
-                          handleDrop('group', undefined, key, pos)
-                        }
+                        if (dragDataRef.current?.type !== 'connection') return
+                        void handleDropConnection({ kind: 'group', groupPath: undefined })
                       }}
                       onDragEnd={() => {
                         dragDataRef.current = null
                         setDragOverTarget(null)
                       }}
                     >
-                      <span className={`collapse-chevron${collapsed ? '' : ' expanded'}`} />
-                      <span className="conn-group-name">{isUngrouped ? t('ungrouped') : key}</span>
-                      <span className="conn-group-count">{conns.length}</span>
+                      <span
+                        className={`collapse-chevron${ungroupedCollapsed ? '' : ' expanded'}`}
+                      />
+                      <span className="conn-group-name">{t('ungrouped')}</span>
+                      <span className="conn-group-count">{tree.ungrouped.length}</span>
                       <button
                         className="conn-group-add"
-                        title={t('addConnectionTo', {
-                          group: isUngrouped ? t('ungrouped') : key,
-                        })}
+                        title={t('addConnectionTo', { group: t('ungrouped') })}
                         onClick={(e) => {
                           e.stopPropagation()
                           setEditing(null)
                           setDuplicating(false)
-                          setDefaultGroup(isUngrouped ? '' : key)
+                          setDefaultGroup('')
                           setShowModal(true)
                         }}
                       >
                         +
                       </button>
                     </div>
-                    {!collapsed &&
-                      conns.map((conn) => (
-                        <React.Fragment key={conn.id}>
-                          <ConnectionItem
-                            conn={conn}
-                            indent
-                            onSelect={onSelectConnection}
-                            onContextMenu={(e) => {
-                              e.preventDefault()
-                              setContextMenu({ x: e.clientX, y: e.clientY, conn })
-                            }}
-                            onDragStart={(e, c) => {
-                              dragDataRef.current = {
-                                type: 'connection',
-                                id: c.id,
-                                group: groupOf(c),
-                              }
-                              e.dataTransfer.effectAllowed = 'move'
-                            }}
-                            onDragOver={(e, c) => {
-                              e.preventDefault()
-                              const pos = computeDropPosition(e, e.currentTarget as HTMLElement)
-                              setDragOverTarget({ key: `conn:${c.id}`, position: pos })
-                            }}
-                            onDragLeave={() => setDragOverTarget(null)}
-                            onDrop={(e, c) => {
-                              e.preventDefault()
-                              const pos = computeDropPosition(e, e.currentTarget as HTMLElement)
-                              handleDrop('connection', c.id, groupOf(c), pos)
-                            }}
-                            onDragEnd={() => {
-                              dragDataRef.current = null
-                              setDragOverTarget(null)
-                            }}
-                            isDragOver={
-                              dragOverTarget?.key === `conn:${conn.id}`
-                                ? dragOverTarget.position
-                                : null
-                            }
-                            onEdit={(c) => handleEdit(c)}
-                            onDuplicate={(c) => handleDuplicate(c)}
-                            onDelete={(c) => handleDelete(c)}
-                          />
-                          {renderTunnels(conn)}
-                        </React.Fragment>
-                      ))}
+                    {!ungroupedCollapsed &&
+                      tree.ungrouped.map((conn) => renderConnectionRow(conn, 1))}
                   </div>
-                )
-              })
+                )}
+              </>
             )}
           </div>
 
@@ -842,9 +1178,7 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
           defaultGroup={defaultGroup}
           connections={connections}
           connectionAlreadyOpen={editing != null && openConnectionIds?.has(editing.id) === true}
-          existingGroups={Array.from(
-            new Set(connections.map((c) => c.group?.trim()).filter((g): g is string => !!g)),
-          )}
+          existingGroups={collectGroupPaths(connections, groups)}
           onClose={() => {
             setShowModal(false)
             setEditing(null)
@@ -911,6 +1245,13 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
           x={groupContextMenu.x}
           y={groupContextMenu.y}
           onRename={() => openGroupRename(groupContextMenu.group)}
+          onNewSubgroup={() => openGroupCreate(groupContextMenu.group)}
+          onCopyPath={() => {
+            const path = groupContextMenu.group
+            void copyText(path)
+            onToast?.(t('groupPathCopied', { path }))
+            setGroupContextMenu(null)
+          }}
           onDelete={() => handleDeleteGroup(groupContextMenu.group)}
           onClose={() => setGroupContextMenu(null)}
         />
@@ -951,11 +1292,17 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
           >
             <div className="modal-title">{t('renameGroup')}</div>
             <div className="modal-body" style={{ padding: '12px 20px' }}>
+              {groupRename.parentPath && (
+                <div className="group-rename-parent">
+                  {t('groupParentPath')}: {groupDisplayPath(groupRename.parentPath)}
+                </div>
+              )}
               <div className="form-group">
                 <label>{t('group')}</label>
                 <input
                   autoFocus
                   value={groupRename.value}
+                  placeholder={t('groupNamePlaceholder')}
                   onChange={(e) =>
                     setGroupRename({ ...groupRename, value: e.target.value, error: '' })
                   }
@@ -970,6 +1317,47 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
               </button>
               <button type="submit" className="primary">
                 {t('rename')}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {groupCreate && (
+        <div className="modal-overlay">
+          <form
+            className="modal"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void submitGroupCreate()
+            }}
+          >
+            <div className="modal-title">{t('newGroupAction')}</div>
+            <div className="modal-body" style={{ padding: '12px 20px' }}>
+              {groupCreate.parentPath && (
+                <div className="group-rename-parent">
+                  {t('groupParentPath')}: {groupDisplayPath(groupCreate.parentPath)}
+                </div>
+              )}
+              <div className="form-group">
+                <label>{t('group')}</label>
+                <input
+                  autoFocus
+                  value={groupCreate.value}
+                  placeholder={t('groupNamePlaceholder')}
+                  onChange={(e) =>
+                    setGroupCreate({ ...groupCreate, value: e.target.value, error: '' })
+                  }
+                />
+              </div>
+              {groupCreate.error && <div className="form-error">{groupCreate.error}</div>}
+            </div>
+            <div className="modal-actions">
+              <button type="button" onClick={() => setGroupCreate(null)}>
+                {t('cancel')}
+              </button>
+              <button type="submit" className="primary">
+                {t('create')}
               </button>
             </div>
           </form>
@@ -1259,7 +1647,11 @@ const LocalTerminalsSection: React.FC<LocalTerminalsSectionProps> = ({
 
   return (
     <div className="conn-group local-terminals-group">
-      <div className="conn-group-header" onClick={() => onToggleCollapsed?.()}>
+      <div
+        className="conn-group-header"
+        aria-expanded={!isCollapsed}
+        onClick={() => onToggleCollapsed?.()}
+      >
         <span className={`collapse-chevron${isCollapsed ? '' : ' expanded'}`} />
         <span className="conn-group-name">{t('localTerminals')}</span>
         <span className="conn-group-count">{visible.length}</span>
@@ -1529,7 +1921,13 @@ const LocalTerminalsSection: React.FC<LocalTerminalsSectionProps> = ({
 
 interface ConnectionItemProps {
   conn: ConnectionConfig
-  indent?: boolean
+  /** Tree depth used for indentation; 0 in the flat (no-group) list. */
+  depth?: number
+  /** Roving tab stop: 0 for the current row, -1 for the rest. */
+  tabIndex?: number
+  onFocus?: () => void
+  /** Flashed by the locate button. */
+  located?: boolean
   onSelect: (conn: ConnectionConfig) => void
   onContextMenu: (e: React.MouseEvent) => void
   onDragStart: (e: React.DragEvent, conn: ConnectionConfig) => void
@@ -1545,7 +1943,10 @@ interface ConnectionItemProps {
 
 const ConnectionItem: React.FC<ConnectionItemProps> = ({
   conn,
-  indent,
+  depth = 0,
+  tabIndex,
+  onFocus,
+  located = false,
   onSelect,
   onContextMenu,
   onDragStart,
@@ -1561,9 +1962,16 @@ const ConnectionItem: React.FC<ConnectionItemProps> = ({
   const { t } = useI18n()
   return (
     <div
-      className={`connection-item${indent ? ' indented' : ''}${
+      className={`connection-item${depth > 0 ? ' indented' : ''}${
         isDragOver === 'before' ? ' drag-over-before' : ''
-      }${isDragOver === 'after' ? ' drag-over-after' : ''}`}
+      }${isDragOver === 'after' ? ' drag-over-after' : ''}${located ? ' located' : ''}`}
+      style={depthStyle(depth)}
+      // The same row key shape the group headers use, so arrow navigation and
+      // the roving tab stop can treat both row kinds alike.
+      data-row-key={`conn:${conn.id}`}
+      data-conn-id={conn.id}
+      tabIndex={tabIndex}
+      onFocus={onFocus}
       title={conn.description || undefined}
       onClick={() => onSelect(conn)}
       onContextMenu={onContextMenu}
@@ -1732,11 +2140,26 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   const [showPassword, setShowPassword] = useState(false)
   const [showPassphrase, setShowPassphrase] = useState(false)
   const [group, setGroup] = useState(connection?.group || defaultGroup)
+  const [groupError, setGroupError] = useState('')
+  const [showGroupSuggestions, setShowGroupSuggestions] = useState(false)
   const [description, setDescription] = useState(connection?.description || '')
   const [startupDir, setStartupDir] = useState(connection?.startupDir || '')
-  const [groupMode, setGroupMode] = useState<'select' | 'new'>(
-    group && !existingGroups.includes(group) ? 'new' : 'select',
-  )
+  // Existing paths in tree order — clicking one fills the whole path, and typing
+  // narrows it. Kept derived from `existingGroups` so a renamed group is picked
+  // up the next time the editor opens.
+  const groupSuggestions = useMemo(() => {
+    const q = group.trim().toLowerCase()
+    return existingGroups
+      .filter(
+        (path) =>
+          !q || path.toLowerCase().includes(q) || groupDisplayPath(path).toLowerCase().includes(q),
+      )
+      .map((path) => ({
+        path,
+        name: unescapeGroupName(groupBaseName(path)),
+        depth: splitGroupSegments(path).length - 1,
+      }))
+  }, [existingGroups, group])
   // Drag offset for this floating dialog. It is portaled to <body> so it can sit
   // above the floating command list; the transform keeps the flex centering as
   // the origin, so the window starts centred and follows the header afterwards.
@@ -2011,6 +2434,10 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   }
 
   const handleSave = (openAfter?: boolean) => {
+    if (!isValidGroupPath(group)) {
+      setGroupError(t('groupPathInvalid'))
+      return
+    }
     const isSerial = kind === 'serial'
     const isTelnet = kind === 'telnet'
     const isBmc = kind === 'bmc'
@@ -2056,7 +2483,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
           : authType === 'key'
             ? passphrase || undefined
             : undefined,
-      group: group.trim() || undefined,
+      group: normalizeGroupPath(group),
       description: description.trim() || undefined,
       startupDir: isSerial || isBmc || isDisplay ? undefined : startupDir.trim() || undefined,
       kind: isSerial
@@ -2515,41 +2942,60 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             <label>
               {t('group')} ({t('default')})
             </label>
-            <select
-              className="form-select"
-              value={groupMode === 'new' ? '__new__' : group}
-              onChange={(e) => {
-                const v = e.target.value
-                if (v === '__new__') {
-                  setGroupMode('new')
-                  // A brand-new group starts empty. Carrying the currently
-                  // selected name into the box would make "New Group…" save
-                  // right back into the group the user is leaving.
-                  setGroup('')
-                } else {
-                  setGroupMode('select')
-                  setGroup(v)
+            <div
+              className="group-path-combo"
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                  setShowGroupSuggestions(false)
                 }
               }}
             >
-              <option value="">{t('noGroup')}</option>
-              {existingGroups.map((g) => (
-                <option key={g} value={g}>
-                  {g}
-                </option>
-              ))}
-              <option value="__new__">{t('newGroup')}</option>
-            </select>
-            {groupMode === 'new' && (
               <ClearableInput
-                wrapperStyle={{ marginTop: '6px' }}
                 value={group}
-                onValueChange={setGroup}
-                placeholder={t('newGroupName')}
+                onValueChange={(v) => {
+                  setGroup(v)
+                  setGroupError('')
+                  setShowGroupSuggestions(true)
+                }}
+                onFocus={() => setShowGroupSuggestions(true)}
+                placeholder={t('groupPathPlaceholder')}
                 spellCheck={false}
                 autoComplete="off"
               />
-            )}
+              {showGroupSuggestions && existingGroups.length > 0 && (
+                <ul className="serial-port-suggestions group-path-suggestions">
+                  <li
+                    className="group-path-none"
+                    onMouseDown={(e) => {
+                      e.preventDefault()
+                      setGroup('')
+                      setGroupError('')
+                      setShowGroupSuggestions(false)
+                    }}
+                  >
+                    {t('noGroup')}
+                  </li>
+                  {groupSuggestions.map((s) => (
+                    <li
+                      key={s.path}
+                      className="group-path-option"
+                      style={{ paddingLeft: 12 + s.depth * 12 }}
+                      title={groupDisplayPath(s.path)}
+                      onMouseDown={(e) => {
+                        e.preventDefault()
+                        setGroup(s.path)
+                        setGroupError('')
+                        setShowGroupSuggestions(false)
+                      }}
+                    >
+                      {s.name}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>{t('groupEscapeHint')}</div>
+            {groupError && <div className="form-error">{groupError}</div>}
           </div>
           <div className="form-group">
             <label>{t('description')}</label>
@@ -3065,6 +3511,8 @@ interface GroupContextMenuProps {
   x: number
   y: number
   onRename: () => void
+  onNewSubgroup: () => void
+  onCopyPath: () => void
   onDelete: () => void
   onClose: () => void
 }
@@ -3073,6 +3521,8 @@ const GroupContextMenu: React.FC<GroupContextMenuProps> = ({
   x,
   y,
   onRename,
+  onNewSubgroup,
+  onCopyPath,
   onDelete,
   onClose,
 }) => {
@@ -3091,6 +3541,12 @@ const GroupContextMenu: React.FC<GroupContextMenuProps> = ({
     <div className="context-menu" style={{ left: x, top: y }} ref={menuRef}>
       <div className="context-menu-item" onClick={onRename}>
         <Icon name="edit" /> {t('renameGroup')}
+      </div>
+      <div className="context-menu-item" onClick={onNewSubgroup}>
+        <Icon name="folderPlus" /> {t('newSubgroupAction')}
+      </div>
+      <div className="context-menu-item" onClick={onCopyPath}>
+        <Icon name="copy" /> {t('copyGroupPath')}
       </div>
       <div className="context-menu-item ctx-danger" onClick={onDelete}>
         <Icon name="trash" /> {t('deleteGroup')}
