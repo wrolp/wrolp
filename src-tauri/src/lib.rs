@@ -547,6 +547,7 @@ pub fn run() {
       commands::stop_http_server,
       commands::http_server_status,
       commands::http_generate_cert,
+      commands::local_ip_addresses,
       commands::tftp_start,
       commands::tftp_cancel,
       commands::tftp_rows,

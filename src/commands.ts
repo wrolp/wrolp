@@ -128,6 +128,10 @@ export async function stopHttpServer(): Promise<void> {
 export async function httpGenerateCert(): Promise<HttpGenCertResult> {
   return invoke('http_generate_cert')
 }
+/** Local IPv4 addresses (virtual adapters excluded unless includeVirtual is true). */
+export async function localIpAddresses(includeVirtual = false): Promise<string[]> {
+  return invoke('local_ip_addresses', { includeVirtual })
+}
 
 // ---- Built-in TFTP server ----
 export async function tftpServerStatus(): Promise<AppServerStatus> {

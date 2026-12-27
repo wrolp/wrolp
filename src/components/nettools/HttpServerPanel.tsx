@@ -1,10 +1,18 @@
 import { useCallback, useEffect, useState } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
+import { open as openUrl } from '@tauri-apps/plugin-shell'
 import { useI18n } from '../../i18n'
-import { httpGenerateCert, httpServerStatus, startHttpServer, stopHttpServer } from '../../commands'
+import {
+  httpGenerateCert,
+  httpServerStatus,
+  localIpAddresses,
+  startHttpServer,
+  stopHttpServer,
+} from '../../commands'
 import type { AppServerStatus } from '../../types'
 import PathField from './PathField'
 import { usePathHistory, type PathHistory } from './pathHistory'
+import { useServerSettings, useShowVirtualIps } from './serverSettings'
 import { parsePort } from './util'
 
 /** Tools panel: start/stop the built-in HTTP(S) file server. */
@@ -13,13 +21,12 @@ export default function HttpServerPanel() {
   const root = usePathHistory('http.root')
   const cert = usePathHistory('http.cert')
   const key = usePathHistory('http.key')
-  const [port, setPort] = useState('8080')
-  const [readOnly, setReadOnly] = useState(false)
-  const [requireAuth, setRequireAuth] = useState(false)
-  const [token, setToken] = useState('')
-  const [enableTls, setEnableTls] = useState(false)
-  const [maxUpload, setMaxUpload] = useState('256')
+  const [cfg, updateCfg] = useServerSettings('http')
+  const { port, readOnly, requireAuth, token, enableTls, maxUpload } = cfg
   const [status, setStatus] = useState<AppServerStatus | null>(null)
+  const [showVirtual, setShowVirtual] = useShowVirtualIps()
+  const [ips, setIps] = useState<string[]>([])
+  const [virtualIps, setVirtualIps] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [certNote, setCertNote] = useState('')
@@ -37,6 +44,29 @@ export default function HttpServerPanel() {
     const id = window.setInterval(() => void refresh(), 2000)
     return () => window.clearInterval(id)
   }, [refresh])
+
+  useEffect(() => {
+    let active = true
+    void Promise.all([
+      localIpAddresses(false),
+      showVirtual ? localIpAddresses(true) : Promise.resolve([]),
+    ])
+      .then(([real, all]) => {
+        if (!active) return
+        const physical = Array.isArray(real) ? real : []
+        const virtual = showVirtual
+          ? (Array.isArray(all) ? all : []).filter((ip) => !physical.includes(ip))
+          : []
+        setIps(showVirtual ? [...physical, ...virtual] : physical)
+        setVirtualIps(virtual)
+      })
+      .catch(() => {
+        // best-effort
+      })
+    return () => {
+      active = false
+    }
+  }, [showVirtual])
 
   const pickDir = async () => {
     try {
@@ -121,7 +151,24 @@ export default function HttpServerPanel() {
     }
   }
 
+  const launch = (url: string) => {
+    void openUrl(url).catch(() => {
+      window.open(url, '_blank', 'noopener,noreferrer')
+    })
+  }
+
   const running = !!status?.running
+  const scheme = status?.kind === 'https' ? 'https' : 'http'
+  const tokenQuery = running && requireAuth && token ? `?token=${encodeURIComponent(token)}` : ''
+  const accessEntries = running
+    ? [
+        { url: `${scheme}://localhost:${status!.port}${tokenQuery}`, virtual: false },
+        ...ips.map((ip) => ({
+          url: `${scheme}://${ip}:${status!.port}${tokenQuery}`,
+          virtual: virtualIps.includes(ip),
+        })),
+      ]
+    : []
 
   return (
     <div className="nt-card">
@@ -135,6 +182,43 @@ export default function HttpServerPanel() {
         <div className="nt-status">
           <span className="nt-dot off" />
           {t('ntStopped')}
+        </div>
+      )}
+      <div className="nt-field check">
+        <label>
+          <input
+            type="checkbox"
+            className="nt-check"
+            checked={showVirtual}
+            onChange={(e) => setShowVirtual(e.target.checked)}
+          />
+          {t('ntShowVirtualIps')}
+        </label>
+      </div>
+      {running ? (
+        <div className="nt-access">
+          <div className="nt-access-title">{t('ntAccessUrls')}</div>
+          {accessEntries.map(({ url, virtual }) => (
+            <div className="nt-access-row" key={url}>
+              <span className="nt-access-url nt-mono" title={url}>
+                {url}
+              </span>
+              {virtual && <span className="nt-virtual-tag">{t('ntVirtual')}</span>}
+              <button className="nt-btn nt-btn-sm" onClick={() => launch(url)}>
+                {t('ntOpen')}
+              </button>
+            </div>
+          ))}
+          <div className="nt-note">{t('ntAccessNote')}</div>
+        </div>
+      ) : (
+        <div className="nt-note">
+          {t('ntLocalIps')}:{' '}
+          {ips.length
+            ? ips
+                .map((ip) => (virtualIps.includes(ip) ? `${ip} (${t('ntVirtual')})` : ip))
+                .join(', ')
+            : t('ntNoLocalIp')}
         </div>
       )}
       <PathField
@@ -152,7 +236,7 @@ export default function HttpServerPanel() {
           className="nt-input"
           type="number"
           value={port}
-          onChange={(e) => setPort(e.target.value)}
+          onChange={(e) => updateCfg({ port: e.target.value })}
           disabled={running}
         />
       </div>
@@ -163,7 +247,7 @@ export default function HttpServerPanel() {
             className="nt-check"
             checked={readOnly}
             disabled={running}
-            onChange={(e) => setReadOnly(e.target.checked)}
+            onChange={(e) => updateCfg({ readOnly: e.target.checked })}
           />
           {t('ntReadOnly')}
         </label>
@@ -175,7 +259,7 @@ export default function HttpServerPanel() {
             className="nt-check"
             checked={requireAuth}
             disabled={running}
-            onChange={(e) => setRequireAuth(e.target.checked)}
+            onChange={(e) => updateCfg({ requireAuth: e.target.checked })}
           />
           {t('ntRequireAuth')}
         </label>
@@ -187,7 +271,7 @@ export default function HttpServerPanel() {
             id="http-token"
             className="nt-input"
             value={token}
-            onChange={(e) => setToken(e.target.value)}
+            onChange={(e) => updateCfg({ token: e.target.value })}
             disabled={running}
           />
         </div>
@@ -200,7 +284,7 @@ export default function HttpServerPanel() {
           type="number"
           min={1}
           value={maxUpload}
-          onChange={(e) => setMaxUpload(e.target.value)}
+          onChange={(e) => updateCfg({ maxUpload: e.target.value })}
           disabled={running || readOnly}
         />
       </div>
@@ -211,7 +295,7 @@ export default function HttpServerPanel() {
             className="nt-check"
             checked={enableTls}
             disabled={running}
-            onChange={(e) => setEnableTls(e.target.checked)}
+            onChange={(e) => updateCfg({ enableTls: e.target.checked })}
           />
           {t('ntEnableTls')}
         </label>

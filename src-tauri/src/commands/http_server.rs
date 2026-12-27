@@ -29,6 +29,7 @@ use crate::ssh_session::{AppServerStatus, AppState};
 /// Handle to the running HTTP server task.
 pub struct HttpServerRuntime {
   pub port: u16,
+  pub kind: &'static str,
   pub started_at_ms: u64,
   pub abort: tauri::async_runtime::JoinHandle<()>,
 }
@@ -56,7 +57,7 @@ pub struct HttpServerArgs {
 }
 
 fn default_http_port() -> u16 {
-  8000
+  8080
 }
 
 fn default_max_upload() -> u64 {
@@ -576,6 +577,7 @@ pub async fn start_http_server(
   let router = build_router(srv.clone());
   let addr = SocketAddr::from(([0, 0, 0, 0], args.port));
   let started_ms = crate::commands::now_ms();
+  let kind = if args.enable_tls { "https" } else { "http" };
 
   let handle = if args.enable_tls {
     let cert_path = args
@@ -609,13 +611,14 @@ pub async fn start_http_server(
     .map_err(|e| e.to_string())?
     .replace(HttpServerRuntime {
       port: args.port,
+      kind,
       started_at_ms: started_ms,
       abort: handle,
     });
 
   Ok(AppServerStatus {
     running: true,
-    kind: if args.enable_tls { "https" } else { "http" }.into(),
+    kind: kind.into(),
     port: args.port,
     started_at_ms: started_ms,
   })
@@ -638,14 +641,14 @@ pub async fn http_server_status(
   Ok(match g.as_ref() {
     Some(r) => AppServerStatus {
       running: true,
-      kind: "http".into(),
+      kind: r.kind.into(),
       port: r.port,
       started_at_ms: r.started_at_ms,
     },
     None => AppServerStatus {
       running: false,
       kind: "http".into(),
-      port: 8000,
+      port: default_http_port(),
       started_at_ms: 0,
     },
   })
@@ -683,6 +686,15 @@ pub fn http_generate_cert(state: tauri::State<'_, AppState>) -> Result<Generated
     SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)),
     SanType::IpAddress(IpAddr::V6(Ipv6Addr::LOCALHOST)),
   ];
+  // Include the machine's real LAN IPs so HTTPS from a phone / another PC does
+  // not fail on a hostname mismatch (the self-signed warning is still expected).
+  for ip in crate::commands::local_ip_addresses(None) {
+    if let Ok(v4) = ip.parse::<Ipv4Addr>() {
+      params
+        .subject_alt_names
+        .push(SanType::IpAddress(IpAddr::V4(v4)));
+    }
+  }
   let now = OffsetDateTime::now_utc();
   params.not_before = now - Duration::days(1);
   params.not_after = now + Duration::days(398);

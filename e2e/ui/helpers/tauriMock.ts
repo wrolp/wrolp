@@ -242,6 +242,10 @@ export interface TauriMockOptions {
    * `localTerminals` for the active workspace when it has no entry here.
    */
   localTerminalsByWorkspace?: Record<string, unknown[]>
+  /** Physical-adapter IPv4 addresses returned by `local_ip_addresses`. */
+  localIpAddresses?: string[]
+  /** Extra virtual-adapter IPs returned when `includeVirtual` is true. */
+  virtualIpAddresses?: string[]
   /**
    * Rows `scan_network` resolves with. The mock also streams them exactly the
    * way the backend does — one `scan-start` carrying `{ total }`, then batched
@@ -479,6 +483,7 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
     // and `get_local_terminals` answers from `localTerminalsByWorkspace` so a spec
     // can see the sidebar follow the switch.
     let activeWorkspace = opts.workspaces?.activeWorkspaceId ?? 'default'
+    let httpRunning: { port: number; kind: string } | null = null
     // Stateful command-snippet store so the editor's save -> reload works.
     const snippets: Array<Record<string, unknown>> = (opts.commandSnippets ?? []).map((s) => ({
       ...(s as Record<string, unknown>),
@@ -1729,6 +1734,26 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
             }
             return null
           }
+          case 'local_ip_addresses':
+            return [
+              ...(opts.localIpAddresses ?? []),
+              ...(args.includeVirtual ? (opts.virtualIpAddresses ?? []) : []),
+            ]
+          case 'http_server_status':
+            return httpRunning
+              ? { running: true, kind: httpRunning.kind, port: httpRunning.port, startedAtMs: 1 }
+              : { running: false, kind: 'http', port: 8080, startedAtMs: 0 }
+          case 'start_http_server': {
+            const a = (args.args ?? {}) as Record<string, unknown>
+            httpRunning = {
+              port: Number(a.port ?? 8080),
+              kind: a.enableTls ? 'https' : 'http',
+            }
+            return { running: true, kind: httpRunning.kind, port: httpRunning.port, startedAtMs: 1 }
+          }
+          case 'stop_http_server':
+            httpRunning = null
+            return null
           default:
             return null
         }

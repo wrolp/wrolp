@@ -12,6 +12,7 @@ import {
 import type { AppServerStatus, TftpRow } from '../../types'
 import PathField from './PathField'
 import { usePathHistory } from './pathHistory'
+import { useServerSettings } from './serverSettings'
 import { dirGlyph, fmtBytes, fmtTime, parsePort } from './util'
 
 function RowPill({ status }: { status: string }) {
@@ -40,8 +41,8 @@ function ProgressCell({ row }: { row: TftpRow }) {
 export default function TftpServerPanel() {
   const { t } = useI18n()
   const root = usePathHistory('tftp.root')
-  const [bindIp, setBindIp] = useState('')
-  const [port, setPort] = useState('69')
+  const [cfg, updateCfg] = useServerSettings('tftp')
+  const { bindIp, port } = cfg
   const [status, setStatus] = useState<AppServerStatus | null>(null)
   const [rows, setRows] = useState<TftpRow[]>([])
   const [busy, setBusy] = useState(false)
@@ -158,7 +159,7 @@ export default function TftpServerPanel() {
             id="tftp-bind"
             className="nt-input"
             value={bindIp}
-            onChange={(e) => setBindIp(e.target.value)}
+            onChange={(e) => updateCfg({ bindIp: e.target.value })}
             placeholder="0.0.0.0"
             disabled={running}
           />
@@ -170,7 +171,7 @@ export default function TftpServerPanel() {
             className="nt-input"
             type="number"
             value={port}
-            onChange={(e) => setPort(e.target.value)}
+            onChange={(e) => updateCfg({ port: e.target.value })}
             disabled={running}
           />
         </div>

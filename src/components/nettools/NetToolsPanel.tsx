@@ -5,6 +5,7 @@ import FtpClientPanel from './FtpClientPanel'
 import HttpServerPanel from './HttpServerPanel'
 import TftpServerPanel from './TftpServerPanel'
 import TftpClientPanel from './TftpClientPanel'
+import { useSaveServerConfig } from './serverSettings'
 
 type ToolsTab = 'ftpServer' | 'ftpClient' | 'httpServer' | 'tftpServer' | 'tftpClient'
 
@@ -27,6 +28,7 @@ const TABS: { id: ToolsTab; key: string }[] = [
 export default function NetToolsPanel() {
   const { t } = useI18n()
   const [active, setActive] = useState<ToolsTab>('ftpServer')
+  const [saveConfig, setSaveConfig] = useSaveServerConfig()
 
   return (
     <div className="nt-panel">
@@ -43,6 +45,17 @@ export default function NetToolsPanel() {
             {t(tab.key as never)}
           </button>
         ))}
+      </div>
+      <div className="nt-config-bar">
+        <label>
+          <input
+            type="checkbox"
+            className="nt-check"
+            checked={saveConfig}
+            onChange={(e) => setSaveConfig(e.target.checked)}
+          />
+          {t('ntSaveConfig')}
+        </label>
       </div>
       <div className="nt-body">
         {active === 'ftpServer' && <FtpServerPanel />}

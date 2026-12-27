@@ -5,17 +5,15 @@ import { ftpServerStatus, startFtpServer, stopFtpServer } from '../../commands'
 import type { AppServerStatus } from '../../types'
 import PathField from './PathField'
 import { usePathHistory } from './pathHistory'
+import { useServerSettings } from './serverSettings'
 import { parsePort } from './util'
 
 /** Tools panel: start/stop the built-in FTP server and tweak its config. */
 export default function FtpServerPanel() {
   const { t } = useI18n()
   const root = usePathHistory('ftp.root')
-  const [port, setPort] = useState('2121')
-  const [readOnly, setReadOnly] = useState(true)
-  const [anonymous, setAnonymous] = useState(true)
-  const [username, setUsername] = useState('')
-  const [password, setPassword] = useState('')
+  const [cfg, updateCfg] = useServerSettings('ftp')
+  const { port, readOnly, anonymous, username, password } = cfg
   const [status, setStatus] = useState<AppServerStatus | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -116,43 +114,43 @@ export default function FtpServerPanel() {
             className="nt-input"
             type="number"
             value={port}
-            onChange={(e) => setPort(e.target.value)}
+            onChange={(e) => updateCfg({ port: e.target.value })}
             disabled={running}
-          />
-        </div>
-        <div className="nt-field check">
-          <label>
+            />
+            </div>
+            <div className="nt-field check">
+            <label>
             <input
               type="checkbox"
               className="nt-check"
               checked={readOnly}
               disabled={running}
-              onChange={(e) => setReadOnly(e.target.checked)}
+              onChange={(e) => updateCfg({ readOnly: e.target.checked })}
             />
             {t('ntReadOnly')}
-          </label>
-        </div>
-        <div className="nt-field check">
-          <label>
+            </label>
+            </div>
+            <div className="nt-field check">
+            <label>
             <input
               type="checkbox"
               className="nt-check"
               checked={anonymous}
               disabled={running}
-              onChange={(e) => setAnonymous(e.target.checked)}
+              onChange={(e) => updateCfg({ anonymous: e.target.checked })}
             />
             {t('ntAnonymous')}
-          </label>
-        </div>
-        {!anonymous && (
-          <>
+            </label>
+            </div>
+            {!anonymous && (
+            <>
             <div className="nt-field">
               <label htmlFor="ftp-user">{t('ntUsername')}</label>
               <input
                 id="ftp-user"
                 className="nt-input"
                 value={username}
-                onChange={(e) => setUsername(e.target.value)}
+                onChange={(e) => updateCfg({ username: e.target.value })}
                 disabled={running}
               />
             </div>
@@ -163,12 +161,12 @@ export default function FtpServerPanel() {
                 className="nt-input"
                 type="password"
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                onChange={(e) => updateCfg({ password: e.target.value })}
                 disabled={running}
               />
             </div>
-          </>
-        )}
+            </>
+            )}
         <div className="nt-note">{t('ntRootNote')}</div>
         <div className="nt-actions">
           {!running && (
