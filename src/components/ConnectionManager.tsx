@@ -24,6 +24,11 @@ import {
   reorderGroups,
   getLocalTerminals,
   saveLocalTerminals,
+  listLocalTerminalGroups,
+  createLocalTerminalGroup,
+  reorderLocalTerminalGroups,
+  renameLocalTerminalGroup,
+  deleteLocalTerminalGroup,
   listWslDistros,
   addTunnel,
   updateTunnel,
@@ -39,6 +44,7 @@ import type { TranslationKey } from '../i18n/en'
 import { ClearableInput } from './ClearableInput'
 import { copyText } from '../lib/clipboard'
 import {
+  applyEntryMovePlan,
   buildConnectionTree,
   collectGroupPaths,
   flattenConnectionTree,
@@ -78,6 +84,8 @@ interface ConnectionManagerProps {
   onSplitDown: (config: ConnectionConfig) => void
   sidebarWidth: number
   localTerminals?: LocalTerminalEntry[]
+  /** The active workspace's declared local-terminal group paths, in list order. */
+  localTerminalGroups?: string[]
   onOpenLocalTerminal?: (entry: LocalTerminalEntry) => void
   onOpenLocalSplit?: (entry: LocalTerminalEntry, direction: 'row' | 'column') => void
   /** Open a local terminal entry's directory in the OS file manager. */
@@ -126,6 +134,10 @@ const SHELL_PRESETS: { value: string; labelKey: TranslationKey }[] = [
 ]
 
 const UNGROUPED = '__ungrouped__'
+/** Collapse-key prefix for local-terminal groups, disjoint from connection paths. */
+const LOCAL_GROUP_COLLAPSE_PREFIX = '\u0000local-group:'
+/** Drag target marker for dropping a local terminal directly under Local. */
+const LOCAL_ROOT_DROP_KEY = '__local_root__'
 
 /** How long the locate button's flash class stays on the row (matches CSS). */
 const LOCATE_FLASH_MS = 1600
@@ -167,6 +179,7 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
   onSplitDown,
   sidebarWidth,
   localTerminals = [],
+  localTerminalGroups = [],
   onOpenLocalTerminal,
   onOpenLocalSplit,
   onOpenLocalDir,
@@ -409,6 +422,14 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
     onCollapsedGroupsChange?.(next)
   }
 
+  /** Collapse key for a visible row header (`group:` vs `lgroup:` rows). */
+  const rowCollapseKey = (rowKey: string, groupPath: string): string => {
+    if (rowKey.startsWith('lgroup:')) {
+      return `${LOCAL_GROUP_COLLAPSE_PREFIX}${groupPath}`
+    }
+    return groupPath
+  }
+
   /**
    * Arrow-key navigation over the visible rows (Up/Down/Home/End), fold/unfold
    * with Left/Right, Enter/Space to activate — same as clicking the row. The
@@ -422,8 +443,16 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
     const idx = rows.indexOf(row)
     if (idx < 0) return
     const key = row.dataset.rowKey ?? ''
-    const isGroup = key.startsWith('group:')
-    const path = isGroup ? key.slice('group:'.length) : ''
+    const isConnGroup = key.startsWith('group:')
+    const isLocalGroup = key.startsWith('lgroup:')
+    const isLocalItem = key.startsWith('litem:')
+    const isGroup = isConnGroup || isLocalGroup
+    const path = isConnGroup
+      ? key.slice('group:'.length)
+      : isLocalGroup
+        ? key.slice('lgroup:'.length)
+        : ''
+    const collapseKey = isGroup ? rowCollapseKey(key, path) : ''
     const expanded = row.getAttribute('aria-expanded') === 'true'
 
     switch (e.key) {
@@ -448,15 +477,24 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
         e.preventDefault()
         // Expanded: step into the first child. Collapsed: open in place.
         if (expanded) rows[idx + 1]?.focus()
-        else toggleGroup(path)
+        else toggleGroup(collapseKey)
         break
       case 'ArrowLeft':
         e.preventDefault()
         if (isGroup) {
-          if (expanded) toggleGroup(path)
-          else if (path !== UNGROUPED) {
+          if (expanded) toggleGroup(collapseKey)
+          else if (isConnGroup && path !== UNGROUPED) {
             const parent = groupParentPath(path)
             if (parent) rows.find((r) => r.dataset.rowKey === `group:${parent}`)?.focus()
+          } else if (isLocalGroup) {
+            const parent = groupParentPath(path)
+            if (parent) rows.find((r) => r.dataset.rowKey === `lgroup:${parent}`)?.focus()
+          }
+        } else if (isLocalItem) {
+          const entry = localTerminals.find((item) => item.id === key.slice('litem:'.length))
+          const groupPath = normalizeGroupPath(entry?.group)
+          if (groupPath) {
+            rows.find((r) => r.dataset.rowKey === `lgroup:${groupPath}`)?.focus()
           }
         } else {
           // A connection folds back to its group header (or Ungrouped for one).
@@ -890,8 +928,9 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
           }}
           onDragOver={(e, c) => {
             // Groups only accept drops on group headers (before/after sibling),
-            // never on a connection row.
-            if (dragDataRef.current?.type === 'group') return
+            // never on a connection row; foreign (local-terminal) drags are
+            // handled by their own panel and must not highlight connection rows.
+            if (!dragDataRef.current || dragDataRef.current.type === 'group') return
             e.preventDefault()
             const pos = computeDropPosition(e, e.currentTarget as HTMLElement)
             setDragOverTarget({ key: `conn:${c.id}`, position: pos })
@@ -899,7 +938,7 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
           onDragLeave={() => setDragOverTarget(null)}
           onDrop={(e, c) => {
             e.preventDefault()
-            if (dragDataRef.current?.type === 'group') return
+            if (!dragDataRef.current || dragDataRef.current.type === 'group') return
             const pos = computeDropPosition(e, e.currentTarget as HTMLElement)
             void handleDropConnection({ kind: 'connection', connId: c.id, position: pos })
           }}
@@ -988,13 +1027,18 @@ export const ConnectionManager: React.FC<ConnectionManagerProps> = ({
           >
             <LocalTerminalsSection
               entries={localTerminals}
+              groups={localTerminalGroups}
               filter={filter}
               collapsed={collapsedGroups.includes(LOCAL_TERMINALS_GROUP)}
-              onToggleCollapsed={() => toggleGroup(LOCAL_TERMINALS_GROUP)}
+              collapsedGroups={collapsedGroups}
+              onToggleCollapsed={toggleGroup}
+              onCollapsedGroupsChange={onCollapsedGroupsChange}
               onOpen={onOpenLocalTerminal}
               onOpenSplit={onOpenLocalSplit}
               onOpenInFileManager={onOpenLocalDir}
               onChanged={onLocalTerminalsChanged}
+              onError={onError}
+              onToast={onToast}
             />
             {searching && filteredConnections.length === 0 ? (
               // Distinct from "no connections yet": the list is not empty, the
@@ -1461,26 +1505,41 @@ const LOCAL_TERMINALS_GROUP = '\u0000local-terminals'
 
 interface LocalTerminalsSectionProps {
   entries: LocalTerminalEntry[]
+  /** Declared local-terminal group paths for the active workspace, in list order. */
+  groups?: string[]
   /** The nav column's filter box, shared with the connection list. */
   filter?: string
   /** Persisted collapse state, owned by the panel so it reaches `window.json`. */
   collapsed?: boolean
-  onToggleCollapsed?: () => void
+  /** Workspace-scoped collapse keys (connection + local groups + sentinels). */
+  collapsedGroups?: string[]
+  onToggleCollapsed?: (key: string) => void
+  onCollapsedGroupsChange?: (value: string[]) => void
   onOpen?: (entry: LocalTerminalEntry) => void
   onOpenSplit?: (entry: LocalTerminalEntry, direction: 'row' | 'column') => void
   onOpenInFileManager?: (entry: LocalTerminalEntry) => void
   onChanged?: () => void
+  onError?: (text: string) => void
+  onToast?: (text: string) => void
 }
+
+/** Local-terminal group collapse key (disjoint from connection group paths). */
+const localGroupCollapseKey = (path: string) => `${LOCAL_GROUP_COLLAPSE_PREFIX}${path}`
 
 const LocalTerminalsSection: React.FC<LocalTerminalsSectionProps> = ({
   entries,
+  groups = [],
   filter = '',
   collapsed = false,
+  collapsedGroups = [],
   onToggleCollapsed,
+  onCollapsedGroupsChange,
   onOpen,
   onOpenSplit,
   onOpenInFileManager,
   onChanged,
+  onError,
+  onToast,
 }) => {
   const { t } = useI18n()
   const [modalOpen, setModalOpen] = useState(false)
@@ -1489,6 +1548,10 @@ const LocalTerminalsSection: React.FC<LocalTerminalsSectionProps> = ({
   const [cwd, setCwd] = useState('')
   const [shell, setShell] = useState('cmd')
   const [distro, setDistro] = useState('')
+  // Group path field in the editor: free-text path + indented suggestions.
+  const [groupText, setGroupText] = useState('')
+  const [groupError, setGroupError] = useState('')
+  const [showGroupSuggestions, setShowGroupSuggestions] = useState(false)
   // Installed WSL distributions for the distro dropdown: null = not loaded yet,
   // [] = unavailable (WSL missing / listing failed → fall back to text input).
   const [wslDistros, setWslDistros] = useState<string[] | null>(null)
@@ -1498,8 +1561,38 @@ const LocalTerminalsSection: React.FC<LocalTerminalsSectionProps> = ({
     y: number
     entry: LocalTerminalEntry
   } | null>(null)
+  const [localGroupMenu, setLocalGroupMenu] = useState<{
+    x: number
+    y: number
+    group: string
+  } | null>(null)
+  /** Right-click on the Local root header: create a group / add a terminal. */
+  const [localRootMenu, setLocalRootMenu] = useState<{ x: number; y: number } | null>(null)
+  const [groupRename, setGroupRename] = useState<{
+    oldPath: string
+    parentPath: string
+    value: string
+    error: string
+  } | null>(null)
+  const [groupCreate, setGroupCreate] = useState<{
+    parentPath: string
+    value: string
+    error: string
+  } | null>(null)
+  const [confirmGroupDelete, setConfirmGroupDelete] = useState<string | null>(null)
+  // Drag state for local-terminal entries and group subtrees.
+  const dragDataRef = useRef<{
+    type: 'localItem' | 'localGroup'
+    id?: string
+    group?: string
+  } | null>(null)
+  const [dragOverTarget, setDragOverTarget] = useState<{
+    key: string
+    position: 'before' | 'after'
+  } | null>(null)
 
   const localMenuRef = useRef<HTMLDivElement>(null)
+  const localRootMenuRef = useRef<HTMLDivElement>(null)
   // Close the local context menu on outside click / Escape.
   useEffect(() => {
     if (!localMenu) return
@@ -1518,20 +1611,54 @@ const LocalTerminalsSection: React.FC<LocalTerminalsSectionProps> = ({
     }
   }, [localMenu])
 
-  const openModal = (entry?: LocalTerminalEntry) => {
+  useEffect(() => {
+    if (!localRootMenu) return
+    const onDoc = (e: MouseEvent) => {
+      const el = localRootMenuRef.current
+      if (el && !el.contains(e.target as Node)) setLocalRootMenu(null)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLocalRootMenu(null)
+    }
+    document.addEventListener('mousedown', onDoc)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDoc)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [localRootMenu])
+
+  useEffect(() => {
+    if (!groupRename && !groupCreate) return
+    const onKey = (e: KeyboardEvent) => {
+      if (isDismissKey(e)) {
+        e.preventDefault()
+        setGroupRename(null)
+        setGroupCreate(null)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [groupRename, groupCreate])
+
+  const openModal = (entry?: LocalTerminalEntry, defaultGroup = '') => {
     setSaveError(null)
+    setGroupError('')
+    setShowGroupSuggestions(false)
     if (entry) {
       setEditing(entry)
       setName(entry.name)
       setCwd(entry.cwd)
       setShell(entry.shell)
       setDistro(entry.distro ?? '')
+      setGroupText(entry.group ?? '')
     } else {
       setEditing(null)
       setName('')
       setCwd('')
       setShell('cmd')
       setDistro('')
+      setGroupText(defaultGroup)
     }
     setModalOpen(true)
   }
@@ -1585,6 +1712,11 @@ const LocalTerminalsSection: React.FC<LocalTerminalsSectionProps> = ({
       setSaveError(t('localTermFieldsRequired'))
       return
     }
+    if (!isValidGroupPath(groupText)) {
+      setGroupError(t('groupPathInvalid'))
+      return
+    }
+    const entryGroup = normalizeGroupPath(groupText)
     // Name is optional; fall back to the last path segment of the directory.
     const fallbackName =
       cwd
@@ -1599,7 +1731,14 @@ const LocalTerminalsSection: React.FC<LocalTerminalsSectionProps> = ({
     if (editing) {
       next = current.map((e) =>
         e.id === editing.id
-          ? { ...e, name: finalName, cwd: cwd.trim(), shell, distro: entryDistro }
+          ? {
+              ...e,
+              name: finalName,
+              cwd: cwd.trim(),
+              shell,
+              distro: entryDistro,
+              group: entryGroup,
+            }
           : e,
       )
     } else {
@@ -1611,6 +1750,7 @@ const LocalTerminalsSection: React.FC<LocalTerminalsSectionProps> = ({
           cwd: cwd.trim(),
           shell,
           distro: entryDistro,
+          group: entryGroup,
         },
       ]
     }
@@ -1641,19 +1781,240 @@ const LocalTerminalsSection: React.FC<LocalTerminalsSectionProps> = ({
     setLocalMenu(null)
   }
 
+  /** Move a local entry to a group via the entry's context menu. */
+  const moveLocalEntryToGroup = async (
+    entry: LocalTerminalEntry,
+    groupPath: string | undefined,
+  ) => {
+    setLocalMenu(null)
+    const current = await getLocalTerminals().catch(() => entries)
+    await persist(
+      current.map((e) => (e.id === entry.id ? { ...e, group: normalizeGroupPath(groupPath) } : e)),
+    )
+  }
+
   const shellLabel = (s: string) => {
     const preset = SHELL_PRESETS.find((p) => p.value === s)
     return preset ? t(preset.labelKey) : s
   }
 
+  /** Existing local group paths (declared + implied), in tree order. */
+  const existingGroups = collectGroupPaths(entries, groups)
+  // Indented suggestions for the editor's group box.
+  const groupSuggestions = useMemo(() => {
+    const q = groupText.trim().toLowerCase()
+    return existingGroups
+      .filter(
+        (path) =>
+          !q || path.toLowerCase().includes(q) || groupDisplayPath(path).toLowerCase().includes(q),
+      )
+      .map((path) => ({
+        path,
+        name: unescapeGroupName(groupBaseName(path)),
+        depth: splitGroupSegments(path).length - 1,
+      }))
+  }, [existingGroups, groupText])
+
+  const computeDropPosition = (e: React.DragEvent, el: HTMLElement): 'before' | 'after' => {
+    const rect = el.getBoundingClientRect()
+    return e.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+  }
+
+  /** Persist a dragged entry's new order/group. */
+  const handleDropItem = async (target: {
+    kind: 'connection' | 'group'
+    connId?: string
+    position?: 'before' | 'after'
+    groupPath?: string
+  }) => {
+    const drag = dragDataRef.current
+    dragDataRef.current = null
+    setDragOverTarget(null)
+    if (!drag || drag.type !== 'localItem' || !drag.id) return
+    const plan =
+      target.kind === 'connection' && target.connId
+        ? planConnectionMove(entries, drag.id, {
+            kind: 'connection',
+            connId: target.connId,
+            position: target.position ?? 'before',
+          })
+        : planConnectionMove(entries, drag.id, {
+            kind: 'group',
+            groupPath: target.groupPath,
+          })
+    if (!plan) return
+    const current = await getLocalTerminals().catch(() => entries)
+    await persist(applyEntryMovePlan(current, plan))
+  }
+
+  /** Persist a dragged group subtree (rename when parent changes, then order). */
+  const handleDropGroup = async (targetPath: string, position: 'before' | 'after') => {
+    const drag = dragDataRef.current
+    dragDataRef.current = null
+    setDragOverTarget(null)
+    if (!drag || drag.type !== 'localGroup' || !drag.group) return
+    const plan = planGroupDrop(entries, groups, drag.group, targetPath, position)
+    if (!plan) return
+    try {
+      if (plan.move) {
+        await renameLocalTerminalGroup(plan.move.from, plan.move.to)
+        rewriteLocalCollapsedPrefix(plan.move.from, plan.move.to)
+      }
+      await reorderLocalTerminalGroups(plan.orderedPaths)
+    } catch (e) {
+      onError?.(String(e))
+    }
+    onChanged?.()
+  }
+
+  /** Rewrite local-group collapse keys after a subgroup rename/move. */
+  const rewriteLocalCollapsedPrefix = (oldPath: string, newPath: string) => {
+    if (!onCollapsedGroupsChange) return
+    const local = collapsedGroups
+      .filter((k) => k.startsWith(LOCAL_GROUP_COLLAPSE_PREFIX))
+      .map((k) => k.slice(LOCAL_GROUP_COLLAPSE_PREFIX.length))
+    const rewritten = rewriteCollapsedPrefix(local, oldPath, newPath).map(localGroupCollapseKey)
+    const others = collapsedGroups.filter((k) => !k.startsWith(LOCAL_GROUP_COLLAPSE_PREFIX))
+    onCollapsedGroupsChange([...others, ...rewritten])
+  }
+
+  const remapLocalCollapsedOnDelete = (deletedPath: string) => {
+    if (!onCollapsedGroupsChange) return
+    const local = collapsedGroups
+      .filter((k) => k.startsWith(LOCAL_GROUP_COLLAPSE_PREFIX))
+      .map((k) => k.slice(LOCAL_GROUP_COLLAPSE_PREFIX.length))
+    const remapped = remapCollapsedOnDelete(local, deletedPath).map(localGroupCollapseKey)
+    const others = collapsedGroups.filter((k) => !k.startsWith(LOCAL_GROUP_COLLAPSE_PREFIX))
+    onCollapsedGroupsChange([...others, ...remapped])
+  }
+
+  const openGroupRename = (path: string) => {
+    setLocalGroupMenu(null)
+    setGroupRename({
+      oldPath: path,
+      parentPath: groupParentPath(path) ?? '',
+      value: unescapeGroupName(groupBaseName(path)),
+      error: '',
+    })
+  }
+
+  const submitGroupRename = async () => {
+    if (!groupRename) return
+    const { oldPath, parentPath, value } = groupRename
+    const segment = value.trim()
+    if (!segment) {
+      setGroupRename({ ...groupRename, error: t('groupNameRequired') })
+      return
+    }
+    if (!isValidGroupSegment(segment)) {
+      setGroupRename({ ...groupRename, error: t('groupPathInvalid') })
+      return
+    }
+    const newPath = joinGroupPath(parentPath, segment)
+    if (!newPath || !isValidGroupPath(newPath)) {
+      setGroupRename({ ...groupRename, error: t('groupPathInvalid') })
+      return
+    }
+    if (newPath === oldPath) {
+      setGroupRename(null)
+      return
+    }
+    const oldPrefix = `${oldPath}/`
+    const newPrefix = `${newPath}/`
+    const conflictEntries = entries.some((entry) => {
+      const group = normalizeGroupPath(entry.group)
+      if (!group) return false
+      if (group === oldPath || group.startsWith(oldPrefix)) return false
+      return group === newPath || group.startsWith(newPrefix)
+    })
+    const conflictDeclared = groups.some(
+      (path) =>
+        path !== oldPath &&
+        !path.startsWith(oldPrefix) &&
+        (path === newPath || path.startsWith(newPrefix)),
+    )
+    if (conflictEntries || conflictDeclared) {
+      setGroupRename({ ...groupRename, error: t('groupPathExists') })
+      return
+    }
+    try {
+      await renameLocalTerminalGroup(oldPath, newPath)
+      rewriteLocalCollapsedPrefix(oldPath, newPath)
+      setGroupRename(null)
+      onChanged?.()
+    } catch (e) {
+      const message = String(e)
+      setGroupRename({
+        ...groupRename,
+        error: message.includes('group_path_exists') ? t('groupPathExists') : message,
+      })
+    }
+  }
+
+  const openGroupCreate = (parentPath: string) => {
+    setLocalGroupMenu(null)
+    setGroupCreate({ parentPath, value: '', error: '' })
+  }
+
+  const submitGroupCreate = async () => {
+    if (!groupCreate) return
+    const { parentPath, value } = groupCreate
+    const groupName = value.trim()
+    if (!groupName) {
+      setGroupCreate({ ...groupCreate, error: t('groupNameRequired') })
+      return
+    }
+    if (!isValidGroupSegment(groupName)) {
+      setGroupCreate({ ...groupCreate, error: t('groupPathInvalid') })
+      return
+    }
+    const full = joinGroupPath(parentPath || null, groupName)
+    if (!full || !isValidGroupPath(full)) {
+      setGroupCreate({ ...groupCreate, error: t('groupPathInvalid') })
+      return
+    }
+    if (existingGroups.includes(full)) {
+      setGroupCreate({ ...groupCreate, error: t('groupPathExists') })
+      return
+    }
+    try {
+      await createLocalTerminalGroup(full)
+      setGroupCreate(null)
+      onChanged?.()
+    } catch (e) {
+      const message = String(e)
+      setGroupCreate({
+        ...groupCreate,
+        error: message.includes('group_path_exists') ? t('groupPathExists') : message,
+      })
+    }
+  }
+
+  const handleDeleteGroup = async (path: string) => {
+    try {
+      await deleteLocalTerminalGroup(path)
+      remapLocalCollapsedOnDelete(path)
+    } catch (e) {
+      onError?.(String(e))
+    }
+    setConfirmGroupDelete(null)
+    onChanged?.()
+  }
+
   // `cwd` and `distro` are matchable because a saved entry is usually named
-  // after neither ("repos", "work-wsl") but is found by where it lands.
+  // after neither ("repos", "work-wsl") but is found by where it lands. Group
+  // paths match too, so typing a group name narrows to that subtree.
   const q = filter.toLowerCase()
   const visible = q
     ? entries.filter((entry) =>
-        [entry.name, entry.shell, entry.cwd, entry.distro].some((field) =>
-          field?.toLowerCase().includes(q),
-        ),
+        [
+          entry.name,
+          entry.shell,
+          entry.cwd,
+          entry.distro,
+          entry.group,
+          entry.group ? groupDisplayPath(entry.group) : undefined,
+        ].some((field) => field?.toLowerCase().includes(q)),
       )
     : entries
   // Same rule as the connection groups: searching forces the section open, and
@@ -1661,16 +2022,152 @@ const LocalTerminalsSection: React.FC<LocalTerminalsSectionProps> = ({
   if (q && visible.length === 0) return null
   const isCollapsed = q ? false : collapsed
 
+  const searching = q.length > 0
+  const tree = buildConnectionTree(visible, searching ? undefined : groups)
+  const localCollapsedPaths = collapsedGroups
+    .filter((k) => k.startsWith(LOCAL_GROUP_COLLAPSE_PREFIX))
+    .map((k) => k.slice(LOCAL_GROUP_COLLAPSE_PREFIX.length))
+  const visibleBlocks = flattenConnectionTree(tree, localCollapsedPaths, searching)
+
+  /** One local-terminal entry row at tree depth (0 = flat list). */
+  const renderLocalRow = (entry: LocalTerminalEntry, depth: number, indented: boolean) => {
+    const shellIcon = shellIconName(entry.shell)
+    const dragKey = `litem:${entry.id}`
+    const isDragOver = dragOverTarget?.key === dragKey ? dragOverTarget.position : null
+    return (
+      <div
+        key={entry.id}
+        className={`conn-item local-term-item${indented ? ' indented' : ''}${
+          isDragOver === 'before' ? ' drag-over-before' : ''
+        }${isDragOver === 'after' ? ' drag-over-after' : ''}`}
+        style={depthStyle(depth)}
+        data-row-key={dragKey}
+        tabIndex={-1}
+        onClick={() => onOpen?.(entry)}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          setLocalMenu({ x: e.clientX, y: e.clientY, entry })
+        }}
+        title={`${entry.cwd}  [${shellLabel(entry.shell)}]`}
+        draggable
+        onDragStart={(e) => {
+          dragDataRef.current = {
+            type: 'localItem',
+            id: entry.id,
+            group: normalizeGroupPath(entry.group),
+          }
+          e.dataTransfer.effectAllowed = 'move'
+        }}
+        onDragOver={(e) => {
+          if (dragDataRef.current?.type !== 'localItem') return
+          e.preventDefault()
+          const pos = computeDropPosition(e, e.currentTarget as HTMLElement)
+          setDragOverTarget({ key: dragKey, position: pos })
+        }}
+        onDragLeave={() => {
+          if (dragOverTarget?.key === dragKey) setDragOverTarget(null)
+        }}
+        onDrop={(e) => {
+          e.preventDefault()
+          if (dragDataRef.current?.type !== 'localItem') return
+          const pos = computeDropPosition(e, e.currentTarget as HTMLElement)
+          void handleDropItem({
+            kind: 'connection',
+            connId: entry.id,
+            position: pos,
+          })
+        }}
+        onDragEnd={() => {
+          dragDataRef.current = null
+          setDragOverTarget(null)
+        }}
+      >
+        <span className={`conn-item-icon shell-icon-${shellIcon}`}>
+          <Icon name={shellIcon} size={14} />
+        </span>
+        <span className="conn-item-label">
+          <span className="conn-item-name">{entry.name}</span>
+          <span className="conn-item-sub">{shellLabel(entry.shell)}</span>
+        </span>
+        <span
+          className="conn-item-edit"
+          title={t('editLocalTerminal')}
+          onClick={(e) => {
+            e.stopPropagation()
+            openModal(entry)
+          }}
+        >
+          <Icon name="edit" size={12} />
+        </span>
+        <span
+          className="conn-item-copy"
+          title={t('duplicateLocalTerminal')}
+          onClick={(e) => {
+            e.stopPropagation()
+            void handleDuplicate(entry)
+          }}
+        >
+          <Icon name="copy" size={12} />
+        </span>
+        <span
+          className="conn-item-del"
+          title={t('deleteLocalTerminal')}
+          onClick={(e) => {
+            e.stopPropagation()
+            setConfirmLocalDelete(entry)
+          }}
+        >
+          ×
+        </span>
+      </div>
+    )
+  }
+
   return (
     <div className="conn-group local-terminals-group">
       <div
-        className="conn-group-header"
+        className={`conn-group-header${
+          dragOverTarget?.key === LOCAL_ROOT_DROP_KEY ? ' drag-over' : ''
+        }`}
         aria-expanded={!isCollapsed}
-        onClick={() => onToggleCollapsed?.()}
+        onClick={() => onToggleCollapsed?.(LOCAL_TERMINALS_GROUP)}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          setLocalRootMenu({ x: e.clientX, y: e.clientY })
+        }}
+        onDragOver={(e) => {
+          if (dragDataRef.current?.type !== 'localItem') return
+          e.preventDefault()
+          setDragOverTarget({ key: LOCAL_ROOT_DROP_KEY, position: 'after' })
+        }}
+        onDragLeave={() => {
+          if (dragOverTarget?.key === LOCAL_ROOT_DROP_KEY) setDragOverTarget(null)
+        }}
+        onDrop={(e) => {
+          e.preventDefault()
+          if (dragDataRef.current?.type !== 'localItem') return
+          void handleDropItem({ kind: 'group', groupPath: undefined })
+        }}
+        onDragEnd={() => {
+          dragDataRef.current = null
+          setDragOverTarget(null)
+        }}
       >
         <span className={`collapse-chevron${isCollapsed ? '' : ' expanded'}`} />
         <span className="conn-group-name">{t('localTerminals')}</span>
         <span className="conn-group-count">{visible.length}</span>
+        <button
+          className="conn-group-add"
+          title={t('newGroupAction')}
+          aria-label={t('newGroupAction')}
+          onClick={(e) => {
+            e.stopPropagation()
+            openGroupCreate('')
+          }}
+        >
+          <Icon name="folderPlus" size={11} />
+        </button>
         <button
           className="conn-group-add"
           title={t('addLocalTerminal')}
@@ -1701,59 +2198,97 @@ const LocalTerminalsSection: React.FC<LocalTerminalsSectionProps> = ({
               <span className="conn-item-sub">{t('openLocalShellHint')}</span>
             </span>
           </div>
-          {visible.map((entry) => {
-            const shellIcon = shellIconName(entry.shell)
-            return (
-              <div
-                key={entry.id}
-                className="conn-item local-term-item"
-                onClick={() => onOpen?.(entry)}
-                onContextMenu={(e) => {
-                  e.preventDefault()
-                  setLocalMenu({ x: e.clientX, y: e.clientY, entry })
-                }}
-                title={`${entry.cwd}  [${shellLabel(entry.shell)}]`}
-              >
-                <span className={`conn-item-icon shell-icon-${shellIcon}`}>
-                  <Icon name={shellIcon} size={14} />
-                </span>
-                <span className="conn-item-label">
-                  <span className="conn-item-name">{entry.name}</span>
-                  <span className="conn-item-sub">{shellLabel(entry.shell)}</span>
-                </span>
-                <span
-                  className="conn-item-edit"
-                  title={t('editLocalTerminal')}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    openModal(entry)
-                  }}
-                >
-                  <Icon name="edit" size={12} />
-                </span>
-                <span
-                  className="conn-item-copy"
-                  title={t('duplicateLocalTerminal')}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    void handleDuplicate(entry)
-                  }}
-                >
-                  <Icon name="copy" size={12} />
-                </span>
-                <span
-                  className="conn-item-del"
-                  title={t('deleteLocalTerminal')}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    setConfirmLocalDelete(entry)
-                  }}
-                >
-                  ×
-                </span>
-              </div>
-            )
-          })}
+          {tree.roots.length === 0 ? (
+            visible.map((entry) => renderLocalRow(entry, 0, false))
+          ) : (
+            <>
+              {/* Ungrouped entries belong directly to Local, with no synthetic
+                  "Ungrouped" header of their own. */}
+              {tree.ungrouped.map((entry) => renderLocalRow(entry, 1, true))}
+              {visibleBlocks.map(({ node, collapsed: nodeCollapsed, connections }) => {
+                const isGroupDragOver = dragOverTarget?.key === `lgroup:${node.path}`
+                return (
+                  <div key={node.path} className="conn-group" data-group-path={node.path}>
+                    <div
+                      className={`conn-group-header${isGroupDragOver ? ' drag-over' : ''}`}
+                      // Local groups are one level below the Local header.
+                      style={depthStyle(node.depth + 1)}
+                      data-row-key={`lgroup:${node.path}`}
+                      tabIndex={-1}
+                      aria-expanded={!nodeCollapsed}
+                      onClick={() => onToggleCollapsed?.(localGroupCollapseKey(node.path))}
+                      onContextMenu={(e) => {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setLocalGroupMenu({ x: e.clientX, y: e.clientY, group: node.path })
+                      }}
+                      draggable
+                      onDragStart={(e) => {
+                        dragDataRef.current = { type: 'localGroup', group: node.path }
+                        e.dataTransfer.effectAllowed = 'move'
+                      }}
+                      onDragOver={(e) => {
+                        const drag = dragDataRef.current
+                        if (!drag) return
+                        if (drag.type === 'localItem') {
+                          e.preventDefault()
+                          setDragOverTarget({ key: `lgroup:${node.path}`, position: 'after' })
+                          return
+                        }
+                        if (!drag.group) return
+                        if (
+                          planGroupDrop(entries, groups, drag.group, node.path, 'before') === null
+                        ) {
+                          return
+                        }
+                        e.preventDefault()
+                        const pos = computeDropPosition(e, e.currentTarget as HTMLElement)
+                        setDragOverTarget({ key: `lgroup:${node.path}`, position: pos })
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverTarget?.key === `lgroup:${node.path}`) {
+                          setDragOverTarget(null)
+                        }
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault()
+                        const drag = dragDataRef.current
+                        if (!drag) return
+                        if (drag.type === 'localItem') {
+                          void handleDropItem({ kind: 'group', groupPath: node.path })
+                        } else if (drag.type === 'localGroup') {
+                          const pos = computeDropPosition(e, e.currentTarget as HTMLElement)
+                          void handleDropGroup(node.path, pos)
+                        }
+                      }}
+                      onDragEnd={() => {
+                        dragDataRef.current = null
+                        setDragOverTarget(null)
+                      }}
+                    >
+                      <span className={`collapse-chevron${nodeCollapsed ? '' : ' expanded'}`} />
+                      <span className="conn-group-name" title={groupDisplayPath(node.path)}>
+                        {node.name}
+                      </span>
+                      <span className="conn-group-count">{node.totalCount}</span>
+                      <button
+                        className="conn-group-add"
+                        title={t('addLocalTerminal')}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          openModal(undefined, node.path)
+                        }}
+                      >
+                        +
+                      </button>
+                    </div>
+                    {!nodeCollapsed &&
+                      connections.map((entry) => renderLocalRow(entry, node.depth + 2, true))}
+                  </div>
+                )
+              })}
+            </>
+          )}
         </div>
       )}
 
@@ -1805,6 +2340,65 @@ const LocalTerminalsSection: React.FC<LocalTerminalsSectionProps> = ({
                   )}
                 </select>
               </label>
+              <div className="form-group">
+                <label>{t('group')}</label>
+                <div
+                  className="group-path-combo"
+                  onBlur={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                      setShowGroupSuggestions(false)
+                    }
+                  }}
+                >
+                  <ClearableInput
+                    value={groupText}
+                    onValueChange={(v) => {
+                      setGroupText(v)
+                      setGroupError('')
+                      setShowGroupSuggestions(true)
+                    }}
+                    onFocus={() => setShowGroupSuggestions(true)}
+                    placeholder={t('groupPathPlaceholder')}
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                  {showGroupSuggestions && existingGroups.length > 0 && (
+                    <ul className="serial-port-suggestions group-path-suggestions">
+                      <li
+                        className="group-path-none"
+                        onMouseDown={(e) => {
+                          e.preventDefault()
+                          setGroupText('')
+                          setGroupError('')
+                          setShowGroupSuggestions(false)
+                        }}
+                      >
+                        {t('noGroup')}
+                      </li>
+                      {groupSuggestions.map((s) => (
+                        <li
+                          key={s.path}
+                          className="group-path-option"
+                          style={{ paddingLeft: 12 + s.depth * 12 }}
+                          title={groupDisplayPath(s.path)}
+                          onMouseDown={(e) => {
+                            e.preventDefault()
+                            setGroupText(s.path)
+                            setGroupError('')
+                            setShowGroupSuggestions(false)
+                          }}
+                        >
+                          {s.name}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+                <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
+                  {t('groupEscapeHint')}
+                </div>
+                {groupError && <div className="form-error">{groupError}</div>}
+              </div>
               {isWslShell(shell) && (
                 <label className="modal-field">
                   <span>{t('wslDistro')}</span>
@@ -1884,6 +2478,31 @@ const LocalTerminalsSection: React.FC<LocalTerminalsSectionProps> = ({
             </div>
           )}
           <div className="context-menu-divider" />
+          <div className="context-menu-label">{t('snippetMoveToGroup')}</div>
+          {existingGroups.map((path) => {
+            const current = normalizeGroupPath(localMenu.entry.group)
+            const active = current === path
+            return (
+              <div
+                key={path}
+                className={`context-menu-item${active ? ' active' : ''}`}
+                style={{ paddingLeft: 16 + (splitGroupSegments(path).length - 1) * 12 }}
+                title={groupDisplayPath(path)}
+                onClick={() => void moveLocalEntryToGroup(localMenu.entry, path)}
+              >
+                <Icon name="folder" size={12} /> {groupDisplayPath(path)}
+              </div>
+            )
+          })}
+          <div
+            className={`context-menu-item${
+              normalizeGroupPath(localMenu.entry.group) === undefined ? ' active' : ''
+            }`}
+            onClick={() => void moveLocalEntryToGroup(localMenu.entry, undefined)}
+          >
+            <Icon name="folder" size={12} /> {t('ungrouped')}
+          </div>
+          <div className="context-menu-divider" />
           <div
             className="context-menu-item"
             onClick={() => {
@@ -1927,6 +2546,161 @@ const LocalTerminalsSection: React.FC<LocalTerminalsSectionProps> = ({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {localRootMenu && (
+        <div
+          className="context-menu"
+          style={{ left: localRootMenu.x, top: localRootMenu.y }}
+          ref={localRootMenuRef}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div
+            className="context-menu-item"
+            onClick={() => {
+              setLocalRootMenu(null)
+              openGroupCreate('')
+            }}
+          >
+            <Icon name="folderPlus" size={12} /> {t('newGroupAction')}
+          </div>
+          <div
+            className="context-menu-item"
+            onClick={() => {
+              setLocalRootMenu(null)
+              openModal()
+            }}
+          >
+            <Icon name="plus" size={12} /> {t('addLocalTerminal')}
+          </div>
+        </div>
+      )}
+
+      {localGroupMenu && (
+        <GroupContextMenu
+          x={localGroupMenu.x}
+          y={localGroupMenu.y}
+          onRename={() => openGroupRename(localGroupMenu.group)}
+          onNewSubgroup={() => openGroupCreate(localGroupMenu.group)}
+          onCopyPath={() => {
+            const path = localGroupMenu.group
+            void copyText(path)
+            onToast?.(t('groupPathCopied', { path }))
+            setLocalGroupMenu(null)
+          }}
+          onDelete={() => {
+            setConfirmGroupDelete(localGroupMenu.group)
+            setLocalGroupMenu(null)
+          }}
+          onClose={() => setLocalGroupMenu(null)}
+        />
+      )}
+
+      {confirmGroupDelete && (
+        <div className="modal-overlay">
+          <div className="modal">
+            <div className="modal-title">{t('deleteGroup')}</div>
+            <div className="modal-body" style={{ padding: '12px 20px', whiteSpace: 'pre-line' }}>
+              {t('deleteLocalGroupConfirm', { group: confirmGroupDelete })}
+            </div>
+            <div className="modal-actions">
+              <button onClick={() => setConfirmGroupDelete(null)}>{t('cancel')}</button>
+              <button
+                className="danger"
+                onClick={() => {
+                  const path = confirmGroupDelete
+                  setConfirmGroupDelete(null)
+                  void handleDeleteGroup(path)
+                }}
+              >
+                {t('delete')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {groupRename && (
+        <div className="modal-overlay">
+          <form
+            className="modal"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void submitGroupRename()
+            }}
+          >
+            <div className="modal-title">{t('renameGroup')}</div>
+            <div className="modal-body" style={{ padding: '12px 20px' }}>
+              {groupRename.parentPath && (
+                <div className="group-rename-parent">
+                  {t('groupParentPath')}: {groupDisplayPath(groupRename.parentPath)}
+                </div>
+              )}
+              <div className="form-group">
+                <label>{t('group')}</label>
+                <input
+                  autoFocus
+                  value={groupRename.value}
+                  placeholder={t('groupNamePlaceholder')}
+                  onChange={(e) =>
+                    setGroupRename({ ...groupRename, value: e.target.value, error: '' })
+                  }
+                  onFocus={(e) => e.currentTarget.select()}
+                />
+              </div>
+              {groupRename.error && <div className="form-error">{groupRename.error}</div>}
+            </div>
+            <div className="modal-actions">
+              <button type="button" onClick={() => setGroupRename(null)}>
+                {t('cancel')}
+              </button>
+              <button type="submit" className="primary">
+                {t('rename')}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {groupCreate && (
+        <div className="modal-overlay">
+          <form
+            className="modal"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void submitGroupCreate()
+            }}
+          >
+            <div className="modal-title">{t('newGroupAction')}</div>
+            <div className="modal-body" style={{ padding: '12px 20px' }}>
+              {groupCreate.parentPath && (
+                <div className="group-rename-parent">
+                  {t('groupParentPath')}: {groupDisplayPath(groupCreate.parentPath)}
+                </div>
+              )}
+              <div className="form-group">
+                <label>{t('group')}</label>
+                <input
+                  autoFocus
+                  value={groupCreate.value}
+                  placeholder={t('groupNamePlaceholder')}
+                  onChange={(e) =>
+                    setGroupCreate({ ...groupCreate, value: e.target.value, error: '' })
+                  }
+                />
+              </div>
+              {groupCreate.error && <div className="form-error">{groupCreate.error}</div>}
+            </div>
+            <div className="modal-actions">
+              <button type="button" onClick={() => setGroupCreate(null)}>
+                {t('cancel')}
+              </button>
+              <button type="submit" className="primary">
+                {t('create')}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

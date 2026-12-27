@@ -1367,6 +1367,8 @@ pub struct AppState {
   pub local_shell_dirs: StdMutex<Vec<LocalShellDir>>,
   /// Saved local terminal entries (user-defined local shells with a cwd + shell)
   pub local_terminals: StdMutex<Vec<LocalTerminalEntry>>,
+  /// Explicitly declared local-terminal groups (ordered, workspace-scoped).
+  pub local_terminal_groups: StdMutex<Vec<GroupInfo>>,
   /// Saved `kubectl port-forward` rules, reopened by the panel in a later session.
   pub k8s_forward_rules: StdMutex<Vec<crate::k8s_forward::K8sForwardRule>>,
   /// Active port-forwarding tunnels: id → runtime (acceptor task + metadata).
@@ -1406,6 +1408,9 @@ pub struct LocalTerminalEntry {
   pub name: String,
   pub cwd: String,
   pub shell: String,
+  /// Optional group path, same escaped `/`-separated format as connection groups.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub group: Option<String>,
   /// Workspace this entry belongs to. Absent on entries written before local
   /// terminals became workspace-scoped, and those resolve to `default`.
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1515,6 +1520,7 @@ impl AppState {
       get_initial_connections(base_dir.as_deref());
     let ai_config = crate::ai::load_ai_config_in(base_dir.as_deref()).ok();
     let local_terminals = get_initial_local_terminals(base_dir.as_deref());
+    let local_terminal_groups = get_initial_local_terminal_groups(base_dir.as_deref());
     let k8s_forward_rules = crate::k8s_forward::load_rules(base_dir.as_deref());
     Self {
       base_dir,
@@ -1567,6 +1573,7 @@ impl AppState {
       local_shells: StdMutex::new(HashMap::new()),
       local_shell_dirs: StdMutex::new(Vec::new()),
       local_terminals: StdMutex::new(local_terminals),
+      local_terminal_groups: StdMutex::new(local_terminal_groups),
       k8s_forward_rules: StdMutex::new(k8s_forward_rules),
       tunnels: StdMutex::new(HashMap::new()),
       next_tunnel_id: AtomicU64::new(1),
@@ -1614,6 +1621,33 @@ pub fn get_local_terminals_path() -> Option<std::path::PathBuf> {
 /// Local-terminals path under an explicit base dir (test override).
 pub fn local_terminals_path_in(base_dir: &std::path::Path) -> std::path::PathBuf {
   base_dir.join("local_terminals.json")
+}
+
+/// Load saved local-terminal group declarations from `local_terminal_groups.json`.
+fn get_initial_local_terminal_groups(base_dir: Option<&std::path::Path>) -> Vec<GroupInfo> {
+  let path = base_dir
+    .map(local_terminal_groups_path_in)
+    .or_else(get_local_terminal_groups_path);
+  if let Some(ref path) = path {
+    if path.exists() {
+      if let Ok(content) = std::fs::read_to_string(path) {
+        if let Ok(groups) = serde_json::from_str::<Vec<GroupInfo>>(&content) {
+          return groups;
+        }
+      }
+    }
+  }
+  Vec::new()
+}
+
+/// Path to the local-terminal groups config file.
+pub fn get_local_terminal_groups_path() -> Option<std::path::PathBuf> {
+  dirs::config_dir().map(|p| p.join("wrolp-terminal").join("local_terminal_groups.json"))
+}
+
+/// Local-terminal groups path under an explicit base dir (test override).
+pub fn local_terminal_groups_path_in(base_dir: &std::path::Path) -> std::path::PathBuf {
+  base_dir.join("local_terminal_groups.json")
 }
 
 /// Load initial connection list, groups, workspaces, and active workspace id from

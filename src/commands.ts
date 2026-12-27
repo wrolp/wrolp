@@ -717,6 +717,27 @@ export async function saveLocalTerminals(entries: LocalTerminalEntry[]): Promise
   await invoke('save_local_terminals', { entries })
 }
 
+/// Declared local-terminal group paths for the active workspace, in list order.
+export async function listLocalTerminalGroups(): Promise<string[]> {
+  return await invoke<string[]>('list_local_terminal_groups')
+}
+
+export async function createLocalTerminalGroup(path: string): Promise<boolean> {
+  return await invoke<boolean>('create_local_terminal_group', { path })
+}
+
+export async function reorderLocalTerminalGroups(orderedPaths: string[]): Promise<boolean> {
+  return await invoke<boolean>('reorder_local_terminal_groups', { orderedPaths })
+}
+
+export async function renameLocalTerminalGroup(oldName: string, newName: string): Promise<boolean> {
+  return await invoke<boolean>('rename_local_terminal_group', { oldName, newName })
+}
+
+export async function deleteLocalTerminalGroup(groupName: string): Promise<boolean> {
+  return await invoke<boolean>('delete_local_terminal_group', { groupName })
+}
+
 /// Send input to a local shell.
 export async function localSendInput(tabId: number, data: string): Promise<boolean> {
   return await invoke<boolean>('local_send_input', { tabId, data })

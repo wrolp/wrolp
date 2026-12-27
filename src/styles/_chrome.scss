@@ -848,6 +848,13 @@ html[data-theme='dark'] .titlebar-btn {
   display: flex;
   align-items: center;
   gap: 4px;
+
+  // The Local header is the section's only toolbar (there is no panel head
+  // above it), so its new-group / add-terminal buttons stay visible instead
+  // of waiting for hover like a nested group's "+".
+  .local-terminals-group > & .conn-group-add {
+    display: flex;
+  }
   // `--depth` is set inline by the tree rows; 0 keeps the original padding.
   padding: 4px 8px 2px calc(8px + var(--depth, 0) * 14px);
 
@@ -1338,6 +1345,23 @@ html[data-theme='dark'] .titlebar-btn {
 // flavour instead of a connection kind.
 .conn-item {
   padding-left: 24px;
+
+  // Local-terminal rows in a group tree indent one step per level, matching
+  // the connection tree's `--depth` indentation.
+  &.indented {
+    padding-left: calc(8px + var(--depth, 1) * 14px);
+  }
+
+  // Drag-and-drop visual feedback (same cues as `.connection-item`).
+  &.drag-over-before {
+    border-top: 2px solid var(--border-focus);
+    padding-top: 4px;
+  }
+
+  &.drag-over-after {
+    border-bottom: 2px solid var(--border-focus);
+    padding-bottom: 4px;
+  }
 
   // Local-terminal entries tint the tile by shell flavour, so cmd / PowerShell /
   // bash / WSL / Git Bash stay apart at a glance. These used to be five raw hexes

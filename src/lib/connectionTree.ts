@@ -15,7 +15,13 @@ export const MAX_GROUP_DEPTH = 6
 export const MAX_GROUP_SEGMENT_LENGTH = 48
 export const MAX_GROUP_PATH_LENGTH = 200
 
-export interface ConnectionTreeNode {
+/** Minimum shape the tree helpers need: an identity and an optional group path. */
+export interface GroupedEntry {
+  id: string
+  group?: string
+}
+
+export interface ConnectionTreeNode<T extends GroupedEntry = ConnectionConfig> {
   /** Full path — the collapse key and the value written to `ConnectionConfig.group`. */
   path: string
   /** Last path segment, the label a header shows. */
@@ -23,26 +29,26 @@ export interface ConnectionTreeNode {
   /** 0 for a top-level group. */
   depth: number
   parentPath: string | null
-  children: ConnectionTreeNode[]
-  /** Connections attached directly to this node, in list order. */
-  connections: ConnectionConfig[]
-  /** Own connections plus every descendant's, for the header count. */
+  children: ConnectionTreeNode<T>[]
+  /** Entries attached directly to this node, in list order. */
+  connections: T[]
+  /** Own entries plus every descendant's, for the header count. */
   totalCount: number
 }
 
-export interface ConnectionTree {
-  roots: ConnectionTreeNode[]
-  /** Connections without a group; rendered as their own block after the tree. */
-  ungrouped: ConnectionConfig[]
+export interface ConnectionTree<T extends GroupedEntry = ConnectionConfig> {
+  roots: ConnectionTreeNode<T>[]
+  /** Entries without a group; rendered as their own block after the tree. */
+  ungrouped: T[]
   /** Every node keyed by full path. */
-  nodes: Map<string, ConnectionTreeNode>
+  nodes: Map<string, ConnectionTreeNode<T>>
 }
 
-export interface ConnectionTreeBlock {
-  node: ConnectionTreeNode
+export interface ConnectionTreeBlock<T extends GroupedEntry = ConnectionConfig> {
+  node: ConnectionTreeNode<T>
   collapsed: boolean
   /** Empty while collapsed. */
-  connections: ConnectionConfig[]
+  connections: T[]
 }
 
 export interface GroupPathSuggestion {
@@ -55,6 +61,27 @@ export interface ConnectionMovePlan {
   orderedIds: string[]
   /** Empty string means "ungrouped". Only present when a group changed. */
   groupUpdates: Record<string, string>
+}
+
+/** Apply a move plan to an entry list: group overrides then the planned order. */
+export function applyEntryMovePlan<T extends GroupedEntry>(
+  entries: readonly T[],
+  plan: ConnectionMovePlan,
+): T[] {
+  const updated = entries.map((entry) => {
+    if (!Object.prototype.hasOwnProperty.call(plan.groupUpdates, entry.id)) return entry
+    const group = normalizeGroupPath(plan.groupUpdates[entry.id])
+    return { ...entry, group }
+  })
+  const byId = new Map(updated.map((entry) => [entry.id, entry]))
+  const ordered: T[] = []
+  for (const id of plan.orderedIds) {
+    const entry = byId.get(id)
+    if (!entry) continue
+    ordered.push(entry)
+    byId.delete(id)
+  }
+  return [...ordered, ...updated.filter((entry) => byId.has(entry.id))]
 }
 
 export const GROUP_SEGMENT_ESCAPE = '\\'
@@ -193,12 +220,12 @@ export function joinGroupPath(
   return parent ? `${parent}${GROUP_PATH_SEPARATOR}${seg}` : seg
 }
 
-function emptyNode(
+function emptyNode<T extends GroupedEntry>(
   path: string,
   name: string,
   depth: number,
   parentPath: string | null,
-): ConnectionTreeNode {
+): ConnectionTreeNode<T> {
   return { path, name, depth, parentPath, children: [], connections: [], totalCount: 0 }
 }
 
@@ -213,13 +240,13 @@ function emptyNode(
  *   "Prod/Asia/Shanghai" has connections; undeclared siblings follow the
  *   declared ones, ordered by the first appearance of any path segment below.
  */
-export function buildConnectionTree(
-  connections: ConnectionConfig[],
+export function buildConnectionTree<T extends GroupedEntry>(
+  connections: readonly T[],
   explicitGroups: readonly string[] = [],
-): ConnectionTree {
-  const nodes = new Map<string, ConnectionTreeNode>()
-  const roots: ConnectionTreeNode[] = []
-  const ungrouped: ConnectionConfig[] = []
+): ConnectionTree<T> {
+  const nodes = new Map<string, ConnectionTreeNode<T>>()
+  const roots: ConnectionTreeNode<T>[] = []
+  const ungrouped: T[] = []
 
   /** Create `path` and its missing ancestors, appending in creation order. */
   const ensureChain = (path: string) => {
@@ -260,7 +287,7 @@ export function buildConnectionTree(
     nodes.get(path)!.connections.push(conn)
   }
 
-  const countSubtree = (node: ConnectionTreeNode): number => {
+  const countSubtree = (node: ConnectionTreeNode<T>): number => {
     let total = node.connections.length
     for (const child of node.children) total += countSubtree(child)
     node.totalCount = total
@@ -276,14 +303,14 @@ export function buildConnectionTree(
  * header but drop both their connections and every descendant block; filtering
  * passes `forceExpand` so a match is never hidden behind a collapsed ancestor.
  */
-export function flattenConnectionTree(
-  tree: ConnectionTree,
+export function flattenConnectionTree<T extends GroupedEntry>(
+  tree: ConnectionTree<T>,
   collapsedPaths: readonly string[],
   forceExpand = false,
-): ConnectionTreeBlock[] {
-  const blocks: ConnectionTreeBlock[] = []
+): ConnectionTreeBlock<T>[] {
+  const blocks: ConnectionTreeBlock<T>[] = []
   const collapsed = new Set(collapsedPaths)
-  const walk = (node: ConnectionTreeNode) => {
+  const walk = (node: ConnectionTreeNode<T>) => {
     const isCollapsed = !forceExpand && collapsed.has(node.path)
     blocks.push({
       node,
@@ -298,13 +325,13 @@ export function flattenConnectionTree(
 
 /** Existing group paths in tree order (declared + imagined), used by the editor's
  *  suggestion list. */
-export function collectPathSuggestions(
-  connections: ConnectionConfig[],
+export function collectPathSuggestions<T extends GroupedEntry>(
+  connections: readonly T[],
   explicitGroups: readonly string[] = [],
 ): GroupPathSuggestion[] {
   const tree = buildConnectionTree(connections, explicitGroups)
   const out: GroupPathSuggestion[] = []
-  const walk = (node: ConnectionTreeNode) => {
+  const walk = (node: ConnectionTreeNode<T>) => {
     out.push({ path: node.path, name: node.name, depth: node.depth })
     for (const child of node.children) walk(child)
   }
@@ -313,8 +340,8 @@ export function collectPathSuggestions(
 }
 
 /** Existing group paths (including implied ancestors), tree-ordered. */
-export function collectGroupPaths(
-  connections: ConnectionConfig[],
+export function collectGroupPaths<T extends GroupedEntry>(
+  connections: readonly T[],
   explicitGroups: readonly string[] = [],
 ): string[] {
   return collectPathSuggestions(connections, explicitGroups).map((s) => s.path)
@@ -325,8 +352,8 @@ export function collectGroupPaths(
  *  - onto a connection row → insert before/after it, and adopt its group;
  *  - onto a group header → append to that group (undefined = ungrouped).
  */
-export function planConnectionMove(
-  connections: ConnectionConfig[],
+export function planConnectionMove<T extends GroupedEntry>(
+  connections: readonly T[],
   dragId: string,
   target:
     | { kind: 'connection'; connId: string; position: 'before' | 'after' }
@@ -395,8 +422,8 @@ export interface GroupDropPlan {
  * The returned `orderedPaths` is the full pre-order path list of the tree after
  * the drop; siblings keep the relative order of this list.
  */
-export function planGroupDrop(
-  connections: ConnectionConfig[],
+export function planGroupDrop<T extends GroupedEntry>(
+  connections: readonly T[],
   explicitGroups: readonly string[],
   dragPathRaw: string,
   targetPathRaw: string,
@@ -455,7 +482,7 @@ export function planGroupDrop(
     ? connections.map((c) => {
         const g = normalizeGroupPath(c.group)
         if (!g || !(g === dragPath || g.startsWith(dragPrefix))) return c
-        return { ...c, group: `${newPath}${g.slice(dragPath.length)}` }
+        return { ...c, group: `${newPath}${g.slice(dragPath.length)}` } as T
       })
     : connections
   const movedExplicit = moved

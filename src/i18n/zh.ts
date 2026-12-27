@@ -337,6 +337,7 @@ const zh: Partial<Record<TranslationKey, string>> = {
   splitDown: '下方拆分',
   deleteConnectionConfirm: '删除连接“{name}”？',
   deleteGroupConfirm: '删除分组“{group}”？\n该分组及子分组下的连接将移至上一级。',
+  deleteLocalGroupConfirm: '删除分组“{group}”？\n该分组及子分组下的本地终端将移至上一级。',
   addConnectionTo: '添加连接到 {group}',
   addTunnel: '添加 SSH 隧道',
   editTunnel: '编辑 SSH 隧道',

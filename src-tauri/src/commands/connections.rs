@@ -354,9 +354,15 @@ pub async fn delete_workspace(
   {
     let mut terminals = state.local_terminals.lock().map_err(|e| e.to_string())?;
     terminals.retain(|t| crate::ssh_session::local_entry_workspace(t) != workspace_id.as_str());
+    let mut local_groups = state
+      .local_terminal_groups
+      .lock()
+      .map_err(|e| e.to_string())?;
+    local_groups.retain(|g| g.workspace_id != workspace_id);
   }
   persist_connections(&state).await?;
   persist_local_terminals(&state).await?;
+  persist_local_terminal_groups(&state).await?;
   Ok(true)
 }
 
@@ -437,6 +443,7 @@ pub async fn save_local_terminals(
     let mut incoming = entries;
     for entry in &mut incoming {
       entry.workspace_id = Some(active_id.clone());
+      entry.group = entry.group.as_deref().and_then(|g| normalize_group_path(g));
     }
     store.extend(incoming);
   }
@@ -462,6 +469,292 @@ async fn persist_local_terminals(state: &AppState) -> Result<(), String> {
     std::fs::write(path, json).map_err(|e| e.to_string())?;
   }
   Ok(())
+}
+
+/// Write the local-terminal group declarations to `local_terminal_groups.json`.
+async fn persist_local_terminal_groups(state: &AppState) -> Result<(), String> {
+  let groups = {
+    let store = state
+      .local_terminal_groups
+      .lock()
+      .map_err(|e| e.to_string())?;
+    store.clone()
+  };
+  let path = data_dir_for(state.base_dir.as_deref())
+    .map(|p| p.join("local_terminal_groups.json"))
+    .or_else(crate::ssh_session::get_local_terminal_groups_path);
+  if let Some(ref path) = path {
+    if let Some(parent) = path.parent() {
+      let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serde_json::to_string_pretty(&groups).map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| e.to_string())?;
+  }
+  Ok(())
+}
+
+/// Does `path` already exist among the active workspace's local-terminal
+/// groups, either declared or implied by an entry's group path?
+fn local_group_path_taken(
+  entries: &[LocalTerminalEntry],
+  groups: &[GroupInfo],
+  workspace_id: &str,
+  path: &str,
+) -> bool {
+  let prefix = format!("{}/", path);
+  let declared = groups
+    .iter()
+    .any(|g| g.workspace_id == workspace_id && (g.path == path || g.path.starts_with(&prefix)));
+  declared
+    || entries.iter().any(|entry| {
+      if crate::ssh_session::local_entry_workspace(entry) != workspace_id {
+        return false;
+      }
+      match entry.group.as_deref().and_then(|g| normalize_group_path(g)) {
+        Some(group) => group == path || group.starts_with(&prefix),
+        None => false,
+      }
+    })
+}
+
+/// Declared local-terminal group paths for the active workspace, in list order.
+#[tauri::command]
+pub async fn list_local_terminal_groups(
+  state: tauri::State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+  let active_id = state
+    .active_workspace_id
+    .lock()
+    .map_err(|e| e.to_string())?
+    .clone();
+  let groups = state
+    .local_terminal_groups
+    .lock()
+    .map_err(|e| e.to_string())?;
+  Ok(
+    groups
+      .iter()
+      .filter(|g| g.workspace_id == active_id)
+      .map(|g| g.path.clone())
+      .collect(),
+  )
+}
+
+/// Declare an empty local-terminal group in the active workspace.
+#[tauri::command]
+pub async fn create_local_terminal_group(
+  state: tauri::State<'_, AppState>,
+  path: String,
+) -> Result<bool, String> {
+  let path = normalize_group_path(&path).ok_or_else(|| "group_path_empty".to_string())?;
+  let active_id = state
+    .active_workspace_id
+    .lock()
+    .map_err(|e| e.to_string())?
+    .clone();
+  {
+    let entries = state.local_terminals.lock().map_err(|e| e.to_string())?;
+    let mut groups = state
+      .local_terminal_groups
+      .lock()
+      .map_err(|e| e.to_string())?;
+    if local_group_path_taken(&entries, &groups, &active_id, &path) {
+      return Err("group_path_exists".to_string());
+    }
+    groups.push(GroupInfo {
+      path,
+      workspace_id: active_id,
+    });
+  }
+  persist_local_terminal_groups(&state).await?;
+  Ok(true)
+}
+
+/// Replace the active workspace's declared local-terminal groups with
+/// `ordered_paths` (normalized and deduplicated).
+#[tauri::command]
+pub async fn reorder_local_terminal_groups(
+  state: tauri::State<'_, AppState>,
+  ordered_paths: Vec<String>,
+) -> Result<bool, String> {
+  let active_id = state
+    .active_workspace_id
+    .lock()
+    .map_err(|e| e.to_string())?
+    .clone();
+  {
+    let mut groups = state
+      .local_terminal_groups
+      .lock()
+      .map_err(|e| e.to_string())?;
+    let mut seen = std::collections::HashSet::new();
+    let mut next: Vec<GroupInfo> = Vec::new();
+    for raw in ordered_paths {
+      let Some(path) = normalize_group_path(&raw) else {
+        continue;
+      };
+      if seen.insert(path.clone()) {
+        next.push(GroupInfo {
+          path,
+          workspace_id: active_id.clone(),
+        });
+      }
+    }
+    groups.retain(|g| g.workspace_id != active_id);
+    groups.extend(next);
+  }
+  persist_local_terminal_groups(&state).await?;
+  Ok(true)
+}
+
+/// Rename a local-terminal group subtree in the active workspace.
+#[tauri::command]
+pub async fn rename_local_terminal_group(
+  state: tauri::State<'_, AppState>,
+  old_name: String,
+  new_name: String,
+) -> Result<bool, String> {
+  let old_path = normalize_group_path(&old_name).ok_or_else(|| "group_path_empty".to_string())?;
+  let new_path = normalize_group_path(&new_name).ok_or_else(|| "group_path_empty".to_string())?;
+  if old_path == new_path {
+    return Ok(false);
+  }
+  let active_id = state
+    .active_workspace_id
+    .lock()
+    .map_err(|e| e.to_string())?
+    .clone();
+  let changed = {
+    let mut entries = state.local_terminals.lock().map_err(|e| e.to_string())?;
+    let mut groups = state
+      .local_terminal_groups
+      .lock()
+      .map_err(|e| e.to_string())?;
+    let old_prefix = format!("{}/", old_path);
+    let new_prefix = format!("{}/", new_path);
+    let conflict_entries = entries.iter().any(|entry| {
+      if crate::ssh_session::local_entry_workspace(entry) != active_id {
+        return false;
+      }
+      let Some(group) = entry.group.as_deref().and_then(|g| normalize_group_path(g)) else {
+        return false;
+      };
+      if group == old_path || group.starts_with(&old_prefix) {
+        return false;
+      }
+      group == new_path || group.starts_with(&new_prefix)
+    });
+    let conflict_groups = groups.iter().any(|g| {
+      g.workspace_id == active_id
+        && g.path != old_path
+        && !g.path.starts_with(&old_prefix)
+        && (g.path == new_path || g.path.starts_with(&new_prefix))
+    });
+    if conflict_entries || conflict_groups {
+      return Err("group_path_exists".to_string());
+    }
+    let mut any = false;
+    for entry in entries.iter_mut() {
+      if crate::ssh_session::local_entry_workspace(entry) != active_id {
+        continue;
+      }
+      let Some(group) = entry.group.as_deref().and_then(|g| normalize_group_path(g)) else {
+        continue;
+      };
+      if group == old_path {
+        entry.group = Some(new_path.clone());
+        any = true;
+      } else if let Some(suffix) = group.strip_prefix(&old_prefix) {
+        entry.group = Some(format!("{}/{}", new_path, suffix));
+        any = true;
+      }
+    }
+    for group in groups.iter_mut() {
+      if group.workspace_id != active_id {
+        continue;
+      }
+      if group.path == old_path {
+        group.path = new_path.clone();
+        any = true;
+      } else if let Some(suffix) = group.path.strip_prefix(&old_prefix) {
+        group.path = format!("{}/{}", new_path, suffix);
+        any = true;
+      }
+    }
+    any
+  };
+  if changed {
+    persist_local_terminals(&state).await?;
+    persist_local_terminal_groups(&state).await?;
+  }
+  Ok(changed)
+}
+
+/// Delete a local-terminal group subtree: entries move up to its parent and
+/// descendant paths lose the deleted prefix. Scoped to the active workspace.
+#[tauri::command]
+pub async fn delete_local_terminal_group(
+  state: tauri::State<'_, AppState>,
+  group_name: String,
+) -> Result<bool, String> {
+  let deleted_path =
+    normalize_group_path(&group_name).ok_or_else(|| "group_path_empty".to_string())?;
+  let parent = group_parent_path(&deleted_path);
+  let prefix = format!("{}/", deleted_path);
+  let active_id = state
+    .active_workspace_id
+    .lock()
+    .map_err(|e| e.to_string())?
+    .clone();
+  let changed = {
+    let mut entries = state.local_terminals.lock().map_err(|e| e.to_string())?;
+    let mut groups = state
+      .local_terminal_groups
+      .lock()
+      .map_err(|e| e.to_string())?;
+    let mut any = false;
+    for entry in entries.iter_mut() {
+      if crate::ssh_session::local_entry_workspace(entry) != active_id {
+        continue;
+      }
+      let Some(group) = entry.group.as_deref().and_then(|g| normalize_group_path(g)) else {
+        continue;
+      };
+      if group == deleted_path {
+        entry.group = parent.clone();
+        any = true;
+      } else if let Some(suffix) = group.strip_prefix(&prefix) {
+        entry.group = match &parent {
+          Some(p) => Some(format!("{}/{}", p, suffix)),
+          None => Some(suffix.to_string()),
+        };
+        any = true;
+      }
+    }
+    for group in groups.iter_mut() {
+      if group.workspace_id != active_id {
+        continue;
+      }
+      if let Some(suffix) = group.path.strip_prefix(&prefix) {
+        group.path = match &parent {
+          Some(p) => format!("{}/{}", p, suffix),
+          None => suffix.to_string(),
+        };
+        any = true;
+      }
+    }
+    let before = groups.len();
+    groups.retain(|g| !(g.workspace_id == active_id && g.path == deleted_path));
+    if groups.len() < before {
+      any = true;
+    }
+    any
+  };
+  if changed {
+    persist_local_terminals(&state).await?;
+    persist_local_terminal_groups(&state).await?;
+  }
+  Ok(changed)
 }
 
 /// Rename a group subtree: every connection whose path is `old_name` or sits

@@ -236,6 +236,10 @@ export interface TauriMockOptions {
    * to get `clear` instead of `cls`) must provide an entry here.
    */
   localTerminals?: unknown[]
+  /** Initial declared local-terminal group paths returned by `list_local_terminal_groups`. */
+  localTerminalGroups?: string[]
+  /** Per-workspace local-terminal groups keyed by workspace id. */
+  localTerminalGroupsByWorkspace?: Record<string, string[]>
   /**
    * Per-workspace answers for `get_local_terminals`, keyed by workspace id. Used
    * to prove the sidebar follows a workspace switch; falls back to
@@ -474,6 +478,25 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
     // Stateful local-terminal store: the section duplicates by writing the whole
     // list and re-reading it, so the mock has to answer with what was written.
     const localTerminals: unknown[] = [...(opts.localTerminals ?? [])]
+    // Per-workspace declared local-terminal groups (ordered), mirroring the Rust
+    // `local_terminal_groups` store.
+    const initialWorkspace = opts.workspaces?.activeWorkspaceId ?? 'default'
+    const localGroupsByWorkspace: Record<string, string[]> = {}
+    if (opts.localTerminalGroupsByWorkspace) {
+      for (const [ws, list] of Object.entries(opts.localTerminalGroupsByWorkspace)) {
+        localGroupsByWorkspace[ws] = [...list]
+      }
+    } else {
+      localGroupsByWorkspace[initialWorkspace] = [...(opts.localTerminalGroups ?? [])]
+    }
+    const localGroupsFor = (ws: string): string[] => {
+      if (!localGroupsByWorkspace[ws]) localGroupsByWorkspace[ws] = []
+      return localGroupsByWorkspace[ws]
+    }
+    const localEntriesFor = (ws: string): unknown[] => {
+      const seeded = opts.localTerminalsByWorkspace?.[ws]
+      return seeded ? seeded : localTerminals
+    }
     // Stateful recency rows: the welcome card's forget button removes one, and a
     // later `list_recent_connections` (a remount) must not bring it back.
     const recentRows: RecentConnectionEntry[] = (opts.recentConnections ?? []).map((r) => ({
@@ -1002,11 +1025,128 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
             // array would alias whatever React state received it, so a later
             // re-read would hand back the same reference and `setState` would
             // bail out — the list would only repaint on some other state change.
-            return [...(opts.localTerminalsByWorkspace?.[activeWorkspace] ?? localTerminals)]
+            return [...localEntriesFor(activeWorkspace)]
           case 'save_local_terminals': {
-            const entries = (args.entries ?? []) as unknown[]
-            localTerminals.splice(0, localTerminals.length, ...entries)
+            const entries = ((args.entries ?? []) as Array<Record<string, unknown>>).map((e) => {
+              const group = normalizeGroup(e.group)
+              return group ? { ...e, group } : { ...e, group: undefined }
+            })
+            if (opts.localTerminalsByWorkspace) {
+              opts.localTerminalsByWorkspace[activeWorkspace] = entries
+            } else {
+              localTerminals.splice(0, localTerminals.length, ...entries)
+            }
             return null
+          }
+          case 'list_local_terminal_groups':
+            return [...localGroupsFor(activeWorkspace)]
+          case 'create_local_terminal_group': {
+            const path = normalizeGroup(args.path)
+            if (!path) throw 'group_path_empty'
+            const prefix = `${path}/`
+            const list = localGroupsFor(activeWorkspace)
+            const entries = localEntriesFor(activeWorkspace) as Array<Record<string, unknown>>
+            const taken =
+              list.some((p) => p === path || p.startsWith(prefix)) ||
+              entries.some((entry) => {
+                const g = normalizeGroup(entry.group)
+                return !!g && (g === path || g.startsWith(prefix))
+              })
+            if (taken) throw 'group_path_exists'
+            list.push(path)
+            return true
+          }
+          case 'reorder_local_terminal_groups': {
+            const seen = new Set<string>()
+            const next: string[] = []
+            for (const raw of (args.orderedPaths as string[] | undefined) ?? []) {
+              const p = normalizeGroup(raw)
+              if (!p || seen.has(p)) continue
+              seen.add(p)
+              next.push(p)
+            }
+            localGroupsFor(activeWorkspace).splice(0, Infinity, ...next)
+            return true
+          }
+          case 'rename_local_terminal_group': {
+            const oldPath = normalizeGroup(args.oldName)
+            const newPath = normalizeGroup(args.newName)
+            if (!oldPath || !newPath) return false
+            if (oldPath === newPath) return false
+            const oldPrefix = `${oldPath}/`
+            const newPrefix = `${newPath}/`
+            const list = localGroupsFor(activeWorkspace)
+            const entries = localEntriesFor(activeWorkspace) as Array<Record<string, unknown>>
+            const conflict =
+              entries.some((entry) => {
+                const g = normalizeGroup(entry.group)
+                if (!g) return false
+                if (g === oldPath || g.startsWith(oldPrefix)) return false
+                return g === newPath || g.startsWith(newPrefix)
+              }) ||
+              list.some(
+                (p) =>
+                  p !== oldPath &&
+                  !p.startsWith(oldPrefix) &&
+                  (p === newPath || p.startsWith(newPrefix)),
+              )
+            if (conflict) throw 'group_path_exists'
+            let any = false
+            for (const entry of entries) {
+              const g = normalizeGroup(entry.group)
+              if (!g) continue
+              if (g === oldPath) {
+                entry.group = newPath
+                any = true
+              } else if (g.startsWith(oldPrefix)) {
+                entry.group = `${newPath}${g.slice(oldPath.length)}`
+                any = true
+              }
+            }
+            for (let i = 0; i < list.length; i++) {
+              if (list[i] === oldPath) {
+                list[i] = newPath
+                any = true
+              } else if (list[i].startsWith(oldPrefix)) {
+                list[i] = `${newPath}${list[i].slice(oldPath.length)}`
+                any = true
+              }
+            }
+            return any
+          }
+          case 'delete_local_terminal_group': {
+            const deleted = normalizeGroup(args.groupName)
+            if (!deleted) return false
+            const parent = groupParent(deleted)
+            const prefix = `${deleted}/`
+            const list = localGroupsFor(activeWorkspace)
+            const entries = localEntriesFor(activeWorkspace) as Array<Record<string, unknown>>
+            let any = false
+            for (const entry of entries) {
+              const g = normalizeGroup(entry.group)
+              if (!g) continue
+              if (g === deleted) {
+                entry.group = parent || undefined
+                any = true
+              } else if (g.startsWith(prefix)) {
+                const suffix = g.slice(prefix.length)
+                entry.group = parent ? `${parent}/${suffix}` : suffix
+                any = true
+              }
+            }
+            for (let i = 0; i < list.length; i++) {
+              if (list[i].startsWith(prefix)) {
+                const suffix = list[i].slice(prefix.length)
+                list[i] = parent ? `${parent}/${suffix}` : suffix
+                any = true
+              }
+            }
+            const before = list.length
+            for (let i = list.length - 1; i >= 0; i--) {
+              if (list[i] === deleted) list.splice(i, 1)
+            }
+            if (list.length < before) any = true
+            return any
           }
           case 'get_local_shell_dirs':
           case 'list_local_drives':

@@ -89,6 +89,7 @@ fn local(id: &str, name: &str) -> LocalTerminalEntry {
     name: name.to_string(),
     cwd: "/var/www".to_string(),
     shell: "bash".to_string(),
+    group: None,
     workspace_id: None,
   }
 }
@@ -426,6 +427,9 @@ async fn deleting_a_workspace_drops_its_local_terminals() {
   commands::save_local_terminals(app.state(), vec![local("lt1", "Bash")])
     .await
     .expect("save");
+  commands::create_local_terminal_group(app.state(), "WorkGroup".into())
+    .await
+    .expect("create local group");
 
   commands::delete_workspace(app.state(), work)
     .await
@@ -434,6 +438,118 @@ async fn deleting_a_workspace_drops_its_local_terminals() {
     app.state().local_terminals.lock().unwrap().is_empty(),
     "a deleted workspace must not leave its entries behind"
   );
+  assert!(
+    app.state().local_terminal_groups.lock().unwrap().is_empty(),
+    "a deleted workspace must not leave its local groups behind"
+  );
+}
+
+#[tokio::test]
+async fn local_terminal_groups_scope_rename_and_delete_subtrees() {
+  let app = build_test_app();
+  let mut east = local("lt1", "East");
+  east.group = Some(" Prod / East ".into());
+  let mut web = local("lt2", "Web");
+  web.group = Some("Prod/East/Web".into());
+  let mut west = local("lt3", "West");
+  west.group = Some("Prod/West".into());
+  commands::save_local_terminals(app.state(), vec![east, web, west])
+    .await
+    .expect("save");
+
+  // Paths are normalized on save; "Prod" is already implied by the entries.
+  let listed = commands::get_local_terminals(app.state())
+    .await
+    .expect("list");
+  assert_eq!(listed[0].group.as_deref(), Some("Prod/East"));
+  assert!(
+    commands::create_local_terminal_group(app.state(), "Prod".into())
+      .await
+      .is_err()
+  );
+  assert!(
+    commands::create_local_terminal_group(app.state(), "Empty".into())
+      .await
+      .expect("create empty")
+  );
+  assert_eq!(
+    commands::list_local_terminal_groups(app.state())
+      .await
+      .expect("groups"),
+    vec!["Empty".to_string()]
+  );
+
+  // Renaming rewrites the whole subtree and refuses a taken destination.
+  assert!(commands::rename_local_terminal_group(
+    app.state(),
+    "Prod/East".into(),
+    "Prod/West".into()
+  )
+  .await
+  .is_err());
+  assert!(commands::rename_local_terminal_group(
+    app.state(),
+    "Prod/East".into(),
+    "Prod/EMEA".into()
+  )
+  .await
+  .expect("rename"));
+  let listed = commands::get_local_terminals(app.state())
+    .await
+    .expect("list");
+  assert_eq!(listed[0].group.as_deref(), Some("Prod/EMEA"));
+  assert_eq!(listed[1].group.as_deref(), Some("Prod/EMEA/Web"));
+  assert_eq!(listed[2].group.as_deref(), Some("Prod/West"));
+
+  // Declared order follows the drop payload, deduplicated.
+  commands::reorder_local_terminal_groups(
+    app.state(),
+    vec!["Prod/EMEA".into(), "Empty".into(), "Prod/EMEA".into()],
+  )
+  .await
+  .expect("reorder");
+  assert_eq!(
+    commands::list_local_terminal_groups(app.state())
+      .await
+      .expect("groups"),
+    vec!["Prod/EMEA".to_string(), "Empty".to_string()]
+  );
+
+  // Deleting a group moves its direct entries up and drops the prefix from
+  // descendant paths.
+  assert!(
+    commands::delete_local_terminal_group(app.state(), "Prod/EMEA".into())
+      .await
+      .expect("delete")
+  );
+  let listed = commands::get_local_terminals(app.state())
+    .await
+    .expect("list");
+  assert_eq!(listed[0].group.as_deref(), Some("Prod"));
+  assert_eq!(listed[1].group.as_deref(), Some("Prod/Web"));
+  assert_eq!(listed[2].group.as_deref(), Some("Prod/West"));
+
+  // Local groups are scoped to the active workspace.
+  let work = commands::create_workspace(app.state(), "Work".into())
+    .await
+    .expect("create ws");
+  commands::switch_workspace(app.state(), work)
+    .await
+    .expect("switch");
+  assert!(commands::list_local_terminal_groups(app.state())
+    .await
+    .expect("groups")
+    .is_empty());
+  commands::create_local_terminal_group(app.state(), "WorkGroup".into())
+    .await
+    .expect("create in work");
+  commands::switch_workspace(app.state(), "default".into())
+    .await
+    .expect("switch back");
+  let groups = commands::list_local_terminal_groups(app.state())
+    .await
+    .expect("groups");
+  assert!(!groups.contains(&"WorkGroup".to_string()));
 }
 
 #[tokio::test]

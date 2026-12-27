@@ -1063,6 +1063,8 @@ export interface LocalTerminalEntry {
   name: string
   cwd: string
   shell: string
+  /** Optional `/`-separated group path, same hierarchy rules as connections. */
+  group?: string
   /** WSL only: distribution name (e.g. "Ubuntu-22.04"); empty = default. */
   distro?: string
   /** Workspace this entry belongs to (assigned by the backend on save; absent

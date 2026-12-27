@@ -1196,17 +1196,23 @@ input[type='password']::-ms-clear {
 
   .serial-port-suggestions {
     max-height: 220px;
+
+    li {
+      justify-content: flex-start;
+      text-align: left;
+    }
   }
 
-  .group-path-option {
-    flex-direction: row;
-    align-items: center;
+  // Specificity must beat `.form-group .serial-port-suggestions li` (the
+  // modal's form rule makes rows column-flex, which centred the names).
+  .serial-port-suggestions li.group-path-option {
+    display: block;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
-  .group-path-none {
+  .serial-port-suggestions li.group-path-none {
     color: $text-secondary;
   }
 }

@@ -340,6 +340,8 @@ const en = {
   deleteConnectionConfirm: 'Delete connection "{name}"?',
   deleteGroupConfirm:
     'Delete group "{group}"?\nConnections in this group and its sub-groups will be moved up one level.',
+  deleteLocalGroupConfirm:
+    'Delete group "{group}"?\nLocal terminals in this group and its sub-groups will be moved up one level.',
   addConnectionTo: 'Add connection to {group}',
   addTunnel: 'Add SSH Tunnel',
   editTunnel: 'Edit SSH Tunnel',

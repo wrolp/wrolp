@@ -154,6 +154,7 @@ import {
   disconnectSession,
   getLocalTerminals,
   saveLocalTerminals,
+  listLocalTerminalGroups,
   listWorkspaces,
   createWorkspace,
   deleteWorkspace,
@@ -2453,6 +2454,8 @@ export default function App() {
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([])
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>('default')
   const [localTerminals, setLocalTerminals] = useState<LocalTerminalEntry[]>([])
+  // Declared local-terminal groups for the active workspace (ordered paths).
+  const [localTerminalGroups, setLocalTerminalGroups] = useState<string[]>([])
   // Recently opened items, for the tray menu's "Recent" submenu. The welcome
   // page reads its own copy on mount; this one is refreshed on every connect
   // (that edge is where the backend writes a recency row) and on a workspace
@@ -7088,11 +7091,14 @@ export default function App() {
     loadConnections()
   }, [])
 
-  // Load saved local terminal entries
+  // Load saved local terminal entries and their declared groups
   const reloadLocalTerminals = useCallback(() => {
     getLocalTerminals()
       .then(setLocalTerminals)
       .catch((err: unknown) => console.error('getLocalTerminals', err))
+    listLocalTerminalGroups()
+      .then(setLocalTerminalGroups)
+      .catch((err: unknown) => console.error('listLocalTerminalGroups', err))
   }, [])
 
   // Set the focused terminal's startup directory (triggered from the file
@@ -10390,6 +10396,7 @@ export default function App() {
               onSplitDown={(conn) => handleOpenSplit(conn, 'column')}
               sidebarWidth={sidebarWidth}
               localTerminals={localTerminals}
+              localTerminalGroups={localTerminalGroups}
               onOpenLocalTerminal={(entry) =>
                 handleOpenLocalTerminal(entry.cwd, entry.shell, entry.name, entry.distro, entry.id)
               }
