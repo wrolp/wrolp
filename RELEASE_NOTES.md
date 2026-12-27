@@ -4,6 +4,36 @@
 
 ---
 
+## v0.0.16 — 2026-12-27
+
+This release adds **ZMODEM file transfer** over any terminal session — SSH, local/WSL, serial, Telnet and BMC SOL — together with a **connection-group tree** in the sidebar, a **command usage card** backed by cached device `--help` data and argument-level completion, and titlebar / pane layout refinements.
+
+### Features
+
+- **ZMODEM transfer** — right-click a terminal to receive from a remote `sz` or send to a remote `rz` (lrzsz-compatible) on SSH, local / WSL, serial, Telnet and BMC SOL sessions. A pure-Rust protocol core (CRC-16 / CRC-32, ZDLE escaping, chunk-boundary tolerant decoder, `.part` staging with atomic rename) taps raw bytes before UTF-8 decoding so frames never reach the terminal, recordings or AI captures. Auto-receive on `ZRQINIT`, progress in the transfer queue, configurable auto-receive, download folder and upload command (`rz -be`), and `Ctrl+C` cancels a stalled handshake.
+- **Connection groups** — the sidebar shows a nested group tree with explicit group commands, subtree operations and escaped paths; group names keep their casing and deletion asks through the in-app confirmation dialog.
+- **Command usage card** — `Alt+Shift+/` opens a usage card with synopsis, flags, version, source and a scrollable `--help` body; clicking a flag inserts it without running. A built-in usage pack (switchable in Settings) backs offline completion, `--help` bodies are probed on demand and cached per device and version (including GBK decoding and cmd `/?`), usage-cache statistics and clearing live in Settings, and the AI `search_help` tool reuses the cache first.
+- **Argument completion** — flag values, PowerShell / cmd parameter styles (`--flag=value`, `-Flag:value`, `/Flag`), an `Alt+/` hint beside the ghost suggestion tail and per-command history run counts.
+- **Terminal** — a configurable clear-input shortcut (default `Ctrl+U`).
+- **Titlebar and panes** — workspace tabs are merged into the titlebar; narrow windows fold titlebar actions into an overflow menu; the pane header row can be hidden and reappears when hovering the top edge.
+- **Network tools** — FTP / HTTP / TFTP server settings persist across launches, and the HTTP server panel shows local access URLs (LAN addresses and hostname).
+
+### Fixes
+
+- **Terminal** — repeated Enter presses on an empty prompt are coalesced while the shell is slow; slow completion requests are cancelled and completion UI hides during cooldown; completion timeouts are reported neutrally; Enter still picks ghost candidates while Alt is held; the usage card keeps its height while switching symbols and closes on Enter.
+- **Connections** — group name casing is preserved in sidebar headers; deleting a group uses the in-app confirmation dialog.
+- **Command usage** — wrapped flag descriptions are joined, cmd-session tools resolve through `cmd.exe`, and cmd `/` flag extraction is fixed.
+- **UI** — tooltips hide when their hovered anchor stops rendering.
+- **Dependencies** — `koa` bumped to 3.3.1 via resolutions for GHSA-hmmp-q352-cg4j.
+
+### Internal
+
+- New `src-tauri/src/modem/` pure-Rust ZMODEM core (CRC, framing, receiver/sender state machines, session registry) with unit tests including captured lrzsz headers, plus raw-byte taps on all five terminal session kinds.
+- New e2e coverage for the connection group tree, nettools HTTP server access URLs, command usage, ghost completion, pane header hiding and `cd` suggestions.
+- Docs: user guide refreshed for terminal completion, usage card, input shortcuts and tray behavior; README documents ZMODEM terminal transfer.
+
+---
+
 ## v0.0.15 — 2026-12-19
 
 This release turns **SPICE** and **VNC** into full remote desktops — video codecs, audio, USB and smartcard redirection, host-folder sharing, TLS, multi-monitor and expanded authentication — unhides the **BMC (IPMI SOL)** connection kind, extends the network scanner with a ping sweep and UDP scan, and rounds out the file panel and transfer list with drag-move, chmod, sorting, per-file pause and retry.
