@@ -214,6 +214,7 @@ import type {
 } from './types'
 import { open } from '@tauri-apps/plugin-shell'
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
+import { getModemPrefs, saveModemPrefs, subscribeModemPrefs } from './lib/modemPrefs'
 import AiChatPanel from './components/AiChatPanel'
 import type { AiConv, ChatMessage } from './aiChatRun'
 import { emptyAiConv } from './lib/aiConv'
@@ -1241,6 +1242,87 @@ function TerminalToggleSetting({
         <span className="settings-label">{label}</span>
       </label>
       <span className="settings-help">{help}</span>
+    </>
+  )
+}
+
+/** Settings → Terminal: ZMODEM transfer preferences (localStorage, not part of
+ *  the AI appearance registry — the download folder is a local filesystem path). */
+function ModemSettings() {
+  const { t } = useI18n()
+  const [prefs, setPrefs] = useState(getModemPrefs)
+  useEffect(() => subscribeModemPrefs(() => setPrefs(getModemPrefs())), [])
+  const pickDir = async () => {
+    const chosen = await openDialog({ directory: true, title: t('termModemDownloadDir') })
+    if (chosen && !Array.isArray(chosen)) {
+      saveModemPrefs({ downloadDir: chosen })
+    }
+  }
+  return (
+    <>
+      <div className="settings-field checkbox-field">
+        <input
+          id="modem-auto-receive"
+          type="checkbox"
+          checked={prefs.autoReceive}
+          onChange={(e) => saveModemPrefs({ autoReceive: e.target.checked })}
+        />
+        <label htmlFor="modem-auto-receive" className="settings-label">
+          {t('termModemAutoReceive')}
+        </label>
+        <span className="settings-help">{t('termModemAutoReceiveHelp')}</span>
+      </div>
+
+      <div className="settings-field">
+        <label className="settings-label" htmlFor="modem-download-dir">
+          {t('termModemDownloadDir')}
+        </label>
+        <div className="settings-input-with-btn">
+          <input
+            id="modem-download-dir"
+            type="text"
+            className="settings-input"
+            value={prefs.downloadDir || ''}
+            placeholder={t('termModemDownloadDirEmpty')}
+            readOnly
+            onClick={pickDir}
+          />
+          <button
+            type="button"
+            className="settings-save-btn"
+            style={{ width: 'auto', padding: '4px 14px' }}
+            onClick={pickDir}
+          >
+            {t('dataRootBrowse')}
+          </button>
+          {prefs.downloadDir && (
+            <button
+              type="button"
+              className="settings-save-btn"
+              style={{ width: 'auto', padding: '4px 14px' }}
+              onClick={() => saveModemPrefs({ downloadDir: null })}
+            >
+              {t('dataRootReset')}
+            </button>
+          )}
+        </div>
+        <span className="settings-help">{t('termModemDownloadDirHelp')}</span>
+      </div>
+
+      <div className="settings-field">
+        <label className="settings-label" htmlFor="modem-send-command">
+          {t('termModemSendCommand')}
+        </label>
+        <input
+          id="modem-send-command"
+          type="text"
+          className="settings-input"
+          value={prefs.sendCommand || ''}
+          placeholder="rz -be"
+          onChange={(e) => saveModemPrefs({ sendCommand: e.target.value || null })}
+        />
+        <span className="settings-help">{t('termModemSendCommandHelp')}</span>
+      </div>
     </>
   )
 }
@@ -7900,6 +7982,7 @@ export default function App() {
                           <TerminalGhostAcceptSetting />
 
                           <TerminalContinuationSetting />
+                          <ModemSettings />
                         </div>
                       </div>
 
