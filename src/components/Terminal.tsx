@@ -36,7 +36,14 @@ import {
   connectBmc,
   bmcSendInput,
   fetchCommandUsage,
+  modemCancel,
+  modemStatus,
+  modemSetPrefs,
+  modemStartReceive,
+  modemStartSend,
 } from '../commands'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
+import { getModemPrefs, subscribeModemPrefs } from '../lib/modemPrefs'
 import { Icon } from './Icon'
 import { useI18n } from '../i18n'
 import { useShortcutLabel } from '../hooks/useShortcuts'
@@ -4446,6 +4453,68 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     sendRawToSession(clearLineBytes(cdShellKind()))
   }, [cdShellKind, sendRawToSession])
 
+  // ---- ZMODEM file transfer over the terminal byte stream -------------------
+  // Push local preferences (auto-receive + default download folder) to the
+  // backend raw-byte tap, and keep them in sync when the settings page changes.
+  useEffect(() => {
+    const push = () => {
+      const p = getModemPrefs()
+      modemSetPrefs(p.autoReceive, p.downloadDir).catch(() => {})
+    }
+    push()
+    return subscribeModemPrefs(push)
+  }, [])
+
+  const [modemActive, setModemActive] = useState(false)
+  useEffect(() => {
+    let cancelled = false
+    const poll = () => {
+      modemStatus(tabId)
+        .then((s) => {
+          if (!cancelled) setModemActive(s.active)
+        })
+        .catch(() => {})
+    }
+    const timer = window.setInterval(poll, 1000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [tabId])
+
+  const handleModemReceive = useCallback(async () => {
+    setCtxMenu(null)
+    try {
+      await modemStartReceive(tabId)
+      onNotify?.('info', t('termModemStarted'))
+    } catch (e) {
+      onNotify?.('error', t('termModemFailed', { err: String(e) }))
+    }
+  }, [tabId, onNotify, t])
+
+  const handleModemSend = useCallback(async () => {
+    setCtxMenu(null)
+    try {
+      const selected = await openDialog({ multiple: true, title: t('termModemSend') })
+      const paths = Array.isArray(selected) ? selected : selected ? [selected] : []
+      if (!paths.length) return
+      await modemStartSend(tabId, paths, getModemPrefs().sendCommand)
+      onNotify?.('info', t('termModemStarted'))
+    } catch (e) {
+      onNotify?.('error', t('termModemFailed', { err: String(e) }))
+    }
+  }, [tabId, onNotify, t])
+
+  const handleModemCancel = useCallback(async () => {
+    setCtxMenu(null)
+    try {
+      await modemCancel(tabId)
+      onNotify?.('info', t('termModemCanceled'))
+    } catch (e) {
+      onNotify?.('error', t('termModemFailed', { err: String(e) }))
+    }
+  }, [tabId, onNotify, t])
+
   // ---- `cd` directory dropdown (Warp-style) --------------------------------
   // While the input line reads `cd <partial path>`, offer REAL subdirectories of
   // that path (plan: task/plans/cd-directory-dropdown-plan.md). Every action is
@@ -5974,6 +6043,21 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
           >
             <Icon name="terminal" /> {t('termGhostSuggest')} {t(ghostSuggestGlobal ? 'on' : 'off')}
           </div>
+          <div className="context-menu-divider" />
+          {modemActive ? (
+            <div className="context-menu-item" onClick={handleModemCancel}>
+              <Icon name="x" /> {t('termModemCancel')}
+            </div>
+          ) : (
+            <>
+              <div className="context-menu-item" onClick={handleModemReceive}>
+                <Icon name="download" /> {t('termModemReceive')}
+              </div>
+              <div className="context-menu-item" onClick={handleModemSend}>
+                <Icon name="upload" /> {t('termModemSend')}
+              </div>
+            </>
+          )}
           <div className="context-menu-divider" />
           <div className="context-menu-item" onClick={handleAskAi}>
             <Icon name="sparkles" /> {t('aiChatAskAi')}

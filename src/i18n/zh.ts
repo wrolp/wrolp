@@ -835,6 +835,24 @@ const zh: Partial<Record<TranslationKey, string>> = {
   usageCardOriginDevice: '设备实测',
   usageCardOriginLocal: '本地',
   usageCardVersionUnknown: '版本未知',
+  // ZMODEM 终端文件传输
+  termModemReceive: 'ZMODEM 接收',
+  termModemSend: 'ZMODEM 发送',
+  termModemCancel: '取消 ZMODEM 传输',
+  termModemAutoReceive: 'ZMODEM 自动接收',
+  termModemAutoReceiveHelp:
+    '远端 `sz` 发起 ZMODEM 传输（ZRQINIT）时自动开始接收，文件保存到默认下载目录。',
+  termModemDownloadDir: 'ZMODEM 下载目录',
+  termModemDownloadDirHelp:
+    '接收到的文件保存到这里；留空时使用系统下载目录。文件先写入 .part，完成后自动改名。',
+  termModemDownloadDirEmpty: '（系统下载目录）',
+  termModemSendCommand: 'ZMODEM 上传命令',
+  termModemSendCommandHelp:
+    '注入远端 shell 以启动接收的命令（如 `rz -be`）。串口 / Telnet / BMC 会话若设备已在等待接收可留空。',
+  termModemStarted: 'ZMODEM 传输已开始',
+  termModemDone: 'ZMODEM 传输完成：{files}',
+  termModemFailed: 'ZMODEM 传输失败：{err}',
+  termModemCanceled: 'ZMODEM 传输已取消',
   usageCardClose: '关闭',
   termGhostAccept: '右箭头应用',
   termGhostAcceptWord: '光标所在的一段（End = 整条）',

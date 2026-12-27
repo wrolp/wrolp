@@ -81,11 +81,21 @@ interface TransferProgress {
   tabId: number
   /** Per-transfer id (`TransferControl::id`), present on control-backed transfers. */
   id?: string
-  op: 'upload' | 'download' | 'directory' | 'delete' | 'upload-dir'
+  op:
+    | 'upload'
+    | 'download'
+    | 'directory'
+    | 'delete'
+    | 'upload-dir'
+    | 'zmodem-download'
+    | 'zmodem-upload'
   filename: string
   transferred: number
   total: number
   elapsed: number
+  active?: boolean
+  error?: string | null
+  completed?: string[]
   dirName?: string
   relativePath?: string
   doneFiles?: number
@@ -296,6 +306,31 @@ async function startListening() {
   const stop = await listen<TransferProgress>('transfer-progress', (event) => {
     const p = event.payload
 
+    if (p.op === 'zmodem-download' || p.op === 'zmodem-upload') {
+      // ZMODEM runs inside the terminal stream; one row per tab, updated by
+      // progress ticks and settled when `active` flips to false.
+      const op = p.op === 'zmodem-download' ? 'download' : 'upload'
+      const key = `zmodem:${p.tabId}:${op}`
+      const status: TransferStatus = p.active ? 'active' : p.error ? 'error' : 'done'
+      const filename = p.filename || (op === 'download' ? 'ZMODEM receive' : 'ZMODEM send')
+      updateTransferRows((prev) => {
+        const existing = prev.find((r) => r.key === key)
+        const row: TransferRow = {
+          key,
+          filename,
+          op,
+          status,
+          transferred: p.transferred,
+          total: p.total,
+          speed: existing?.speed ?? '',
+          tabId: p.tabId,
+          ownerTabId: existing?.ownerTabId ?? p.tabId,
+          error: p.error ?? undefined,
+        }
+        return existing ? prev.map((r) => (r.key === key ? row : r)) : [row, ...prev]
+      })
+      return
+    }
     if (p.op === 'directory') {
       // A directory download streams many files; the row is keyed by the remote
       // directory path and shows aggregate bytes + the current relative path.

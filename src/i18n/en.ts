@@ -877,6 +877,24 @@ const en = {
   usageCardOriginDevice: 'from device',
   usageCardOriginLocal: 'local',
   usageCardVersionUnknown: 'version unknown',
+  // ZMODEM file transfer over terminal sessions.
+  termModemReceive: 'ZMODEM receive',
+  termModemSend: 'ZMODEM send',
+  termModemCancel: 'Cancel ZMODEM transfer',
+  termModemAutoReceive: 'ZMODEM auto-receive',
+  termModemAutoReceiveHelp:
+    'Automatically start receiving when the remote `sz` announces a ZMODEM transfer (ZRQINIT). Files are saved to the default download directory.',
+  termModemDownloadDir: 'ZMODEM download folder',
+  termModemDownloadDirHelp:
+    'Received files are saved here; leave empty to use the system Downloads folder. Files are written as .part and renamed on completion.',
+  termModemDownloadDirEmpty: '(system Downloads folder)',
+  termModemSendCommand: 'ZMODEM upload command',
+  termModemSendCommandHelp:
+    'Command injected into the remote shell to start receiving your upload (e.g. `rz -be`). Left empty for serial / Telnet / BMC consoles where the device is already waiting.',
+  termModemStarted: 'ZMODEM transfer started',
+  termModemDone: 'ZMODEM transfer complete: {files}',
+  termModemFailed: 'ZMODEM transfer failed: {err}',
+  termModemCanceled: 'ZMODEM transfer canceled',
   usageCardClose: 'Close',
   termGhostAccept: 'Right arrow applies',
   termGhostAcceptWord: 'the nearest part (End = whole command)',

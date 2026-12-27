@@ -884,6 +884,48 @@ export async function saveLayout(layout: string): Promise<void> {
   await invoke('save_layout', { layout })
 }
 
+// ===== ZMODEM File Transfer =====
+
+export interface ModemStatus {
+  active: boolean
+  filename: string | null
+  transferred: number
+  total: number
+  completed: string[]
+  error: string | null
+}
+
+export async function modemSetPrefs(
+  autoReceive: boolean,
+  downloadDir?: string | null,
+): Promise<void> {
+  await invoke('modem_set_prefs', { autoReceive, downloadDir: downloadDir ?? null })
+}
+
+export async function modemStartReceive(tabId: number): Promise<ModemStatus> {
+  return await invoke<ModemStatus>('modem_start_receive', { tabId })
+}
+
+export async function modemStartSend(
+  tabId: number,
+  paths: string[],
+  remoteCommand?: string | null,
+): Promise<ModemStatus> {
+  return await invoke<ModemStatus>('modem_start_send', {
+    tabId,
+    paths,
+    remoteCommand: remoteCommand ?? null,
+  })
+}
+
+export async function modemCancel(tabId: number): Promise<ModemStatus> {
+  return await invoke<ModemStatus>('modem_cancel', { tabId })
+}
+
+export async function modemStatus(tabId: number): Promise<ModemStatus> {
+  return await invoke<ModemStatus>('modem_status', { tabId })
+}
+
 // ===== Transfer Control =====
 
 export async function pauseTransfer(tabId: number, transferId?: string): Promise<void> {
