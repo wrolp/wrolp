@@ -1299,6 +1299,12 @@ pub struct AppState {
   pub tftp_cancels: StdMutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
   /// Polling output buffer: tab_id → pending text chunks (frontend polls every 100ms)
   pub output_buffers: StdMutex<HashMap<u32, Vec<String>>>,
+  /// Per-tab ZMODEM sessions (raw-byte tap before UTF-8 decoding).
+  pub modem_sessions: crate::modem::session::ModemRegistry,
+  /// ZMODEM auto-receive on a valid `ZRQINIT` header (default on).
+  pub modem_auto_receive: std::sync::atomic::AtomicBool,
+  /// Default directory for ZMODEM downloads (`None` = OS Downloads folder).
+  pub modem_download_dir: StdMutex<Option<std::path::PathBuf>>,
   /// AI output capture sinks for SSH tabs: tab_id → accumulated output.
   /// An entry exists only while an AI-issued command is running on that tab;
   /// `SshHandler::emit` tees a copy of every chunk into it. The local-shell
@@ -1539,6 +1545,9 @@ impl AppState {
       next_tftp_id: AtomicU64::new(1),
       tftp_cancels: StdMutex::new(HashMap::new()),
       output_buffers: StdMutex::new(HashMap::new()),
+      modem_sessions: crate::modem::session::ModemRegistry::new(),
+      modem_auto_receive: std::sync::atomic::AtomicBool::new(true),
+      modem_download_dir: StdMutex::new(None),
       ai_captures: StdMutex::new(HashMap::new()),
       next_ai_term_seq: AtomicU64::new(1),
       transfer_controls: TransferRegistry::new(),

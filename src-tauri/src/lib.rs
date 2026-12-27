@@ -33,6 +33,7 @@ mod k8s_forward;
 mod k8s_fs;
 mod k8s_host;
 mod local_fs;
+mod modem;
 mod rec_file;
 mod remote_fs;
 pub mod ssh_session;
@@ -288,6 +289,11 @@ pub fn run() {
       commands::connect_serial,
       commands::serial_send_input,
       commands::detect_serial_baud,
+      commands::modem_set_prefs,
+      commands::modem_start_receive,
+      commands::modem_start_send,
+      commands::modem_cancel,
+      commands::modem_status,
       commands::connect_telnet,
       commands::telnet_send_input,
       commands::connect_bmc,
