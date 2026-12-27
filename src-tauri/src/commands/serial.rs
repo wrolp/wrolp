@@ -313,7 +313,11 @@ pub async fn connect_serial(
       match port.inner.read(&mut buf) {
         Ok(0) => continue, // read timeout with no data
         Ok(n) => {
-          tail.extend_from_slice(&buf[..n]);
+          let clean = match modem_ingest(&state, &app_handle, tid, &buf[..n]) {
+            crate::modem::session::InboundOutcome::Passthrough(clean) => clean,
+            crate::modem::session::InboundOutcome::Consumed => continue,
+          };
+          tail.extend_from_slice(&clean);
           let (valid, incomplete) = split_incomplete_utf8(&tail);
           let text = String::from_utf8_lossy(valid).into_owned();
           tail = incomplete.to_vec();
@@ -353,6 +357,7 @@ pub async fn connect_serial(
       .map(|s| s.get(&tid).map_or(false, |sess| sess.session_id == sid))
       .unwrap_or(false);
     if is_ours {
+      modem_disconnect(&state, tid);
       clear_tab_buffers(&state, tid);
       let _ = app_handle.emit("connection-closed", serde_json::json!({ "tabId": tid }));
       if let Ok(mut sessions) = state.serial_sessions.lock() {
@@ -378,6 +383,9 @@ pub async fn serial_send_input(
   tab_id: u32,
   data: String,
 ) -> Result<bool, String> {
+  if modem_consume_input(&state, tab_id, &data) {
+    return Ok(true); // protocol owns the byte stream; Ctrl+C cancels it
+  }
   let tx = {
     let sessions = state.serial_sessions.lock().map_err(|e| e.to_string())?;
     sessions

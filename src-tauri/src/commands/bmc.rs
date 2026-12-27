@@ -310,6 +310,7 @@ pub async fn connect_bmc(
         if let Ok(mut sessions) = st.bmc_sessions.lock() {
           sessions.remove(&tab_id);
         }
+        modem_disconnect(&st, tab_id);
         if let Ok(mut caps) = st.ai_captures.lock() {
           caps.remove(&tab_id);
         }
@@ -929,8 +930,17 @@ async fn stream_sol(
                   last_rx_seq = seq;
                   if !is_repeat && !data.is_empty() {
                     host_sent_anything = true;
-                    let text = String::from_utf8_lossy(&data).into_owned();
-                    push_output(app, tab_id, &text);
+                    let clean = match app.try_state::<AppState>() {
+                      Some(st) => match modem_ingest(&st, app, tab_id, &data) {
+                        crate::modem::session::InboundOutcome::Passthrough(clean) => clean,
+                        crate::modem::session::InboundOutcome::Consumed => Vec::new(),
+                      },
+                      None => data.clone(),
+                    };
+                    if !clean.is_empty() {
+                      let text = String::from_utf8_lossy(&clean).into_owned();
+                      push_output(app, tab_id, &text);
+                    }
                   }
                   if seq != 0 {
                     let ack = SolFramer::ack(seq, data.len() as u8);
@@ -1315,6 +1325,9 @@ pub async fn bmc_send_input(
   tab_id: u32,
   data: String,
 ) -> Result<bool, String> {
+  if modem_consume_input(&state, tab_id, &data) {
+    return Ok(true);
+  }
   let tx = {
     let sessions = state.bmc_sessions.lock().map_err(|e| e.to_string())?;
     sessions

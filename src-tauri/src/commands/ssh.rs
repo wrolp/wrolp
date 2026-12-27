@@ -84,6 +84,23 @@ impl Handler for SshHandler {
     _session: &mut russh::client::Session,
   ) -> Result<(), Self::Error> {
     if !self.is_sftp && self.is_shell_channel(channel) {
+      if let Some(state) = self.app_handle.try_state::<AppState>() {
+        match modem_ingest(&state, &self.app_handle, self.tab_id, data) {
+          crate::modem::session::InboundOutcome::Passthrough(clean) => {
+            let mut bytes = std::mem::take(&mut self.utf8_tail_out);
+            bytes.extend_from_slice(&clean);
+            let (valid, incomplete) = split_incomplete_utf8(&bytes);
+            let text = String::from_utf8_lossy(valid);
+            self.utf8_tail_out = incomplete.to_vec();
+            if !text.is_empty() {
+              self.emit(&text);
+              self.record_event("output", &text);
+            }
+          }
+          crate::modem::session::InboundOutcome::Consumed => {}
+        }
+        return Ok(());
+      }
       let mut bytes = std::mem::take(&mut self.utf8_tail_out);
       bytes.extend_from_slice(data);
       let (valid, incomplete) = split_incomplete_utf8(&bytes);
@@ -1069,6 +1086,7 @@ pub async fn disconnect(state: tauri::State<'_, AppState>, tab_id: u32) -> Resul
   // Drop whatever this tab still has queued; the session is going away either
   // way and an un-polled backlog would otherwise outlive it.
   clear_tab_buffers(state.inner(), tab_id);
+  modem_disconnect(state.inner(), tab_id);
   // Nothing can keep streaming once the tab is disconnected: drop the upload
   // handles (and their dedicated SSH connections) plus their pause controls.
   cleanup_uploads_for_tab(&state, tab_id);
@@ -1147,6 +1165,9 @@ pub async fn send_input(
   tab_id: u32,
   data: String,
 ) -> Result<bool, String> {
+  if modem_consume_input(&state, tab_id, &data) {
+    return Ok(true);
+  }
   let data_tx = {
     let sessions = state.sessions.lock().map_err(|e| e.to_string())?;
     sessions

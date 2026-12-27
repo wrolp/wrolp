@@ -388,6 +388,7 @@ fn finish_local_shell<R: tauri::Runtime>(app: &tauri::AppHandle<R>, tab_id: u32,
       }
       shells.remove(&tab_id);
     }
+    modem_disconnect(&state, tab_id);
   }
   let _ = app.emit("connection-closed", serde_json::json!({ "tabId": tab_id }));
 }
@@ -543,6 +544,13 @@ pub(crate) async fn spawn_local_pty<R: tauri::Runtime>(
     );
   }
 
+  let shells_writer_for_modem: Arc<StdMutex<Box<dyn std::io::Write + Send>>> = state
+    .local_shells
+    .lock()
+    .ok()
+    .and_then(|s| s.get(&tab_id).map(|sh| sh.writer.clone()))
+    .ok_or("Local shell not registered")?;
+
   // Background reader thread: drain PTY output into this tab's own output queue.
   // We hold an `Arc` clone of `output`, so the hot path never reaches back into
   // the global `AppState` (only the exit path does, via `finish_local_shell`).
@@ -553,8 +561,12 @@ pub(crate) async fn spawn_local_pty<R: tauri::Runtime>(
   let reader_app = app.clone();
   let reader_output = output.clone();
   let reader_ai_capture = ai_capture.clone();
+  let reader_modem = state.modem_sessions.clone();
+  let reader_modem_auto = state.modem_auto_receive.load(std::sync::atomic::Ordering::Relaxed);
+  let reader_modem_dir = state.modem_download_dir.lock().ok().and_then(|d| d.clone());
+  let reader_writer = shells_writer_for_modem;
   std::thread::spawn(move || {
-    use std::io::Read;
+    use std::io::{Read, Write};
     let mut buf = [0u8; 4096];
     // A multi-byte UTF-8 character can straddle two reads; decoding each read
     // lossy on its own would emit U+FFFD diamonds mid-frame, so the incomplete
@@ -564,7 +576,25 @@ pub(crate) async fn spawn_local_pty<R: tauri::Runtime>(
       match reader.read(&mut buf) {
         Ok(0) => break, // EOF: process exited
         Ok(n) => {
-          tail.extend_from_slice(&buf[..n]);
+          let clean = match modem_ingest_with(
+            &reader_modem,
+            reader_modem_auto,
+            reader_modem_dir.clone(),
+            &reader_app,
+            reader_tab,
+            &buf[..n],
+            |bytes| {
+              reader_writer
+                .lock()
+                .map_err(|e| e.to_string())?
+                .write_all(bytes)
+                .map_err(|e| e.to_string())
+            },
+          ) {
+            crate::modem::session::InboundOutcome::Passthrough(clean) => clean,
+            crate::modem::session::InboundOutcome::Consumed => continue,
+          };
+          tail.extend_from_slice(&clean);
           let (valid, incomplete) = split_incomplete_utf8(&tail);
           let chunk = String::from_utf8_lossy(valid).into_owned();
           let held = incomplete.to_vec();
@@ -736,6 +766,9 @@ pub async fn local_send_input(
   tab_id: u32,
   data: String,
 ) -> Result<bool, String> {
+  if modem_consume_input(&state, tab_id, &data) {
+    return Ok(true);
+  }
   // Clone the writer handle and release the local_shells lock before the
   // blocking PTY write — a stalled shell must not freeze `poll_output` or
   // resize/close for every other tab.

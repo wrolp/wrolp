@@ -598,7 +598,14 @@ pub async fn connect_telnet(
                     }
                   }
                   IacEvent::Data(bytes) => {
-                    let text = decoder.push(&bytes);
+                    let clean = match app_handle.try_state::<AppState>() {
+                      Some(st) => match modem_ingest(&st, &app_handle, tab_id, &bytes) {
+                        crate::modem::session::InboundOutcome::Passthrough(clean) => clean,
+                        crate::modem::session::InboundOutcome::Consumed => continue,
+                      },
+                      None => bytes,
+                    };
+                    let text = decoder.push(&clean);
                     if !text.is_empty() {
                       push_output(&app_handle, tab_id, &text);
                       if let Some(resp) = login.feed(&text) {
@@ -645,6 +652,7 @@ pub async fn connect_telnet(
     };
     if is_ours {
       if let Some(st) = app_handle.try_state::<AppState>() {
+        modem_disconnect(&st, tab_id);
         clear_tab_buffers(&st, tab_id);
         if let Ok(mut sessions) = st.telnet_sessions.lock() {
           sessions.remove(&tab_id);
@@ -673,6 +681,9 @@ pub async fn telnet_send_input(
   tab_id: u32,
   data: String,
 ) -> Result<bool, String> {
+  if modem_consume_input(&state, tab_id, &data) {
+    return Ok(true);
+  }
   let tx = {
     let sessions = state.telnet_sessions.lock().map_err(|e| e.to_string())?;
     sessions
