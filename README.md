@@ -32,6 +32,7 @@
 - 🔀 **SSH tunnels** — save local port-forwarding rules per connection and start/stop them from the sidebar
 - 💻 **Local terminal** — open shells on your own machine and browse local files, side by side with remote tabs
 - 📂 **SFTP file manager** — upload/download with pause & resume, remote file tree
+- 📡 **ZMODEM over the terminal** — send/receive files with remote `rz`/`sz` on SSH, local, serial, Telnet and BMC SOL sessions; auto-receive, progress in the transfer queue, cancel-safe `.part` writes
 - ✍️ **Remote file editor** (Monaco) with UTF-8/GBK encoding auto-detect
 - 🔍 **Hex & image viewer** — inspect binary files as a hex dump or preview images directly
 - 🎬 **Session recording** to per-session NDJSON files, replayable from the bottom panel
@@ -124,6 +125,12 @@
 - **Transfer queue** (`transferQueue.ts`): every file has its own row with bytes done / total and a live speed, in the file panel and in the bottom drawer. Directory and drag-dropped uploads are scanned once with `walkdir` on the Rust side and stream over one shared SFTP connection, ticking progress **per 4 MiB chunk** — so a single multi-GB file shows a moving bar and speed instead of jumping from 0 % to done.
 - **Cancelling an upload removes the half-written files** it created on the remote, so the directory does not fill up with unusable truncated copies. Files that finished before the cancel are kept, and a destination that already existed is never deleted (the upload truncated it, so deleting it would destroy the original).
 - Switching the SFTP user (`switch_sftp_user` / `revert_sftp_user`) to operate as a different account.
+
+### ZMODEM file transfer over the terminal
+
+- For sessions without SFTP (serial, Telnet, BMC SOL, or an SSH shell with `lrzsz` but no `sftp-server`), right-click the terminal → **ZMODEM receive / send** to exchange files with the remote `sz` / `rz`.
+- Pure-Rust ZMODEM implementation (`src-tauri/src/modem/`): taps raw bytes before UTF-8 decoding in all five session kinds, so protocol frames never reach the terminal display, recordings or AI captures. CRC-16/CRC-32, ZDLE escaping, chunk-boundary tolerant decoding, `.part` staging with atomic rename on success and cleanup on cancel / disconnect.
+- Auto-receive on `ZRQINIT` (default on, configurable in Settings → Terminal along with the download folder and the remote upload command such as `rz -be`). Progress appears in the transfer queue; cancel is always available while a transfer is active.
 
 ### Remote file editor
 
