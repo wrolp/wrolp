@@ -5434,12 +5434,35 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
       return
     }
     const live = ghostLive()
+    if (live === null) {
+      // Content sits right of the caret and it is not the row's right prompt. Two
+      // very different states land here:
+      //   - the shell itself shows the remainder of the line — zsh-autosuggestions
+      //     paints the rest of the history entry in grey after the caret. Our tail
+      //     hangs off the same caret, so a state kept here is painted ON TOP of
+      //     that text (user screenshot 2026-12-28: a clipped tail and its `Alt+/`
+      //     chip inside the grey suggestion), and there is nothing left to offer
+      //     while the shell shows it anyway;
+      //   - a rewrite of the input row is in flight: the shell moved the caret back
+      //     to the row start (`\r`) before repainting the line it still holds. The
+      //     tail has to stay there (see the spec 'a write that lands on the same row
+      //     cannot retire the tail' — inferring "the line is gone" from the content
+      //     is what made completions vanish for a beat).
+      // The caret column tells them apart: an autosuggestion leaves the caret where
+      // the user's text ends, an in-flight rewrite has it back at column 0.
+      if (buffer.cursorX > 0) {
+        ghostLineRef.current = null
+        ghostRowRef.current = -1
+        closeGhost()
+      }
+      return
+    }
     // Nothing is inferred from a content mismatch: on the same row, a write that is
     // still landing (the shell's echo, or our own input recolor rewriting the line
     // in place) can leave the row briefly reading as neither a prefix nor an
     // extension of our line. Retiring the tail there is what made a completion
     // vanish a moment after appearing. Only a keystroke judges the line again.
-    if (live === null || !st.line.startsWith(live.replace(/\s+$/, ''))) return
+    if (!st.line.startsWith(live.replace(/\s+$/, ''))) return
     evaluateGhost(st.line, ghostAheadCells(st.line, live))
   }
 

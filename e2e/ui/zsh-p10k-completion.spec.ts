@@ -44,6 +44,10 @@ const cdRows = (page: Page) =>
  * Echo printable input back through `poll_output`, the way a PTY would. The typed
  * characters overwrite the blanks between the caret and the right prompt, which is
  * exactly the row state the real server shows.
+ *
+ * `window.__out` lets a test push further output (a shell redrawing its status
+ * segments) at any point, so the overlay can be judged against a row that moved
+ * with no keystroke behind it.
  */
 async function installEcho(page: Page) {
   await page.evaluate(() => {
@@ -54,6 +58,7 @@ async function installEcho(page: Page) {
         }
       }
     ).__TAURI_INTERNALS__
+    ;(window as unknown as { __out: string[] }).__out = []
     const orig = internals.invoke.bind(internals)
     const pending: string[] = []
     internals.invoke = async (cmd: string, args: Record<string, unknown> = {}) => {
@@ -62,10 +67,24 @@ async function installEcho(page: Page) {
         if (/^[\x20-\x7e]+$/.test(data)) pending.push(data)
       }
       const res = await orig(cmd, args)
-      if (cmd === 'poll_output') return [...((res as string[]) ?? []), ...pending.splice(0)]
+      if (cmd === 'poll_output') {
+        return [
+          ...((res as string[]) ?? []),
+          ...pending.splice(0),
+          ...(window as unknown as { __out: string[] }).__out.splice(0),
+        ]
+      }
       return res
     }
   })
+}
+
+/** Push raw output the way a background redraw would land on the next poll. */
+async function pushOutput(page: Page, chunk: string) {
+  await page.evaluate((c) => {
+    ;(window as unknown as { __out: string[] }).__out.push(c)
+  }, chunk)
+  await page.waitForTimeout(300)
 }
 
 async function openZsh(page: Page) {
@@ -108,6 +127,53 @@ test('the cd dropdown opens on a prompt with a right prompt', async ({ page }) =
   // Real children of `/`, directories only — the right prompt no longer hides
   // the line from the reader.
   await expect.poll(() => cdRows(page)).toEqual(['opt'])
+})
+
+test('a shell autosuggestion replaces our tail instead of being painted twice', async ({
+  page,
+}) => {
+  await openZsh(page)
+  await page.keyboard.type('g', { delay: 60 })
+  await expect(ghost(page)).toHaveText('it status -sb')
+  const muted = await page.evaluate(() => {
+    const probe = document.createElement('span')
+    probe.style.color = 'var(--text-muted)'
+    document.body.append(probe)
+    const color = getComputedStyle(probe).color
+    probe.remove()
+    return color
+  })
+  await expect(ghost(page)).toHaveCSS('color', muted)
+
+  // zsh-autosuggestions writes its own remainder after the caret, then puts the
+  // caret back. The row now has real terminal glyphs where our DOM tail stands.
+  await pushOutput(page, '\u001b[38;5;245mit status -sb\u001b[0m\u001b[13D')
+  await expect(page.locator('.xterm-rows')).toContainText('git status -sb')
+  await expect(ghost(page)).toHaveText('')
+  const inputRow = page.locator('.xterm-rows > div').filter({ hasText: 'git status -sb' }).last()
+  await expect(inputRow.locator('.xterm-fg-245').last()).toHaveCSS('color', 'rgb(138, 138, 138)')
+})
+
+/**
+ * The shell's autosuggestion is not always the text WE would have offered: the
+ * history entry it paints (grey, `fg=8`) can differ from our top candidate, and
+ * then the tail is not "handed over" — it simply sits on top of the shell's own
+ * glyphs, clipped to the cells left before them, with the `Alt+/` chip inside the
+ * suggestion (user screenshot 2026-12-28: `ls -lh` + chip + `/etc/…`). Whatever
+ * the shell painted right of the caret, our overlay has no business there.
+ */
+test('a shell autosuggestion that differs from our tail still retires it', async ({ page }) => {
+  await openZsh(page)
+  await page.keyboard.type('g', { delay: 60 })
+  await expect(ghost(page)).toHaveText('it status -sb')
+
+  // The shell paints the remainder of ANOTHER history entry after the caret and
+  // restores the caret, as zsh-autosuggestions does.
+  const other = 'it stash push -m wip'
+  await pushOutput(page, `\u001b[38;5;8m${other}\u001b[0m\u001b[${other.length}D`)
+  await expect(page.locator('.xterm-rows')).toContainText('git stash push -m wip')
+  await expect(ghost(page)).toHaveText('')
+  await expect(page.locator('.term-ghost-hint')).toHaveCount(0)
 })
 
 /**
