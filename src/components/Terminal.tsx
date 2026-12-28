@@ -281,7 +281,7 @@ interface GhostState {
   /** `Alt`+`/` opened the candidate list. While it is closed the completion takes no
    *  key at all, so a plain history search with ↑ is never disturbed. */
   open: boolean
-  anchor: CdSuggestAnchor & { maxW: number }
+  anchor: CdSuggestAnchor & { maxW: number; cellW: number }
   /** Absolute buffer row the caret was on when the tail was placed — the accept
    *  carries it over so a half-flushed repaint cannot be mistaken for a new line. */
   row: number
@@ -4588,7 +4588,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
    */
   const caretAnchor = (
     aheadCells = 0,
-  ): (CdSuggestAnchor & { maxW: number; row: number }) | null => {
+  ): (CdSuggestAnchor & { maxW: number; cellW: number; row: number }) | null => {
     const term = termRef.current
     if (!term) return null
     const buffer = term.buffer.active
@@ -4602,7 +4602,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     const pos = computeLinkAnchor(term, buffer.baseY + row, col % term.cols)
     if (!pos) return null
     const right = term.element?.getBoundingClientRect().right
-    if (right === undefined) return { ...pos, row: buffer.baseY + row, maxW: 0 }
+    if (right === undefined) return { ...pos, row: buffer.baseY + row, maxW: 0, cellW: 0 }
     const colInRow = col % term.cols
     const colsLeft = Math.max(1, term.cols - colInRow)
     // A rendered prompt (powerlevel10k) keeps its RIGHT prompt on this row; grey
@@ -4622,6 +4622,7 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
       ...pos,
       row: buffer.baseY + row,
       maxW: Math.max(0, Math.min(right - pos.x - 4, gapCells * cellW)),
+      cellW,
     }
   }
 
@@ -5833,7 +5834,15 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
   const visibleGhostTail = ghostView && !cdView ? ghostTail(ghostView) : ''
   // The hint only belongs to a grey tail standing on its own; once the list is
   // open the panel footer already names the key.
-  const showGhostListHint = visibleGhostTail !== '' && !ghostView?.open
+  //
+  // It also needs the tail to have somewhere to be. `maxW` is the run of blanks
+  // between the caret and the next content on the row, so with fewer than a couple
+  // of cells the tail is clipped to an invisible sliver and the chip would be the
+  // only thing painted — on a rendered prompt (powerlevel10k) that puts it inside
+  // the status segments, covering their Nerd Font icons. A chip floating over the
+  // prompt's own glyphs is worse than none.
+  const ghostHintRoom = (ghostView?.anchor.maxW ?? 0) >= (ghostView?.anchor.cellW ?? 0) * 2
+  const showGhostListHint = visibleGhostTail !== '' && !ghostView?.open && ghostHintRoom
 
   return (
     <div

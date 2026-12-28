@@ -177,6 +177,41 @@ test('a shell autosuggestion that differs from our tail still retires it', async
 })
 
 /**
+ * The grey tail is an HTML overlay and `maxW` is where it has to stop. When the
+ * caret has (almost) no blank cells ahead — the row's right prompt starts on the
+ * very next one — the tail is clipped to an invisible sliver while the `Alt+/` chip
+ * after it still painted, so the chip landed *inside* the status segments and
+ * covered their Nerd Font icons. A chip with no tail under it is worse than no
+ * chip.
+ */
+test('no overlay when the right prompt starts at the caret', async ({ page }) => {
+  // 20 cells of p10k-style left prompt, then `g`; the right prompt is painted with
+  // no blank gap after it, exactly where a status segment abuts the input.
+  const left =
+    '\u001b[47m\u001b[38;5;232m \uf31b \u001b[0m\u001b[44m\ue0b4\u001b[39m \uf015 ~/netbird \u001b[49m\ue0b4\u001b[39m '
+  const right = '\ue0b6 \uf017 13m 10s ( x86_64 ) '
+  const line = `\r\u001b[K${left}g\r\u001b[21C${right}\r\u001b[21C`
+
+  await page.setViewportSize({ width: 1900, height: 900 })
+  await installTauriMock(page, {
+    connections: [DEMO_CONN],
+    pollOutputChunks: [[line]],
+    commandSnippets: SNIPPETS,
+  })
+  await page.goto('/')
+  await page.locator('.connection-item').first().click()
+  await expect(page.locator('.xterm-rows')).toContainText('13m 10s')
+  await page.locator('.xterm-screen').click()
+  await installEcho(page)
+
+  // One more keystroke asks the completion for a line whose caret has no room.
+  await page.keyboard.type('i', { delay: 60 })
+  await pushOutput(page, line.replace('g', 'gi'))
+  await expect(page.locator('.xterm-rows')).toContainText('13m 10s')
+  await expect(page.locator('.term-ghost-hint')).toHaveCount(0)
+})
+
+/**
  * powerlevel10k's prompt can OPEN with a powerline segment cap (`\ue0b6`) instead
  * of a chevron. `splitPromptCommand`'s glyph pass took `cap + space` for the whole
  * prompt, so `highlightCurrentCommandLine` read the rest of the prompt — its
