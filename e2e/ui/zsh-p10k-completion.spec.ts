@@ -109,3 +109,46 @@ test('the cd dropdown opens on a prompt with a right prompt', async ({ page }) =
   // the line from the reader.
   await expect.poll(() => cdRows(page)).toEqual(['opt'])
 })
+
+/**
+ * powerlevel10k's prompt can OPEN with a powerline segment cap (`\ue0b6`) instead
+ * of a chevron. `splitPromptCommand`'s glyph pass took `cap + space` for the whole
+ * prompt, so `highlightCurrentCommandLine` read the rest of the prompt — its
+ * icons, separators and the right prompt — as the typed command: token colours
+ * landed on the prompt glyphs and a `\x1b[0m` on every blank wiped the segments'
+ * background SGRs. On the first echoed keystroke the pills collapsed into bare
+ * glyphs (user screenshot 2026-12-28: typing `ls -lh …` stripped the prompt).
+ */
+test('a prompt opening with a powerline cap keeps its segment fills while typing', async ({
+  page,
+}) => {
+  // Rounded cap (white on the terminal background), then the white and blue
+  // segments with their icons, then the right prompt painted far right.
+  const left =
+    '\u001b[38;5;15m\ue0b6\u001b[47m\u001b[38;5;232m \uf31b \u001b[0m\u001b[44m\u001b[37m\ue0b4\u001b[0m\u001b[44m\u001b[38;5;254m \uf015 ~ \u001b[0m\u001b[34m\ue0b4\u001b[0m '
+  const right = '\u001b[40m\u001b[32m\ue0b6 \u2713 \u001b[0m\u001b[43m\u001b[30m x86_64 \u001b[0m'
+  const line = `\r\u001b[K${left}\r\u001b[120C${right}\r\u001b[13C`
+
+  await page.setViewportSize({ width: 1900, height: 900 })
+  await installTauriMock(page, {
+    connections: [DEMO_CONN],
+    pollOutputChunks: [[line]],
+    commandSnippets: SNIPPETS,
+  })
+  await page.goto('/')
+  await page.locator('.connection-item').first().click()
+  await expect(page.locator('.xterm-rows')).toContainText('x86_64')
+  await page.locator('.xterm-screen').click()
+  await installEcho(page)
+
+  await page.keyboard.type('ls', { delay: 60 })
+  const row = page.locator('.xterm-rows > div').filter({ hasText: 'x86_64' }).last()
+  // The typed command is coloured as the program token…
+  await expect(row.locator('.xterm-bold.xterm-fg-13')).toHaveText('ls')
+  // …while the prompt keeps its segment backgrounds, and nothing on the prompt
+  // wears the plain-argument colour the mis-split line used to hand it.
+  await expect(row.locator('.xterm-bg-7')).not.toHaveCount(0)
+  await expect(row.locator('.xterm-bg-4')).not.toHaveCount(0)
+  await expect(row.locator('.xterm-bg-3')).not.toHaveCount(0)
+  await expect(row.locator('.xterm-fg-111')).toHaveCount(0)
+})

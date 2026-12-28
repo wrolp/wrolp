@@ -149,6 +149,10 @@ const findBracketPrompt = (text: string): { pos: number; len: number } | null =>
 const PROMPT_ORNAMENT =
   /[\ue000-\uf8ff\u2500-\u259f\u276f\u276e\u279c\u2794\u21a9\u2713\u2714\u2717\u2718\u25b6\u25c0]/
 const PROMPT_ORNAMENT_RUN = new RegExp(`^\\s*(?:${PROMPT_ORNAMENT.source}\\s*){1,3}`, 'u')
+// Powerline segment caps and joints (U+E0B0–U+E0B7). Unlike a chevron they are
+// never a prompt on their own: they only shape a RENDERED prompt's segments
+// (powerlevel10k), whose icons and further segments follow on the same row.
+const POWERLINE_SEPARATOR = /[\ue0b0-\ue0b7]/
 
 /**
  * Is the text right of the caret a RIGHT prompt rather than typed input?
@@ -246,8 +250,18 @@ export function splitPromptCommand(line: string): { prompt: string; command: str
   // text would recolor (and record as a command) the prompt's own path. The
   // trade-off is that an actual path command typed after a glyph-only prompt
   // stays unparsed — the previous behaviour for every one of these prompts.
+  //
+  // A powerline cap (U+E0B0–U+E0B7) is not such a prompt head, and neither is a
+  // glyph followed by another ornament: both are the first cell(s) of a RENDERED
+  // prompt (powerlevel10k), whose segments and icons continue on the same row.
+  // Splitting there handed the rest of the prompt to `highlightCurrentCommandLine`
+  // as if it were typed text: the segment icons got token colours and every blank
+  // between them a RESET, wiping the segments' background SGRs — the pills
+  // collapsed into bare glyphs as soon as the first keystroke was echoed (user
+  // screenshot 2026-12-28). Declining the split lets the rendered-prompt readers
+  // (`splitRenderedPrompt`, cut at the caret) find the real prompt boundary.
   const glyph = /^([^\s\x00-\x7f\p{Script=Han}]{1,4}\s+)(?![~/.])(\S.*)$/u.exec(noAnsi) ?? null
-  if (glyph) {
+  if (glyph && !POWERLINE_SEPARATOR.test(glyph[1]) && !PROMPT_ORNAMENT.test(glyph[2][0] ?? '')) {
     return { prompt: glyph[1], command: glyph[2].trimEnd() }
   }
   return { prompt: '', command: noAnsi.trim() }
