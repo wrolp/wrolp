@@ -53,11 +53,11 @@ async function rowGeom(row: import('@playwright/test').Locator) {
 test('checkbox rows put the box before the label, on the same line', async ({ page }) => {
   await openSettings(page)
 
-  // Auto-record is in the Terminal pane; the Docker log wrap / follow toggles in
-  // Docker's own. One locator across both would pass by accident, so each pane is
-  // counted on its own.
+  // Auto-record and the ZMODEM transfer card are both in the Terminal pane; the
+  // Docker log wrap / follow toggles in Docker's own. One locator across both would
+  // pass by accident, so each pane is counted on its own.
   const panes: [string, number][] = [
-    ['Terminal', 1],
+    ['Terminal', 2],
     ['Docker', 2],
   ]
   for (const [pane, count] of panes) {
