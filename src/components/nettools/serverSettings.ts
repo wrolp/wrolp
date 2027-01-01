@@ -1,6 +1,7 @@
-// Persist the built-in servers' settings (port, switches, credentials) across
-// app restarts. Paths already live in usePathHistory under the same prefix.
-// The user can turn persistence off; the toggle itself is always remembered.
+// Persist the built-in servers' non-secret settings across app restarts.
+// Paths already live in usePathHistory under the same prefix. The user can
+// turn persistence off; the toggle itself is always remembered. HTTP tokens
+// and FTP passwords stay in memory only and are stripped before any write.
 import { useCallback, useEffect, useState } from 'react'
 
 const STORAGE_KEY = 'wrolp-nettools-server-settings'
@@ -39,8 +40,8 @@ interface ServerSettings {
 const DEFAULTS: ServerSettings = {
   http: {
     port: '8080',
-    readOnly: false,
-    requireAuth: false,
+    readOnly: true,
+    requireAuth: true,
     token: '',
     enableTls: false,
     maxUpload: '256',
@@ -56,6 +57,32 @@ const DEFAULTS: ServerSettings = {
     port: '69',
     bindIp: '',
   },
+}
+
+function newServerToken(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID().replace(/-/g, '')
+    }
+  } catch {
+    // Fall through to the non-crypto fallback below.
+  }
+  return Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('')
+}
+
+function withSessionDefaults(settings: ServerSettings): ServerSettings {
+  return {
+    ...settings,
+    http: { ...settings.http, token: settings.http.token || newServerToken() },
+  }
+}
+
+function withoutSecrets(settings: ServerSettings): ServerSettings {
+  return {
+    ...settings,
+    http: { ...settings.http, token: '' },
+    ftp: { ...settings.ftp, password: '' },
+  }
 }
 
 /** Whether server settings should be persisted (default: yes). */
@@ -137,17 +164,32 @@ function load(): ServerSettings {
       }
       return out as unknown as ServerSettings[K]
     }
-    return { http: merge('http'), ftp: merge('ftp'), tftp: merge('tftp') }
+    const cleaned: ServerSettings = {
+      http: { ...merge('http'), token: '' },
+      ftp: { ...merge('ftp'), password: '' },
+      tftp: merge('tftp'),
+    }
+    const hadSavedSecrets =
+      (!!saved.http && Object.prototype.hasOwnProperty.call(saved.http, 'token')) ||
+      (!!saved.ftp && Object.prototype.hasOwnProperty.call(saved.ftp, 'password'))
+    if (hadSavedSecrets) {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(cleaned))
+      } catch {
+        // storage disabled / full — the in-memory state is still clean
+      }
+    }
+    return cleaned
   } catch {
     return DEFAULTS
   }
 }
 
-/** Read one server's settings; persist patches only when saving is enabled. */
+/** Read one server's settings; persist non-secret patches when saving is enabled. */
 export function useServerSettings<K extends keyof ServerSettings>(section: K) {
-  const [all, setAll] = useState<ServerSettings>(load)
+  const [all, setAll] = useState<ServerSettings>(() => withSessionDefaults(load()))
   useEffect(() => {
-    const reset = () => setAll(DEFAULTS)
+    const reset = () => setAll(withSessionDefaults(load()))
     window.addEventListener(CLEARED_EVENT, reset)
     return () => window.removeEventListener(CLEARED_EVENT, reset)
   }, [])
@@ -157,7 +199,7 @@ export function useServerSettings<K extends keyof ServerSettings>(section: K) {
         const next = { ...prev, [section]: { ...prev[section], ...patch } }
         if (getSaveServerConfig()) {
           try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(withoutSecrets(next)))
           } catch {
             // storage disabled / full — keep the in-memory value for this session
           }
