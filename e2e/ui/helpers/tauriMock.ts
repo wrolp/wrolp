@@ -412,6 +412,11 @@ export interface TauriMockOptions {
    * an instant mock would skip past.
    */
   delayCommands?: Record<string, number>
+  /**
+   * Per-path latency for `list_files` / `target_list_files`, keyed by the exact
+   * `args.path`. Lets a spec make an older navigation finish after a newer one.
+   */
+  delayListByPath?: Record<string, number>
 }
 
 /**
@@ -731,7 +736,11 @@ export async function installTauriMock(page: Page, options: TauriMockOptions = {
           const message = Array.isArray(failure) ? failure.shift() : failure
           if (message !== undefined) throw message
         }
-        const delay = opts.delayCommands?.[cmd]
+        const pathDelay =
+          cmd === 'list_files' || cmd === 'target_list_files'
+            ? opts.delayListByPath?.[String(args.path ?? '')]
+            : undefined
+        const delay = opts.delayCommands?.[cmd] ?? pathDelay
         if (delay) await new Promise<void>((resolve) => setTimeout(resolve, delay))
         if (cmd === 'plugin:event|listen') {
           const cb = callbacks.get(args.handler as number)

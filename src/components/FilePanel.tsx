@@ -447,6 +447,9 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   // after the first load, a terminal `cd` only moves the panel when shell-sync is
   // on (handled by the sync effect below), never unconditionally.
   const targetInitRef = useRef<string | null>(null)
+  // Monotonic generation for directory listings. Older responses are ignored
+  // after navigation or a target switch so they cannot overwrite the view.
+  const listingEpochRef = useRef(0)
 
   // Keep the per-tab "last non-session target" in sync with the active target
   // (set via the container picker, the jump form, or App's docker-shell focus
@@ -781,6 +784,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   const loadRootDir = useCallback(
     async (path: string, sendCd = false, opts?: { silent?: boolean }): Promise<string | null> => {
       const silent = opts?.silent === true
+      const epoch = ++listingEpochRef.current
       // A silent attempt is part of the first-load retry window: publishing `loading`
       // and then the failure on every round is what made the panel blink.
       if (!silent) {
@@ -789,17 +793,19 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
       }
       try {
         const result = await fsListFiles(target, path)
+        if (epoch !== listingEpochRef.current) return null
         setTree(result.map(toNode))
         setCurrentPath(path)
         setError('')
         if (sendCd) cdToTerminal(path)
         return null
       } catch (e) {
+        if (epoch !== listingEpochRef.current) return null
         const message = String(e)
         if (!silent) setError(message)
         return message
       } finally {
-        if (!silent) setLoading(false)
+        if (!silent && epoch === listingEpochRef.current) setLoading(false)
       }
     },
     [target, cdToTerminal],
@@ -807,6 +813,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
 
   // Refresh: re-load root + re-load any previously expanded directories
   const refresh = useCallback(async () => {
+    const epoch = ++listingEpochRef.current
     setLoading(true)
     setError('')
     const reloadDir = async (
@@ -835,11 +842,13 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
       const prevMap = new Map<string, TreeNode>()
       for (const n of tree) prevMap.set(n.path, n)
       const newTree = await reloadDir(currentPath, prevMap)
+      if (epoch !== listingEpochRef.current) return
       setTree(newTree)
     } catch (e) {
+      if (epoch !== listingEpochRef.current) return
       setError(String(e))
     } finally {
-      setLoading(false)
+      if (epoch === listingEpochRef.current) setLoading(false)
     }
   }, [target, currentPath, tree])
 
@@ -853,8 +862,10 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   // expanded.
   const reloadDirectory = useCallback(
     async (path: string) => {
+      const epoch = listingEpochRef.current
       try {
         const result = await fsListFiles(target, path)
+        if (epoch !== listingEpochRef.current) return
         const fresh = result.map(toNode)
         const norm = normalizePath(path)
         const node = findNode(tree, norm)
@@ -885,6 +896,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
           await refresh()
         }
       } catch (e) {
+        if (epoch !== listingEpochRef.current) return
         setError(String(e))
       }
     },
@@ -925,6 +937,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
   }, [])
 
   useEffect(() => {
+    listingEpochRef.current += 1
     if (isConnected) {
       // Restore the directory the user left when they last browsed this
       // filesystem (targetKey) so switching to another terminal and back does
@@ -1102,9 +1115,11 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
         setTree((t) => updateNode(t, node.path, (n) => ({ ...n, expanded: false })))
       } else {
         if (!node.loaded) {
+          const epoch = listingEpochRef.current
           setTree((t) => updateNode(t, node.path, (n) => ({ ...n, loading: true })))
           try {
             const result = await fsListFiles(target, node.path)
+            if (epoch !== listingEpochRef.current) return
             setTree((t) =>
               updateNode(t, node.path, (n) => ({
                 ...n,
@@ -1115,6 +1130,7 @@ export const FilePanel = forwardRef<FileTreeHandle, FilePanelProps>(function Fil
               })),
             )
           } catch {
+            if (epoch !== listingEpochRef.current) return
             setTree((t) => updateNode(t, node.path, (n) => ({ ...n, loading: false })))
           }
         } else {
