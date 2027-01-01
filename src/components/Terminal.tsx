@@ -2748,16 +2748,13 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
     })
 
     const viewport = term.element?.querySelector('.xterm-viewport') as HTMLElement | null
+    const onViewportScroll = () => {
+      updateThumb()
+      syncTailRoom()
+    }
     if (viewport) {
       viewportRef.current = viewport
-      viewport.addEventListener(
-        'scroll',
-        () => {
-          updateThumb()
-          syncTailRoom()
-        },
-        { passive: true },
-      )
+      viewport.addEventListener('scroll', onViewportScroll, { passive: true })
       updateThumb()
       syncTailRoom()
     }
@@ -3705,15 +3702,15 @@ export const TerminalComponent: React.FC<TerminalComponentProps> = ({
       }
       containerRef.current?.removeEventListener('click', handleClick)
       containerRef.current?.removeEventListener('contextmenu', handleContextMenu)
-      containerRef.current?.removeEventListener('wheel', onTailRoomWheel)
-      containerRef.current?.removeEventListener('keydown', onTailRoomKeyDown)
+      containerRef.current?.removeEventListener('wheel', onTailRoomWheel, { capture: true })
+      containerRef.current?.removeEventListener('keydown', onTailRoomKeyDown, { capture: true })
       window.removeEventListener('resize', handleResize)
       resizeObserverRef.current?.disconnect()
       resizeObserverRef.current = null
       // Scrollbar teardown
       const vp = viewportRef.current
       if (vp) {
-        vp.removeEventListener('scroll', updateThumb)
+        vp.removeEventListener('scroll', onViewportScroll)
         vp.removeEventListener('mouseenter', onViewportMouseEnter)
         vp.removeEventListener('mouseleave', onViewportMouseLeave)
         viewportRef.current = null

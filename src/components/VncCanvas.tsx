@@ -1243,13 +1243,15 @@ export function VncCanvas({
     window.addEventListener('mouseup', up)
     cv.addEventListener('wheel', wheel, { passive: false })
     // Prevent context menu on right-click — that's the remote right-click.
-    cv.addEventListener('contextmenu', (e) => e.preventDefault())
+    const preventContextMenu = (e: Event) => e.preventDefault()
+    cv.addEventListener('contextmenu', preventContextMenu)
     return () => {
       cv.removeEventListener('mousemove', move)
       cv.removeEventListener('mouseleave', leave)
       cv.removeEventListener('mousedown', down)
       window.removeEventListener('mouseup', up)
       cv.removeEventListener('wheel', wheel)
+      cv.removeEventListener('contextmenu', preventContextMenu)
     }
   }, [tabId, kind, canvasCoords, buttonMask, sendInput, viewOnly, panMode])
 
