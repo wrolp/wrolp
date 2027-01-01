@@ -37,7 +37,7 @@ export default function FtpClientPanel() {
   const [username, setUsername] = useState('anonymous')
   const [password, setPassword] = useState('')
   const [encryption, setEncryption] = useState<'none' | 'explicit' | 'implicit'>('none')
-  const [skipVerify, setSkipVerify] = useState(true)
+  const [skipVerify, setSkipVerify] = useState(false)
   const [session, setSession] = useState<{ id: number; host: string } | null>(null)
   const [cwd, setCwd] = useState('/')
   const [entries, setEntries] = useState<FileEntry[]>([])

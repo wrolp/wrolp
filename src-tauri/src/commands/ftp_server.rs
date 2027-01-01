@@ -10,13 +10,20 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::ssh_session::{AppServerStatus, AppState};
+
+const MAX_CONNECTIONS: usize = 32;
+const MAX_LINE_BYTES: usize = 4096;
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Handle to the running FTP server task.
 pub struct FtpServerRuntime {
@@ -47,7 +54,6 @@ fn default_ftp_port() -> u16 {
 
 /// Immutable server configuration shared with every connection task.
 struct FtpCfg {
-  root: PathBuf,
   root_canon: PathBuf,
   read_only: bool,
   anonymous: bool,
@@ -82,6 +88,9 @@ fn virt_normalize(cur: &str, arg: &str) -> Result<String, String> {
       }
       continue;
     }
+    if seg.contains('\\') || seg.contains(':') || seg.contains('\0') {
+      return Err("invalid path segment".into());
+    }
     parts.push(seg);
   }
   let mut out = String::from("/");
@@ -90,14 +99,37 @@ fn virt_normalize(cur: &str, arg: &str) -> Result<String, String> {
 }
 
 /// Convert a virtual server path into a real path confined to the root.
+///
+/// Existing components are canonicalized so symlinks and junctions cannot
+/// escape the shared root. Missing components are appended only after their
+/// nearest existing ancestor has been validated.
 fn real_path(cfg: &FtpCfg, virt: &str) -> Result<PathBuf, String> {
   let norm = virt_normalize("/", virt)?;
   let rel = norm.trim_start_matches('/');
-  let cand = cfg.root.join(rel);
-  if !cand.starts_with(&cfg.root_canon) {
-    return Err("path escapes server root".into());
+  let mut current = cfg.root_canon.clone();
+  let mut missing = false;
+  for seg in rel.split('/').filter(|s| !s.is_empty()) {
+    if missing {
+      current.push(seg);
+      continue;
+    }
+    let candidate = current.join(seg);
+    match std::fs::symlink_metadata(&candidate) {
+      Ok(_) => {
+        let canon = std::fs::canonicalize(&candidate).map_err(|e| format!("path: {e}"))?;
+        if !canon.starts_with(&cfg.root_canon) {
+          return Err("path escapes server root".into());
+        }
+        current = canon;
+      }
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        current.push(seg);
+        missing = true;
+      }
+      Err(e) => return Err(format!("path: {e}")),
+    }
   }
-  Ok(cand)
+  Ok(current)
 }
 
 async fn reply(
@@ -511,7 +543,38 @@ async fn dispatch(
   }
 }
 
-/// Handle one FTP control connection until EOF.
+/// Read one CRLF/LF control line without letting an unauthenticated peer
+/// grow memory unbounded. Returns `false` on EOF.
+async fn read_control_line<R: AsyncBufRead + Unpin>(
+  rd: &mut R,
+  out: &mut Vec<u8>,
+) -> Result<bool, String> {
+  out.clear();
+  loop {
+    let available = rd.fill_buf().await.map_err(|e| e.to_string())?;
+    if available.is_empty() {
+      return Ok(!out.is_empty());
+    }
+    if let Some(pos) = available.iter().position(|b| *b == b'\n') {
+      if out.len() + pos > MAX_LINE_BYTES {
+        rd.consume(pos + 1);
+        return Err("command line too long".into());
+      }
+      out.extend_from_slice(&available[..pos]);
+      rd.consume(pos + 1);
+      return Ok(true);
+    }
+    let len = available.len();
+    if out.len() + len > MAX_LINE_BYTES {
+      rd.consume(len);
+      return Err("command line too long".into());
+    }
+    out.extend_from_slice(available);
+    rd.consume(len);
+  }
+}
+
+/// Handle one FTP control connection until EOF, timeout or server stop.
 async fn handle_conn(stream: TcpStream, cfg: Arc<FtpCfg>, peer: SocketAddr) {
   let mut st = ConnState {
     logged_in: false,
@@ -527,24 +590,49 @@ async fn handle_conn(stream: TcpStream, cfg: Arc<FtpCfg>, peer: SocketAddr) {
     .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
   let (rd, mut wr) = stream.into_split();
   let mut rd = BufReader::new(rd);
-  let mut line = String::new();
+  let mut line = Vec::new();
   let _ = reply(&mut wr, 220, "wrolp-terminal FTP server ready").await;
+  let connected_at = Instant::now();
   loop {
-    line.clear();
-    match rd.read_line(&mut line).await {
-      Ok(0) | Err(_) => break,
-      Ok(_) => {}
+    if !st.logged_in && connected_at.elapsed() > LOGIN_TIMEOUT {
+      let _ = reply(&mut wr, 421, "Login timeout").await;
+      break;
     }
-    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let read_timeout = if st.logged_in {
+      IDLE_TIMEOUT
+    } else {
+      LOGIN_TIMEOUT.saturating_sub(connected_at.elapsed())
+    };
+    let has_line = match timeout(read_timeout, read_control_line(&mut rd, &mut line)).await {
+      Err(_) => {
+        let _ = reply(&mut wr, 421, "Idle timeout").await;
+        break;
+      }
+      Ok(Err(msg)) => {
+        let _ = reply(&mut wr, 500, &msg).await;
+        break;
+      }
+      Ok(Ok(false)) => break,
+      Ok(Ok(true)) => true,
+    };
+    if !has_line {
+      break;
+    }
+    let trimmed_bytes = line.strip_suffix(b"\r").unwrap_or(&line);
+    let trimmed = String::from_utf8_lossy(trimmed_bytes).trim().to_string();
     if trimmed.is_empty() {
       continue;
     }
-    // Slog each command to the Rust console for debuggability.
-    eprintln!("[ftp_server] {peer} <- {trimmed}");
     let (cmd, arg) = match trimmed.split_once(' ') {
       Some((c, a)) => (c.to_ascii_uppercase(), a.trim().to_string()),
       None => (trimmed.to_ascii_uppercase(), String::new()),
     };
+    // Never write credentials to stderr/log collectors.
+    if cmd == "PASS" {
+      eprintln!("[ftp_server] {peer} <- PASS ***");
+    } else {
+      eprintln!("[ftp_server] {peer} <- {trimmed}");
+    }
     if cmd != "PASS" && !st.logged_in && cmd != "USER" && cmd != "QUIT" && cmd != "NOOP" {
       let _ = reply(&mut wr, 530, "Please login with USER and PASS").await;
       continue;
@@ -581,14 +669,18 @@ pub async fn start_ftp_server(
   if !root.is_dir() {
     return Err(format!("Root directory does not exist: {}", root.display()));
   }
+  let username = args.username.clone().unwrap_or_default();
+  let password = args.password.clone().unwrap_or_default();
+  if !args.anonymous && (username.trim().is_empty() || password.is_empty()) {
+    return Err("Username and password are required when anonymous access is disabled".into());
+  }
   let root_canon = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
   let cfg = Arc::new(FtpCfg {
-    root: root.clone(),
     root_canon,
     read_only: args.read_only,
     anonymous: args.anonymous,
-    username: args.username.clone().unwrap_or_default(),
-    password: args.password.clone().unwrap_or_default(),
+    username,
+    password,
   });
 
   let addr = std::net::SocketAddr::from(([0, 0, 0, 0], args.port));
@@ -596,14 +688,34 @@ pub async fn start_ftp_server(
     .await
     .map_err(|e| format!("Cannot bind port {}: {e}", args.port))?;
   let started_ms = crate::commands::now_ms();
+  let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
 
   let handle = tauri::async_runtime::spawn(async move {
-    while let Ok((stream, peer)) = listener.accept().await {
+    let mut tasks = JoinSet::new();
+    loop {
+      while tasks.try_join_next().is_some() {}
+      let (mut stream, peer) = match listener.accept().await {
+        Ok(pair) => pair,
+        Err(_) => break,
+      };
+      let permit = match permits.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+          let _ = timeout(
+            Duration::from_secs(1),
+            stream.write_all(b"421 Too many connections\r\n"),
+          )
+          .await;
+          continue;
+        }
+      };
       let cfg = cfg.clone();
-      tauri::async_runtime::spawn(async move {
+      tasks.spawn(async move {
+        let _permit = permit;
         handle_conn(stream, cfg, peer).await;
       });
     }
+    tasks.abort_all();
   });
 
   state
@@ -628,7 +740,10 @@ pub async fn start_ftp_server(
 pub async fn stop_ftp_server(state: tauri::State<'_, AppState>) -> Result<(), String> {
   let runtime = state.ftp_server.lock().map_err(|e| e.to_string())?.take();
   if let Some(r) = runtime {
+    // Aborting the accept task drops its JoinSet, which aborts every active
+    // connection task and closes their sockets before we report stopped.
     r.abort.abort();
+    let _ = r.abort.await;
   }
   Ok(())
 }
@@ -652,4 +767,86 @@ pub async fn ftp_server_status(
       started_at_ms: 0,
     },
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn test_cfg(root: &Path) -> FtpCfg {
+    FtpCfg {
+      root_canon: std::fs::canonicalize(root).unwrap(),
+      read_only: false,
+      anonymous: true,
+      username: String::new(),
+      password: String::new(),
+    }
+  }
+
+  #[test]
+  fn virt_normalize_rejects_windows_escape_segments() {
+    assert!(virt_normalize("/", r"C:\Windows\win.ini").is_err());
+    assert!(virt_normalize("/", r"\\server\share").is_err());
+    assert!(virt_normalize("/", "C:/Windows/win.ini").is_err());
+    assert_eq!(virt_normalize("/", "a/b.txt").unwrap(), "/a/b.txt");
+    assert_eq!(virt_normalize("/a", "../b").unwrap(), "/b");
+  }
+
+  #[test]
+  fn real_path_rejects_link_escape() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    std::fs::write(outside_dir.path().join("secret.txt"), b"secret").unwrap();
+    let link = root_dir.path().join("link");
+
+    #[cfg(windows)]
+    {
+      let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(outside_dir.path())
+        .status();
+      if !matches!(status, Ok(s) if s.success()) {
+        return;
+      }
+    }
+    #[cfg(unix)]
+    {
+      std::os::unix::fs::symlink(outside_dir.path(), &link).unwrap();
+    }
+
+    let cfg = test_cfg(root_dir.path());
+    assert!(real_path(&cfg, "/link/secret.txt").is_err());
+    assert!(real_path(&cfg, "/link/new.txt").is_err());
+    let normal = real_path(&cfg, "/nested/file.txt").unwrap();
+    assert_eq!(normal, cfg.root_canon.join("nested").join("file.txt"));
+
+    #[cfg(windows)]
+    {
+      let _ = std::fs::remove_dir(&link);
+    }
+  }
+
+  #[tokio::test]
+  async fn bounded_control_reader_rejects_oversized_line() {
+    let (mut writer, reader) = tokio::io::duplex(MAX_LINE_BYTES * 2 + 64);
+    let payload = vec![b'A'; MAX_LINE_BYTES + 1];
+    let write_task = tokio::spawn(async move {
+      let _ = writer.write_all(&payload).await;
+    });
+    let mut rd = BufReader::new(reader);
+    let mut out = Vec::new();
+    assert!(read_control_line(&mut rd, &mut out).await.is_err());
+    write_task.abort();
+  }
+
+  #[tokio::test]
+  async fn bounded_control_reader_reads_normal_line() {
+    let (mut writer, reader) = tokio::io::duplex(1024);
+    writer.write_all(b"USER alice\r\n").await.unwrap();
+    let mut rd = BufReader::new(reader);
+    let mut out = Vec::new();
+    assert!(read_control_line(&mut rd, &mut out).await.unwrap());
+    assert_eq!(out, b"USER alice\r");
+  }
 }

@@ -57,7 +57,7 @@ async fn make_boxed(args: &ConnectFtpArgs) -> Result<Box<dyn FtpStreamOps + Send
   let port = args.port.unwrap_or(21);
   let username = args.username.trim();
   let password = args.password.as_deref();
-  let skip = args.skip_verify.unwrap_or(true);
+  let skip = args.skip_verify.unwrap_or(false);
   let connector = AsyncNativeTlsConnector::from(build_connector(skip));
   let addr = format!("{host}:{port}");
 
