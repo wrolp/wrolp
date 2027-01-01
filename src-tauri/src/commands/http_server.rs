@@ -13,16 +13,16 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, put};
 use axum::Router;
-use futures_util::StreamExt;
+use futures_util::{stream, StreamExt};
 use rcgen::{CertificateParams, DnType, Ia5String, KeyPair, SanType};
 use time::{Duration, OffsetDateTime};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::ssh_session::{AppServerStatus, AppState};
 
@@ -67,6 +67,7 @@ fn default_max_upload() -> u64 {
 #[derive(Clone)]
 struct Srv {
   root: PathBuf,
+  root_canon: PathBuf,
   read_only: bool,
   token: Option<String>,
   max_bytes: u64,
@@ -106,20 +107,44 @@ fn mime_for(p: &Path) -> &'static str {
   }
 }
 
-/// Join a URL path relative to the server root safely.
-fn safe_path(root: &Path, rel: &str) -> Option<PathBuf> {
-  let mut parts: Vec<&str> = Vec::new();
+/// Join a URL path relative to the canonical server root safely.
+///
+/// Every segment is checked against Windows-specific escape forms before any
+/// filesystem lookup. Existing components are canonicalized so a symlink or
+/// junction inside the shared directory cannot redirect reads or writes
+/// outside the root; once a component is missing, the remaining components
+/// are plain names below that validated parent.
+fn safe_path(root_canon: &Path, rel: &str) -> Option<PathBuf> {
+  let mut current = root_canon.to_path_buf();
+  let mut missing = false;
   for seg in rel.split('/') {
     if seg.is_empty() || seg == "." {
       continue;
     }
-    if seg == ".." {
+    if seg == ".." || seg.contains('\\') || seg.contains(':') || seg.contains('\0') {
       return None;
     }
-    parts.push(seg);
+    if missing {
+      current.push(seg);
+      continue;
+    }
+    let candidate = current.join(seg);
+    match std::fs::symlink_metadata(&candidate) {
+      Ok(_) => {
+        let canon = std::fs::canonicalize(&candidate).ok()?;
+        if !canon.starts_with(root_canon) {
+          return None;
+        }
+        current = canon;
+      }
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        current.push(seg);
+        missing = true;
+      }
+      Err(_) => return None,
+    }
   }
-  let joined = parts.iter().fold(root.to_path_buf(), |acc, p| acc.join(p));
-  Some(joined)
+  Some(current)
 }
 
 fn auth_ok(srv: &Srv, headers: &HeaderMap, query: &HashMap<String, String>) -> bool {
@@ -287,7 +312,7 @@ async fn handle_index(
     .map(|t| format!("?token={}", urlencode(t)))
     .unwrap_or_default();
   let mut entries = Vec::new();
-  if let Ok(rd) = std::fs::read_dir(&srv.root) {
+  if let Ok(rd) = std::fs::read_dir(&srv.root_canon) {
     for e in rd.flatten() {
       let name = e.file_name().to_string_lossy().to_string();
       let is_dir = e.path().is_dir();
@@ -313,7 +338,7 @@ async fn handle_browse(
     .as_ref()
     .map(|t| format!("?token={}", urlencode(t)))
     .unwrap_or_default();
-  let Some(path) = safe_path(&srv.root, &rel) else {
+  let Some(path) = safe_path(&srv.root_canon, &rel) else {
     return (StatusCode::FORBIDDEN, "Forbidden").into_response();
   };
   let meta = match tokio::fs::metadata(&path).await {
@@ -333,23 +358,27 @@ async fn handle_browse(
     entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     Html(page_html(&srv, &rel, entries, &token_q)).into_response()
   } else if meta.is_file() {
-    match tokio::fs::read(&path).await {
-      Ok(bytes) => {
-        let mut resp = Response::new(Body::from(bytes));
+    match tokio::fs::File::open(&path).await {
+      Ok(file) => {
+        let mut resp = Response::new(file_body(file));
         resp
           .headers_mut()
           .insert(header::CONTENT_TYPE, mime_for(&path).parse().unwrap());
-        resp.headers_mut().insert(
-          header::CONTENT_DISPOSITION,
-          format!("inline; filename=\"{}\"", html_escape(&rel))
-            .parse()
-            .unwrap(),
-        );
+        if let Ok(len) = HeaderValue::from_str(&meta.len().to_string()) {
+          resp.headers_mut().insert(header::CONTENT_LENGTH, len);
+        }
+        if let Ok(disposition) =
+          HeaderValue::from_str(&format!("inline; filename=\"{}\"", html_escape(&rel)))
+        {
+          resp
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, disposition);
+        }
         resp
       }
       Err(e) => (
         StatusCode::INTERNAL_SERVER_ERROR,
-        format!("read failed: {e}"),
+        format!("open failed: {e}"),
       )
         .into_response(),
     }
@@ -374,7 +403,7 @@ async fn handle_upload_put(
   if declared_too_large(&srv, &headers) {
     return too_large(srv.max_bytes);
   }
-  let Some(path) = safe_path(&srv.root, &rel) else {
+  let Some(path) = safe_path(&srv.root_canon, &rel) else {
     return (StatusCode::FORBIDDEN, "Forbidden path").into_response();
   };
   upload_body(&srv, &path, body).await
@@ -405,7 +434,7 @@ async fn handle_upload_raw(
     .unwrap_or_else(|| format!("upload-{}.bin", crate::commands::now_ms()));
   let decoded = percent_decode(&raw);
   let name = decoded.rsplit('/').next().unwrap_or(&decoded).to_string();
-  let Some(path) = safe_path(&srv.root, &name) else {
+  let Some(path) = safe_path(&srv.root_canon, &name) else {
     return (StatusCode::FORBIDDEN, "Forbidden path").into_response();
   };
   upload_body(&srv, &path, body).await
@@ -502,6 +531,25 @@ async fn upload_body(srv: &Srv, dest: &Path, body: Body) -> Response {
   }
 }
 
+/// Stream a file without buffering it whole in memory.
+fn file_body(file: tokio::fs::File) -> Body {
+  let stream = stream::unfold((file, false), |(mut file, done)| async move {
+    if done {
+      return None;
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    match file.read(&mut buf).await {
+      Ok(0) => None,
+      Ok(n) => {
+        buf.truncate(n);
+        Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), (file, false)))
+      }
+      Err(e) => Some((Err(e), (file, true))),
+    }
+  });
+  Body::from_stream(stream)
+}
+
 fn percent_decode(s: &str) -> String {
   let bytes = s.as_bytes();
   let mut out = Vec::with_capacity(bytes.len());
@@ -560,6 +608,9 @@ pub async fn start_http_server(
   if !root.is_dir() {
     return Err(format!("Root directory does not exist: {}", root.display()));
   }
+  let root_canon = tokio::fs::canonicalize(&root)
+    .await
+    .map_err(|e| format!("Cannot resolve root directory: {e}"))?;
   if args.require_auth && args.token.as_deref().unwrap_or("").is_empty() {
     return Err("Token must be provided when authentication is enabled".into());
   }
@@ -570,6 +621,7 @@ pub async fn start_http_server(
   };
   let srv = Srv {
     root,
+    root_canon,
     read_only: args.read_only,
     token,
     max_bytes: args.max_upload_size,
@@ -720,6 +772,7 @@ mod tests {
   fn router_at(root: &Path, max_bytes: u64) -> Router {
     build_router(Srv {
       root: root.to_path_buf(),
+      root_canon: std::fs::canonicalize(root).unwrap(),
       read_only: false,
       token: None,
       max_bytes,
@@ -781,5 +834,78 @@ mod tests {
     let html = String::from_utf8_lossy(&body);
     assert!(html.contains("const MAX_BYTES=8388608"), "{html}");
     assert!(html.contains("Max 8.0 MB per file"), "{html}");
+  }
+
+  #[test]
+  fn safe_path_rejects_windows_absolute_and_parent_forms() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    assert!(safe_path(&root, r"C:\Windows\win.ini").is_none());
+    assert!(safe_path(&root, r"..\secret.txt").is_none());
+    assert!(safe_path(&root, "a/../../secret.txt").is_none());
+    assert!(safe_path(&root, r"\\server\share\file").is_none());
+    assert!(safe_path(&root, "C:/Windows/win.ini").is_none());
+  }
+
+  #[test]
+  fn safe_path_allows_plain_nested_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let nested = root.join("a").join("b.txt");
+    assert_eq!(safe_path(&root, "a/b.txt"), Some(nested));
+    assert_eq!(safe_path(&root, ""), Some(root));
+  }
+
+  #[test]
+  fn safe_path_rejects_link_escape() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    std::fs::write(outside_dir.path().join("secret.txt"), b"secret").unwrap();
+    let link = root_dir.path().join("link");
+
+    #[cfg(windows)]
+    {
+      let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(outside_dir.path())
+        .status();
+      if !matches!(status, Ok(s) if s.success()) {
+        return;
+      }
+    }
+    #[cfg(unix)]
+    {
+      std::os::unix::fs::symlink(outside_dir.path(), &link).unwrap();
+    }
+
+    let root = std::fs::canonicalize(root_dir.path()).unwrap();
+    assert!(safe_path(&root, "link/secret.txt").is_none());
+    assert!(safe_path(&root, "link/new.txt").is_none());
+
+    #[cfg(windows)]
+    {
+      let _ = std::fs::remove_dir(&link);
+    }
+  }
+
+  #[tokio::test]
+  async fn download_streams_large_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = vec![9u8; 3 * 1024 * 1024];
+    std::fs::write(dir.path().join("big.bin"), &payload).unwrap();
+    let req = axum::http::Request::builder()
+      .uri("/big.bin")
+      .body(Body::empty())
+      .unwrap();
+    let res = router_at(dir.path(), 8 * 1024 * 1024)
+      .oneshot(req)
+      .await
+      .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+      .await
+      .unwrap();
+    assert_eq!(body.len(), payload.len());
   }
 }
